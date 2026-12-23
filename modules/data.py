@@ -5,7 +5,6 @@ import requests
 import pandas as pd
 import streamlit as st
 import yfinance as yf
-from tradingview_screener import Query, col
 from modules.config import map_to_indian_classification
 
 GITHUB_TOKEN = st.secrets.get("GITHUB_TOKEN", None)
@@ -24,6 +23,58 @@ SALES_Q_ALIASES = [
     "sales_yoy_growth_fq",
 ]
 
+
+def fetch_tv_scanner(
+    columns,
+    filters=None,
+    tickers=None,
+    sort_by=None,
+    sort_order="desc",
+    limit=1500,
+    market="india",
+):
+    """Direct replacement for tradingview_screener using TradingView's public scanner API."""
+    url = f"https://scanner.tradingview.com/{market}/scan"
+    ordered_cols = list(dict.fromkeys(columns))
+
+    if tickers:
+        symbols_payload = {"tickers": list(dict.fromkeys(tickers))}
+        effective_limit = max(limit, len(symbols_payload["tickers"]))
+    else:
+        symbols_payload = {"query": {"types": []}, "tickers": []}
+        effective_limit = limit
+
+    payload = {
+        "columns": ordered_cols,
+        "options": {"lang": "en"},
+        "markets": [market],
+        "symbols": symbols_payload,
+        "range": [0, effective_limit],
+    }
+    if filters:
+        payload["filter"] = filters
+    if sort_by:
+        payload["sort"] = {"sortBy": sort_by, "sortOrder": sort_order}
+
+    res = requests.post(
+        url,
+        json=payload,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Content-Type": "application/json",
+        },
+        timeout=20,
+    )
+    res.raise_for_status()
+    data = res.json().get("data", [])
+    if not data:
+        return pd.DataFrame(columns=ordered_cols)
+
+    df = pd.DataFrame([item["d"] for item in data], columns=ordered_cols)
+    df.insert(0, "ticker", [item["s"] for item in data])
+    return df
+
+
 def coalesce_columns(df, col_list):
     res = pd.Series(index=df.index, dtype="float64")
     for c in col_list:
@@ -31,6 +82,7 @@ def coalesce_columns(df, col_list):
             s = pd.to_numeric(df[c], errors="coerce")
             res = res.fillna(s)
     return res
+
 
 def clean_tv_date_col(val_series):
     num_s = pd.to_numeric(val_series, errors="coerce")
@@ -41,6 +93,7 @@ def clean_tv_date_col(val_series):
     dt_iso = pd.to_datetime(val_series, errors="coerce")
     dt_combined = dt_unix.fillna(dt_iso)
     return dt_combined.where(dt_combined >= pd.Timestamp("1980-01-01"), pd.NaT)
+
 
 def add_clean_ipo_date_col(df):
     ipo_cols = [
@@ -56,6 +109,7 @@ def add_clean_ipo_date_col(df):
         df["IPO_Date_DT"] = pd.NaT
     df["IPO Date"] = df["IPO_Date_DT"].dt.strftime("%Y-%m-%d").fillna("N/A")
     return df
+
 
 # Renamed to v2 to permanently bust the stuck Streamlit cache
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -81,7 +135,7 @@ def load_sector_master_v2():
     repos = [
         "chethanshivaraju94-netizen/StockHome",
         "chethanshivaraju94-netizen/india-equities-screener-v2",
-        "chethanshivaraju94-netizen/India-equities-screener"
+        "chethanshivaraju94-netizen/India-equities-screener",
     ]
     branches = ["main", "master"]
 
@@ -96,6 +150,7 @@ def load_sector_master_v2():
                 except Exception:
                     pass
     return {}
+
 
 def apply_sector_industry_mapping(df):
     """
@@ -130,6 +185,7 @@ def apply_sector_industry_mapping(df):
     df["Industry"] = mapped_industries
     return df
 
+
 @st.cache_data(ttl=43200, show_spinner="⚡ Synchronizing Daily Circuit Price Bands...")
 def get_nse_circuit_bands():
     symbol_to_band = {}
@@ -154,6 +210,7 @@ def get_nse_circuit_bands():
         pass
     return symbol_to_band
 
+
 def fetch_excel_file(filename):
     if os.path.exists(filename):
         return filename
@@ -162,7 +219,11 @@ def fetch_excel_file(filename):
         headers_list.append({"User-Agent": "Mozilla/5.0", "Authorization": f"Bearer {GITHUB_TOKEN}"})
     headers_list.append({"User-Agent": "Mozilla/5.0"})
 
-    repos = ["chethanshivaraju94-netizen/nse-market-monitor", "chethanshivaraju94-netizen/India-equities-screener", "chethanshivaraju94-netizen/StockHome"]
+    repos = [
+        "chethanshivaraju94-netizen/nse-market-monitor",
+        "chethanshivaraju94-netizen/India-equities-screener",
+        "chethanshivaraju94-netizen/StockHome",
+    ]
     branches = ["main", "master"]
 
     for repo in repos:
@@ -177,6 +238,7 @@ def fetch_excel_file(filename):
                     pass
     return None
 
+
 @st.cache_data(ttl=3600, show_spinner="⚡ Fetching latest Market Health & Sector tables...")
 def load_market_monitor_data():
     file_source = fetch_excel_file("NSE_Market_Monitor.xlsx")
@@ -187,8 +249,9 @@ def load_market_monitor_data():
         if "Date" in df.columns:
             df["Date"] = pd.to_datetime(df["Date"], errors="coerce").dt.strftime("%Y-%m-%d")
         return df
-    except Exception as e:
+    except Exception:
         return pd.DataFrame()
+
 
 @st.cache_data(ttl=3600, show_spinner="⚡ Fetching Sector Rotation & Heatmap tables...")
 def load_sector_monitor_data():
@@ -202,8 +265,9 @@ def load_sector_monitor_data():
         if "Date" in df_rot.columns:
             df_rot["Date"] = pd.to_datetime(df_rot["Date"], errors="coerce").dt.strftime("%Y-%m-%d")
         return df_heat, df_rot
-    except Exception as e:
+    except Exception:
         return pd.DataFrame(), pd.DataFrame()
+
 
 def fetch_screener_data(exchanges, min_mcap, vol_period_days, ma_columns_to_fetch, limit_rows):
     if not exchanges:
@@ -212,9 +276,9 @@ def fetch_screener_data(exchanges, min_mcap, vol_period_days, ma_columns_to_fetc
     tv_vol_col = f"average_volume_{vol_period_days}d_calc"
     select_cols = (
         ["name", "close", "change", "high", "low", "open", "volume", "market_cap_basic",
-         tv_vol_col, "average_volume_10d_calc", "average_volume_30d_calc", 
-         "average_volume_60d_calc", "average_volume_90d_calc", "relative_volume_10d_calc", 
-         "ADR", "price_52_week_high", "price_52_week_low", "High.1M", 
+         tv_vol_col, "average_volume_10d_calc", "average_volume_30d_calc",
+         "average_volume_60d_calc", "average_volume_90d_calc", "relative_volume_10d_calc",
+         "ADR", "price_52_week_high", "price_52_week_low", "High.1M",
          "High.3M", "High.6M", "High.All", "exchange", "type",
          "industry", "sector", "index", "ipo_offer_date", "offer_date", "recent_ipo_date",
          "ipo_date", "listing_date", "Perf.W", "Perf.1M", "Perf.3M", "Perf.6M", "Perf.YTD", "Perf.Y"]
@@ -223,19 +287,16 @@ def fetch_screener_data(exchanges, min_mcap, vol_period_days, ma_columns_to_fetc
     for c in ma_columns_to_fetch:
         if c not in select_cols:
             select_cols.append(c)
-            
-    # Remove any duplicates generated dynamically
-    select_cols = list(set(select_cols))
-    
-    q = (
-        Query().set_markets("india")
-        .select(*select_cols)
-        .where(col("market_cap_basic") >= min_mcap_inr)
-        .order_by("volume", ascending=False)
-        .limit(limit_rows)
-    )
+
     try:
-        _, df = q.get_scanner_data()
+        df = fetch_tv_scanner(
+            columns=select_cols,
+            filters=[{"left": "market_cap_basic", "operation": "egreater", "right": min_mcap_inr}],
+            sort_by="volume",
+            sort_order="desc",
+            limit=limit_rows,
+            market="india",
+        )
         if not df.empty:
             df = apply_sector_industry_mapping(df)
         return df
@@ -243,19 +304,32 @@ def fetch_screener_data(exchanges, min_mcap, vol_period_days, ma_columns_to_fetc
         st.error(f"Error fetching data from TradingView API: {e}")
         return pd.DataFrame()
 
+
 def fetch_watchlist_enrichMENT(symbol_list):
     if not symbol_list:
         return pd.DataFrame()
-    bare_names = [s.split(":")[-1].strip().upper() for s in symbol_list]
+
+    tv_tickers = []
+    for s in symbol_list:
+        s_clean = str(s).strip().upper()
+        if ":" in s_clean:
+            tv_tickers.append(s_clean)
+        elif s_clean:
+            tv_tickers.extend([f"NSE:{s_clean}", f"BSE:{s_clean}"])
+
     select_cols = (
         ["name", "close", "change", "ADR", "market_cap_basic", "exchange", "industry", "sector",
          "index", "ipo_offer_date", "offer_date", "recent_ipo_date", "ipo_date", "listing_date",
          "Perf.W", "Perf.1M", "Perf.3M", "Perf.6M", "Perf.YTD", "Perf.Y"]
         + EPS_Q_ALIASES + SALES_Q_ALIASES
     )
-    q = Query().set_markets("india").select(*select_cols).where(col("name").isin(bare_names)).limit(max(len(bare_names) * 5, 1500))
     try:
-        _, df = q.get_scanner_data()
+        df = fetch_tv_scanner(
+            columns=select_cols,
+            tickers=tv_tickers,
+            limit=max(len(tv_tickers) * 2, 1500),
+            market="india",
+        )
         if not df.empty:
             df["ADR_pct"] = ((df["ADR"] / df["close"]) * 100).round(2)
             df["Close"] = df["close"].round(2)
@@ -277,6 +351,7 @@ def fetch_watchlist_enrichMENT(symbol_list):
         return df
     except Exception:
         return pd.DataFrame()
+
 
 def fetch_nifty500_close_on_date(date_str, df_mm=None):
     try:
@@ -304,6 +379,7 @@ def fetch_nifty500_close_on_date(date_str, df_mm=None):
         pass
     return 23700.0
 
+
 @st.cache_data(ttl=900, show_spinner=False)
 def fetch_historical_data_yf_v7(symbols_tuple, period="3mo"):
     tickers = []
@@ -313,31 +389,31 @@ def fetch_historical_data_yf_v7(symbols_tuple, period="3mo"):
         yf_t = f"{clean}.BO" if "BSE" in str(s).upper() else f"{clean}.NS"
         tickers.append(yf_t)
         sym_map[yf_t] = s
-        
+
     data_dict = {}
-    if not tickers: 
+    if not tickers:
         return data_dict, sym_map
 
     data = yf.download(tickers, period=period, progress=False)
 
-    if data.empty: 
+    if data.empty:
         return data_dict, sym_map
 
     if len(tickers) == 1:
-        df_t = data.dropna(how='all')
+        df_t = data.dropna(how="all")
         if not df_t.empty:
             data_dict[tickers[0]] = df_t
     else:
         for t in tickers:
             try:
                 df_t = pd.DataFrame()
-                if 'Open' in data: df_t['Open'] = data['Open'][t]
-                if 'High' in data: df_t['High'] = data['High'][t]
-                if 'Low' in data: df_t['Low'] = data['Low'][t]
-                if 'Close' in data: df_t['Close'] = data['Close'][t]
-                if 'Volume' in data: df_t['Volume'] = data['Volume'][t]
+                if "Open" in data: df_t["Open"] = data["Open"][t]
+                if "High" in data: df_t["High"] = data["High"][t]
+                if "Low" in data: df_t["Low"] = data["Low"][t]
+                if "Close" in data: df_t["Close"] = data["Close"][t]
+                if "Volume" in data: df_t["Volume"] = data["Volume"][t]
 
-                df_t = df_t.dropna(how='all')
+                df_t = df_t.dropna(how="all")
                 if not df_t.empty:
                     data_dict[t] = df_t
             except Exception:
