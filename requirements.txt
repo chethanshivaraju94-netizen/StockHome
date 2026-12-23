@@ -2,7 +2,6 @@ streamlit
 pandas
 numpy
 requests
-git+https://github.com/shner-elmo/TradingView-Screener.git
 plotly
 streamlit-sortables
 openpyxl
@@ -10,6 +9,6 @@ beautifulsoup4
 google-genai
 markdown
 fpdf2
-curl-cffi>=0.6.2
-google-cloud-firestore==2.19.0
+curl-cffi
+google-cloud-firestore>=2.19.0
 yfinance
