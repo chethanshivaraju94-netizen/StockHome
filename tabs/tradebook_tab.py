@@ -13,8 +13,11 @@ import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
-from tradingview_screener import Query, col
-from modules.data import load_market_monitor_data, fetch_nifty500_close_on_date
+from modules.data import (
+    load_market_monitor_data,
+    fetch_nifty500_close_on_date,
+    fetch_tv_scanner,
+)
 from modules.state import save_tradebook
 from modules.styling import get_left_aligned_column_config
 
@@ -41,7 +44,7 @@ def get_nifty500_price_fallback(date_str, df_mm_tb):
     val = fetch_nifty500_close_on_date(date_str, df_mm_tb)
     if val is not None and float(val) > 18000:
         return float(val)
-    
+
     try:
         dt = pd.to_datetime(date_str)
         if dt.year == 2026:
@@ -53,21 +56,21 @@ def get_nifty500_price_fallback(date_str, df_mm_tb):
                 return 23681.15
     except Exception:
         pass
-    
+
     return 22438.0
 
 
 def send_tradebook_backup_email(df_export, tb_dict, starting_cap, nav, realized_pnl, win_rate):
     email_addr = st.secrets.get("EMAIL_ADDRESS", "")
     email_pass = st.secrets.get("EMAIL_APP_PASSWORD", "")
-    
+
     if not email_addr or not email_pass:
         return False, "Missing EMAIL_ADDRESS or EMAIL_APP_PASSWORD in Secrets."
 
     try:
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
         subject = f"🛡️ Tradebook Database Backup - {now_str}"
-        
+
         msg = MIMEMultipart()
         msg["From"] = email_addr
         msg["To"] = email_addr
@@ -138,9 +141,9 @@ def render_tradebook_tab():
             x.get("date_bought", "1900-01-01"),
             x.get("ticker", ""),
             1 if x.get("status") == "OPEN" else 0,
-            x.get("date_sold", "1900-01-01")
+            x.get("date_sold", "1900-01-01"),
         ),
-        reverse=True
+        reverse=True,
     )
 
     df_mm_tb = load_market_monitor_data()
@@ -150,18 +153,20 @@ def render_tradebook_tab():
     ]
     live_price_map = {}
     if open_trade_tickers:
-        bare_names = [
-            t.split(":")[-1].strip().upper() if ":" in t else t.strip().upper()
-            for t in open_trade_tickers
-        ]
+        tv_tickers = []
+        for t in open_trade_tickers:
+            t_clean = str(t).strip().upper()
+            if ":" in t_clean:
+                tv_tickers.append(t_clean)
+            elif t_clean:
+                tv_tickers.extend([f"NSE:{t_clean}", f"BSE:{t_clean}"])
         try:
-            q = (
-                Query()
-                .set_markets("india")
-                .select("name", "close", "exchange")
-                .where(col("name").isin(bare_names))
+            df_live = fetch_tv_scanner(
+                columns=["name", "close", "exchange"],
+                tickers=tv_tickers,
+                limit=max(len(tv_tickers) * 2, 500),
+                market="india",
             )
-            _, df_live = q.get_scanner_data()
             if not df_live.empty:
                 for _, r in df_live.iterrows():
                     sym = str(r.get("name", "")).strip().upper()
@@ -247,7 +252,7 @@ def render_tradebook_tab():
 
             lot_return_pct = (((curr_price - b_price) / b_price) * 100) if b_price > 0 else 0.0
             bench_return_pct = (((latest_nifty_close - nifty_buy_close) / nifty_buy_close) * 100) if nifty_buy_close > 0 else 0.0
-            
+
             if lot_return_pct > bench_return_pct:
                 trades_beating_bench += 1
             evaluated_bench_trades += 1
@@ -276,7 +281,7 @@ def render_tradebook_tab():
 
             lot_return_pct = (((sold_price - b_price) / b_price) * 100) if b_price > 0 else 0.0
             bench_return_pct = (((nifty_sell_close - nifty_buy_close) / nifty_buy_close) * 100) if nifty_buy_close > 0 else 0.0
-            
+
             if lot_return_pct > bench_return_pct:
                 trades_beating_bench += 1
             evaluated_bench_trades += 1
@@ -326,7 +331,7 @@ def render_tradebook_tab():
                 "total_gain_loss": 0.0,
                 "total_shares_rem": 0,
                 "total_shares_sold": 0,
-                "rows_processed": 0
+                "rows_processed": 0,
             }
         group_metrics[sig]["total_capital"] += r["Capital Invested (₹)"]
         group_metrics[sig]["total_gain_loss"] += r["Gain / Loss (₹)"]
@@ -386,7 +391,7 @@ def render_tradebook_tab():
 
     bench_cash_allocated = starting_cap - open_invested_total
     bench_total_nav = bench_cash_allocated + bench_open_live_val_total + bench_realized_pnl_total
-    
+
     bench_net_return_pct = (
         ((bench_total_nav - starting_cap) / starting_cap) * 100
         if starting_cap > 0
@@ -448,13 +453,13 @@ def render_tradebook_tab():
 
     selection_state = st.session_state.get("tb_manage_table", {"selection": {"rows": []}})
     selected_rows = selection_state.get("selection", {}).get("rows", [])
-    
+
     selected_trade_id = None
     if selected_rows and not df_tb_display.empty:
         idx = selected_rows[0]
         if idx < len(df_tb_display):
             selected_trade_id = df_tb_display.iloc[idx]["trade_id"]
-            
+
     current_trade_ids_list = df_tb_display["trade_id"].tolist() if not df_tb_display.empty else []
 
     # Calculate overall win rate for email summary
@@ -483,12 +488,12 @@ def render_tradebook_tab():
         val = trade_dict.get(prop_key, "")
         if isinstance(val, str) and val.strip():
             return val.strip()
-            
+
         if prop_key in ["entry_chart_url", "trade_notes"]:
             t_ticker = trade_dict.get("ticker")
             t_date = trade_dict.get("date_bought")
             t_price = float(trade_dict.get("buy_price", 0.0))
-            
+
             for other_tr in st.session_state.tradebook["trades"]:
                 if other_tr.get("ticker") == t_ticker and other_tr.get("date_bought") == t_date:
                     if abs(float(other_tr.get("buy_price", 0.0)) - t_price) < 0.01:
@@ -518,7 +523,7 @@ def render_tradebook_tab():
 
         with st.form("buy_trade_form", clear_on_submit=True):
             b_date = st.date_input("Date Bought:", value=date.today())
-            
+
             b_shares = st.number_input("Shares Bought:", min_value=1, value=1, step=1)
             b_price = st.number_input("Buy Price (₹):", min_value=0.0, value=0.0, step=1.0)
             b_sl = st.number_input("Initial Stop Loss Price (₹):", min_value=0.0, value=0.0, step=1.0)
@@ -577,7 +582,7 @@ def render_tradebook_tab():
             s_date = st.date_input("Date Sold:", value=date.today())
             s_shares = st.number_input("Shares Sold:", min_value=1, max_value=max_sell, value=max_sell, step=1)
             s_price = st.number_input("Sell Price (₹):", min_value=0.1, value=sel_lot["buy_price"], step=1.0)
-            
+
             exit_chart_url = st.text_input("Exit Chart Image URL(s) (Optional):", placeholder="Paste TradingView image link(s)...")
             st.caption("📝 Original notes are preserved. Add new exit notes below:")
             new_exit_notes = st.text_area("Exit Notes / Lessons (will be appended):", placeholder="What did you do well? What could be improved?")
@@ -585,7 +590,7 @@ def render_tradebook_tab():
             if st.form_submit_button("💾 Execute Exit / Partial Sell", use_container_width=True):
                 date_s_str = s_date.strftime("%Y-%m-%d")
                 nifty_close_sell = get_nifty500_price_fallback(date_s_str, df_mm_tb)
-                
+
                 final_notes = sel_lot.get("trade_notes", "")
                 if new_exit_notes.strip():
                     prefix = "\n\n--- Exit Notes ---\n" if final_notes.strip() else ""
@@ -640,7 +645,7 @@ def render_tradebook_tab():
 
         st.markdown(f"**Editing Trade:** {sel_tr.get('ticker')} | **Bought:** {sel_tr.get('date_bought')}")
         st.markdown("---")
-        
+
         with st.form("edit_trade_form"):
             e_status = st.selectbox("Status", ["OPEN", "CLOSED"], index=0 if sel_tr.get("status") == "OPEN" else 1)
             e_tick = st.text_input("Ticker", sel_tr.get("ticker", ""))
@@ -697,9 +702,9 @@ def render_tradebook_tab():
         if "review_modal_init_id" not in st.session_state or st.session_state["review_modal_init_id"] != initial_t_id:
             st.session_state["review_modal_init_id"] = initial_t_id
             st.session_state["review_modal_current_id"] = initial_t_id
-            
+
         curr_id = st.session_state["review_modal_current_id"]
-        
+
         if curr_id not in valid_trade_ids:
             if initial_t_id in valid_trade_ids:
                 curr_id = initial_t_id
@@ -707,9 +712,9 @@ def render_tradebook_tab():
             else:
                 st.error("Trade data not found in current view.")
                 return
-            
+
         curr_idx = valid_trade_ids.index(curr_id)
-        
+
         nav_col1, nav_col2, nav_col3 = st.columns([1, 2, 1])
         with nav_col1:
             st.button("⬅️ Previous Trade", disabled=(curr_idx == 0), on_click=update_curr_id, args=[valid_trade_ids[curr_idx - 1] if curr_idx > 0 else curr_id], use_container_width=True)
@@ -717,64 +722,64 @@ def render_tradebook_tab():
             st.markdown(f"<div style='text-align: center; padding-top: 5px; color: #a0aec0;'><b>Reviewing Trade {curr_idx + 1} of {len(valid_trade_ids)}</b></div>", unsafe_allow_html=True)
         with nav_col3:
             st.button("Next Trade ➡️", disabled=(curr_idx == len(valid_trade_ids) - 1), on_click=update_curr_id, args=[valid_trade_ids[curr_idx + 1] if curr_idx < len(valid_trade_ids) - 1 else curr_id], use_container_width=True)
-                
+
         st.markdown("---")
-        
+
         sel_tr = next((tr for tr in st.session_state.tradebook["trades"] if tr.get("id") == curr_id), None)
         p_row = next((r for r in processed_trade_rows if r["trade_id"] == curr_id), None)
-        
+
         st.markdown(f"### 🔍 {p_row['Ticker']} | {p_row['raw_status']}")
-        
+
         try:
-            d1 = pd.to_datetime(p_row['Date Bought'])
-            d2 = pd.to_datetime(p_row['Date Sold'] if p_row['Date Sold'] != 'N/A' else date.today())
+            d1 = pd.to_datetime(p_row["Date Bought"])
+            d2 = pd.to_datetime(p_row["Date Sold"] if p_row["Date Sold"] != "N/A" else date.today())
             days_held = max(1, (d2 - d1).days)
         except Exception:
             days_held = 1
-        
+
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Return %", f"{p_row['Abs Return %']:+.2f}%")
-        pnl_val = p_row['Gain / Loss (₹)']
+        pnl_val = p_row["Gain / Loss (₹)"]
         m2.metric("P&L (₹)", f"{'+' if pnl_val >= 0 else '-'}₹{abs(pnl_val):,.1f}")
-        m3.metric("R-Multiple", p_row['Realized R'] if p_row['raw_status'] == 'CLOSED' else "OPEN")
+        m3.metric("R-Multiple", p_row["Realized R"] if p_row["raw_status"] == "CLOSED" else "OPEN")
         m4.metric("Days Held", f"{days_held}d")
 
         st.markdown("---")
-        
+
         safe_entry_url = get_trade_property_with_fallback(sel_tr, "entry_chart_url")
         safe_trade_notes = get_trade_property_with_fallback(sel_tr, "trade_notes")
         safe_exit_url = sel_tr.get("exit_chart_url", "")
-        
+
         tab1, tab2, tab3 = st.tabs(["🟢 Entry Charts", "🔴 Exit Charts", "📝 Trade Notes & Lessons"])
-        
+
         def render_multi_charts(url_string):
             if not url_string:
                 st.info("No chart URLs provided.")
                 return
-                
-            urls = [u.strip() for u in re.split(r'[,;\s\n]+', url_string) if u.strip().startswith('http')]
+
+            urls = [u.strip() for u in re.split(r"[,;\s\n]+", url_string) if u.strip().startswith("http")]
             if not urls:
                 st.info("No valid URLs found. Make sure links start with http:// or https://")
                 return
-                
+
             for i, url in enumerate(urls):
                 st.markdown(
-                    f'''
+                    f"""
                     <div style="margin-bottom: 10px; border: 1px solid #475569; border-radius: 8px; overflow: hidden; background: #1e293b;">
                         <img src="{url}" style="width: 100%; display: block;">
                     </div>
-                    ''', 
-                    unsafe_allow_html=True
+                    """,
+                    unsafe_allow_html=True,
                 )
                 st.markdown(f"**🔗 [Open Chart {i+1} in Browser]({url})**")
                 st.markdown("<br>", unsafe_allow_html=True)
-        
+
         with tab1:
             render_multi_charts(safe_entry_url)
-            
+
         with tab2:
             render_multi_charts(safe_exit_url)
-            
+
         with tab3:
             notes = st.text_area("📝 Trade Notes & Lessons Learned:", value=safe_trade_notes, height=250, key=f"notes_area_{curr_id}")
             if st.button("💾 Save Notes", key=f"save_btn_{curr_id}", use_container_width=True):
@@ -812,7 +817,7 @@ def render_tradebook_tab():
     with ctrl_col3:
         if st.button("✏️ Edit", type="secondary", use_container_width=True, disabled=(selected_trade_id is None)): show_edit_modal(selected_trade_id)
     with ctrl_col4:
-        if st.button("👁️ Review", type="secondary", use_container_width=True, disabled=(selected_trade_id is None)): 
+        if st.button("👁️ Review", type="secondary", use_container_width=True, disabled=(selected_trade_id is None)):
             show_review_modal(selected_trade_id, current_trade_ids_list)
     with ctrl_col5:
         if st.button("⚙️ Config", type="secondary", use_container_width=True): show_config_modal()
@@ -832,8 +837,8 @@ def render_tradebook_tab():
         float_cols_2dec = [
             "Buy Price (₹)", "Initial SL (₹)", "Current / Sold Price (₹)",
             "Gain / Loss (₹)", "Booked Value (₹)", "Realised Gains (₹)",
-            "Abs Return %", "Avg Ret %", "Total Ret (₹)", "Unrealised Value (₹)", 
-            "Capital Invested (₹)", "Current Value (₹)", "Allocation %", "Portfolio Risk %"
+            "Abs Return %", "Avg Ret %", "Total Ret (₹)", "Unrealised Value (₹)",
+            "Capital Invested (₹)", "Current Value (₹)", "Allocation %", "Portfolio Risk %",
         ]
         for fc in float_cols_2dec:
             if fc in df_tb_display.columns:
@@ -857,7 +862,7 @@ def render_tradebook_tab():
                 avg_ret_list.append(None)
                 tot_ret_list.append(None)
                 port_risk_list.append(None)
-                
+
         df_tb_display["S.No."] = sno_display_list
         df_tb_display["Avg Ret %"] = avg_ret_list
         df_tb_display["Total Ret (₹)"] = tot_ret_list
@@ -867,13 +872,13 @@ def render_tradebook_tab():
             "S.No.", "Ticker", "Status", "Shares Bought", "Date Bought", "Buy Price (₹)",
             "Initial SL (₹)", "Current / Sold Price (₹)", "Gain / Loss (₹)", "Realized R",
             "Shares Sold", "Booked Value (₹)", "Realised Gains (₹)", "Shares Remaining",
-            "Abs Return %", "Unrealised Value (₹)", "Capital Invested (₹)", 
+            "Abs Return %", "Unrealised Value (₹)", "Capital Invested (₹)",
             "Current Value (₹)", "Allocation %", "Portfolio Risk %", "Avg Ret %", "Total Ret (₹)",
         ]
 
         st.subheader(f"📋 Tradebook ({len(df_tb_display)} Rows)")
         st.caption("💡 Select a row to Edit, Delete, Log an Exit, or Review your charts.")
-        
+
         st.dataframe(
             df_tb_display[tb_table_columns],
             use_container_width=True,
@@ -893,7 +898,7 @@ def render_tradebook_tab():
         st.caption("Monthly cumulative equity curve, multi-year performance matrix, and monthly execution breakdown.")
 
         all_closed_lots = [t for t in processed_trade_rows if t["Shares Sold"] > 0]
-        
+
         if all_closed_lots:
             df_perf_raw = pd.DataFrame(all_closed_lots)
             df_perf_raw["Date_DT"] = pd.to_datetime(df_perf_raw["Date Sold"], errors="coerce")
@@ -924,13 +929,13 @@ def render_tradebook_tab():
                 "Realised Gains (₹)": g["Realised Gains (₹)"].sum(),
                 "Abs Return %": weighted_abs_return(g),
                 "Realized R Num": g["Realized R Num"].sum(),
-                "Holding_Days": g["Holding_Days"].max()
+                "Holding_Days": g["Holding_Days"].max(),
             })).reset_index().sort_values(by="Date_DT", ascending=True)
 
             # 1. Multi-Year Monthly P&L Matrix
             all_years = sorted(df_perf["Year"].unique().tolist(), reverse=True)
             month_abbrs = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-            
+
             matrix_data = []
             for y in all_years:
                 row_dict = {"Year": str(y)}
@@ -970,7 +975,7 @@ def render_tradebook_tab():
             # 2. Clean Monthly Cumulative Equity Curve
             df_monthly_agg = df_perf.groupby(["Year", "Month"]).agg(
                 Monthly_PnL=("Realised Gains (₹)", "sum"),
-                Date_Key=("Date_DT", "max")
+                Date_Key=("Date_DT", "max"),
             ).reset_index().sort_values("Date_Key")
 
             df_monthly_agg["Return_%"] = (df_monthly_agg["Monthly_PnL"] / starting_cap) * 100
@@ -980,7 +985,7 @@ def render_tradebook_tab():
             cum_vals = list(df_monthly_agg["Return_%"].cumsum())
 
             fig_equity = go.Figure()
-            
+
             fig_equity.add_trace(
                 go.Scatter(
                     x=x_labels,
@@ -1010,13 +1015,13 @@ def render_tradebook_tab():
             c_header, c_filter = st.columns([4, 1])
             with c_header:
                 st.markdown("#### 🎯 Monthly Execution & Risk-Reward Breakdown")
-            
+
             available_years_exec = sorted(df_perf["Year"].dropna().astype(int).unique().tolist(), reverse=True)
             with c_filter:
                 selected_exec_year = st.selectbox("Select Year", options=available_years_exec, label_visibility="collapsed", key="exec_filter_year")
-            
+
             df_perf_filtered = df_perf[df_perf["Year"] == selected_exec_year]
-            
+
             monthly_groups = list(df_perf_filtered.groupby(["Year", "Month"]))
             monthly_groups.sort(key=lambda x: (x[0][0], x[0][1]), reverse=True)
 
@@ -1036,21 +1041,21 @@ def render_tradebook_tab():
                 m_label = group["Date_DT"].iloc[0].strftime("%b %Y")
                 trades_cnt = len(group)
                 tot_r = group["Realized R Num"].sum()
-                
+
                 wins = group[group["Realised Gains (₹)"] > 0]
                 losses = group[group["Realised Gains (₹)"] <= 0]
                 win_pct = (len(wins) / trades_cnt) * 100 if trades_cnt > 0 else 0.0
-                
+
                 avg_gain = wins["Abs Return %"].mean() if not wins.empty else 0.0
                 avg_loss = abs(losses["Abs Return %"].mean()) if not losses.empty else 0.0
                 rrr = (avg_gain / avg_loss) if avg_loss > 0 else avg_gain
-                
+
                 biggest_gain = group["Abs Return %"].max()
                 biggest_loss = group["Abs Return %"].min()
-                
+
                 avg_days_win = wins["Holding_Days"].mean() if not wins.empty else 0.0
                 avg_days_loss = losses["Holding_Days"].mean() if not losses.empty else 0.0
-                
+
                 m_trades_list.append(trades_cnt)
                 m_total_r_list.append(tot_r)
                 m_rrr_list.append(rrr)
@@ -1130,11 +1135,10 @@ def render_tradebook_tab():
         all_setups_chronological = sorted(
             setup_dict.values(),
             key=lambda x: (x.get("date_bought", "1900-01-01"), x.get("date_sold", "1900-01-01")),
-            reverse=True
+            reverse=True,
         )
 
         # 2. Evaluate Completed / Tested Setups for Win Rate & Payoff
-        # A setup is evaluated if it is 100% closed OR has realized partial gains
         evaluated_setups = [
             s for s in all_setups_chronological
             if (not s["is_open"]) or (s["shares_sold"] > 0)
@@ -1147,11 +1151,11 @@ def render_tradebook_tab():
         if total_evaluated > 0:
             wins = [s for s in evaluated_setups if s["total_ret_inr"] > 0 or s["realized_gains"] > 0]
             losses = [s for s in evaluated_setups if s["total_ret_inr"] <= 0 and s["realized_gains"] <= 0 and not s["is_open"]]
-            
+
             win_count = len(wins)
             loss_count = len(losses)
             eval_total = max(1, win_count + loss_count)
-            
+
             # Key Calculations
             win_rate = (win_count / eval_total) * 100
             win_rate_dec = win_count / eval_total
@@ -1159,13 +1163,13 @@ def render_tradebook_tab():
 
             avg_win_inr = sum(s["total_ret_inr"] for s in wins) / win_count if win_count > 0 else 0.0
             avg_loss_inr = abs(sum(s["total_ret_inr"] for s in losses)) / loss_count if loss_count > 0 else 0.0
-            
+
             avg_win_pct = (sum((s["total_ret_inr"] / s["total_cap"] * 100) for s in wins if s["total_cap"] > 0) / win_count) if win_count > 0 else 0.0
             avg_loss_pct = abs(sum((s["total_ret_inr"] / s["total_cap"] * 100) for s in losses if s["total_cap"] > 0) / loss_count) if loss_count > 0 else 0.0
 
             rr_monetary = avg_win_inr / avg_loss_inr if avg_loss_inr > 0 else avg_win_inr
             rr_ratio = avg_win_pct / avg_loss_pct if avg_loss_pct > 0 else avg_win_pct
-            
+
             # The Expectancy Engine
             expectancy_inr = (win_rate_dec * avg_win_inr) - (loss_rate_dec * avg_loss_inr)
 
@@ -1174,11 +1178,9 @@ def render_tradebook_tab():
             last_outcome = None
 
             for s in all_setups_chronological:
-                # Determine if setup gave positive traction
                 is_working = (s["total_ret_inr"] > 0) or (s["realized_gains"] > 0)
                 is_failed = (s["total_ret_inr"] <= 0) and (not s["is_open"])
 
-                # Skip completely untested, freshly opened break-even positions
                 if not is_working and not is_failed:
                     continue
 
@@ -1203,6 +1205,7 @@ def render_tradebook_tab():
 
             # Calculate average holding days for completed portions
             closed_lots = [t for t in processed_trade_rows if t["raw_status"] == "CLOSED"]
+
             def calc_days(t):
                 try:
                     d1 = datetime.strptime(t["Date Bought"], "%Y-%m-%d")
@@ -1235,7 +1238,7 @@ def render_tradebook_tab():
         k6, k7, k8, k9 = st.columns(4)
         with k6: st.metric("Avg Days Held (Winners)", f"{avg_days_win:.1f} Days")
         with k7: st.metric("Avg Days Held (Losers)", f"{avg_days_loss:.1f} Days")
-        with k8: 
+        with k8:
             exp_sign = "+" if expectancy_inr > 0 else "-" if expectancy_inr < 0 else ""
             st.metric("Expectancy (Per Setup)", f"{exp_sign}₹{abs(expectancy_inr):,.0f}", f"Edge: {'🟢 Positive' if expectancy_inr > 0 else '🔴 Negative' if expectancy_inr < 0 else '⚪ Neutral'}")
         with k9: st.metric("Progressive Exposure Streak", streak_label)
@@ -1243,7 +1246,7 @@ def render_tradebook_tab():
         # --- TRADING PERFORMANCE VISUAL CALENDAR ---
         st.markdown("---")
         st.subheader("📅 Trading Performance Calendar")
-        
+
         if len(all_closed_lots) == 0:
             st.info("No closed trades available to generate the Trading Calendar yet.")
         else:
@@ -1251,21 +1254,21 @@ def render_tradebook_tab():
             df_closed_cal["Date_DT"] = pd.to_datetime(df_closed_cal["Date Sold"], errors="coerce")
             df_closed_cal = df_closed_cal.dropna(subset=["Date_DT"]).sort_values(by="Date_DT", ascending=True)
 
-            df_closed_cal['Month_Year'] = df_closed_cal['Date_DT'].dt.strftime('%b %Y')
-            months = df_closed_cal['Month_Year'].unique().tolist()
+            df_closed_cal["Month_Year"] = df_closed_cal["Date_DT"].dt.strftime("%b %Y")
+            months = df_closed_cal["Month_Year"].unique().tolist()
             months.reverse()
 
             cal_col1, cal_col2 = st.columns([1, 3])
             with cal_col1:
                 selected_month_str = st.selectbox("Select Month to Display", months, label_visibility="collapsed")
-            
-            selected_dt = datetime.strptime(selected_month_str, '%b %Y')
+
+            selected_dt = datetime.strptime(selected_month_str, "%b %Y")
             target_year, target_month = selected_dt.year, selected_dt.month
 
-            month_data = df_closed_cal[(df_closed_cal['Date_DT'].dt.year == target_year) & (df_closed_cal['Date_DT'].dt.month == target_month)]
-            monthly_pnl = month_data['Realised Gains (₹)'].sum()
-            monthly_trades = month_data['Ticker'].count()
-            
+            month_data = df_closed_cal[(df_closed_cal["Date_DT"].dt.year == target_year) & (df_closed_cal["Date_DT"].dt.month == target_month)]
+            monthly_pnl = month_data["Realised Gains (₹)"].sum()
+            monthly_trades = month_data["Ticker"].count()
+
             monthly_color_hex = "#63BE7B" if monthly_pnl > 0 else "#F8696B" if monthly_pnl < 0 else "#A0A5B5"
 
             with cal_col2:
@@ -1276,8 +1279,8 @@ def render_tradebook_tab():
 
             daily_pnl = df_closed_cal.groupby(df_closed_cal["Date_DT"].dt.date).agg(
                 pnl=("Realised Gains (₹)", "sum"),
-                trades=("Ticker", "count")
-            ).to_dict('index')
+                trades=("Ticker", "count"),
+            ).to_dict("index")
 
             html = "<style>"
             html += ".cal-wrapper { overflow-x: auto; margin-top: 10px; padding-bottom: 10px; }"
@@ -1308,9 +1311,9 @@ def render_tradebook_tab():
                     if day.month != target_month:
                         html += "<td class='cal-cell cal-cell-empty'></td>"
                     else:
-                        day_data = daily_pnl.get(day, {'pnl': 0, 'trades': 0})
-                        pnl = day_data['pnl']
-                        trades = day_data['trades']
+                        day_data = daily_pnl.get(day, {"pnl": 0, "trades": 0})
+                        pnl = day_data["pnl"]
+                        trades = day_data["trades"]
                         week_pnl += pnl
                         week_trades += trades
 
