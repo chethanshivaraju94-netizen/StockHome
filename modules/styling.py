@@ -1,6 +1,7 @@
 import pandas as pd
 import streamlit as st
 
+
 def get_left_aligned_column_config(col_list):
     cfg = {}
     for col in col_list:
@@ -22,17 +23,23 @@ def get_left_aligned_column_config(col_list):
             cfg[col] = st.column_config.NumberColumn(
                 "RS Rating", alignment="left", format="%d", width=95
             )
-        elif col in ["Date", "Sector", "Date Bought", "Date Sold", "Status"]:
+        elif col in ["Date", "Date Bought", "Date Sold", "Status"]:
             cfg[col] = st.column_config.Column(col, alignment="left", width=130)
-        elif col == "Fundamental":
+        elif col in ["Fundamental", "Catalyst"]:
             cfg[col] = st.column_config.Column(col, alignment="left", width=155)
+        elif col == "Detected_Pattern":
+            cfg[col] = st.column_config.Column(col, alignment="left", width=210)
         elif "Rank Velocity" in col:
             cfg[col] = st.column_config.NumberColumn(
                 col, alignment="left", format="%+d", width=125
             )
-        elif col in ["Sector", "Basic Industry"]:
-            cfg[col] = st.column_config.Column(col, alignment="left", width=220)
+        elif col == "Macro":
+            cfg[col] = st.column_config.Column(col, alignment="left", width=175)
+        elif col == "Sector":
+            cfg[col] = st.column_config.Column(col, alignment="left", width=215)
         elif col == "Industry":
+            cfg[col] = st.column_config.Column(col, alignment="left", width=230)
+        elif col == "Basic Industry":
             cfg[col] = st.column_config.Column(col, alignment="left", width=250)
         elif col in ["Close", "Change %", "ADR %", "Rel Vol"]:
             cfg[col] = st.column_config.Column(col, alignment="left", width=85)
@@ -44,7 +51,7 @@ def get_left_aligned_column_config(col_list):
             "Market Cap (₹ Cr)", "Buy Price (₹)", "Initial SL (₹)",
             "Current / Sold Price (₹)", "Capital Invested (₹)", "Current Value (₹)",
             "Booked Value (₹)", "Unrealised Value (₹)", "Gain / Loss (₹)",
-            "Realised Gains (₹)", "Total Return (₹)"
+            "Realised Gains (₹)", "Total Return (₹)",
         ]:
             cfg[col] = st.column_config.Column(col, alignment="left", width=140)
         elif col in ["Abs Return %", "Allocation %", "Realized R", "Win Rate %", "Day"]:
@@ -53,11 +60,12 @@ def get_left_aligned_column_config(col_list):
             cfg[col] = st.column_config.Column(col, alignment="left", width=115)
         elif col == "% Share":
             cfg[col] = st.column_config.Column(col, alignment="left", width=90)
-        elif col in ["% of Sector Total", "% of Industry Total"]:
-            cfg[col] = st.column_config.Column(col, alignment="left", width=145)
+        elif col in ["% of Sector Total", "% of Industry Total", "% of Basic Industry Total"]:
+            cfg[col] = st.column_config.Column(col, alignment="left", width=155)
         else:
             cfg[col] = st.column_config.Column(col, alignment="left", width=110)
     return cfg
+
 
 def color_scale_3pt(val, v_min, v_mid, v_max, c_min=(248, 105, 107), c_mid=(255, 255, 255), c_max=(99, 190, 123)):
     if pd.isna(val) or val == "" or str(val).strip() == "":
@@ -83,6 +91,7 @@ def color_scale_3pt(val, v_min, v_mid, v_max, c_min=(248, 105, 107), c_mid=(255,
         b = int(c_mid[2] + (c_max[2] - c_mid[2]) * ratio)
     return f"background-color: #{r:02X}{g:02X}{b:02X}; color: #000000;"
 
+
 def color_scale_2pt(val, v_min, v_max, c_min=(255, 255, 255), c_max=(99, 190, 123)):
     if pd.isna(val) or val == "" or str(val).strip() == "":
         return ""
@@ -102,6 +111,7 @@ def color_scale_2pt(val, v_min, v_max, c_min=(255, 255, 255), c_max=(99, 190, 12
         b = int(c_min[2] + (c_max[2] - c_min[2]) * ratio)
     return f"background-color: #{r:02X}{g:02X}{b:02X}; color: #000000;"
 
+
 def color_binary_badge(val):
     v_str = str(val).strip().lower()
     if v_str in ["yes", "up"]:
@@ -110,17 +120,23 @@ def color_binary_badge(val):
         return "background-color: #F8696B; color: #000000; font-weight: bold;"
     return ""
 
+
 def safe_map(styler, func, subset=None):
     if hasattr(styler, "map"):
         return styler.map(func, subset=subset)
     else:
         return styler.applymap(func, subset=subset)
 
+
 def style_market_monitor(df):
     styler = df.style
     format_dict = {}
     int_cols = ["Up 4% Today", "Down 4% Today", "Advances", "Declines", "52W Highs", "52W Lows"]
-    float_cols = ["5 Day Ratio", "10 Day Ratio", "A/D Ratio", "Volume Breadth", "> 200 SMA (%)", "> 50 SMA (%)", "> 20 EMA (%)", "> 10 EMA (%)", "Nifty 500 Close", "Nifty 500 Chg %"]
+    float_cols = [
+        "5 Day Ratio", "10 Day Ratio", "A/D Ratio", "Volume Breadth",
+        "> 200 SMA (%)", "> 50 SMA (%)", "> 20 EMA (%)", "> 10 EMA (%)",
+        "Nifty 500 Close", "Nifty 500 Chg %",
+    ]
     for col in int_cols:
         if col in df.columns:
             format_dict[col] = "{:.0f}"
@@ -150,6 +166,7 @@ def style_market_monitor(df):
     except Exception:
         pass
     return styler
+
 
 def style_sector_heatmap(df):
     styler = df.style
@@ -185,6 +202,7 @@ def style_sector_heatmap(df):
         pass
     return styler
 
+
 def style_rotation_tracker(df):
     styler = df.style
     sec_cols = [c for c in df.columns if c != "Date"]
@@ -206,6 +224,7 @@ def style_rotation_tracker(df):
     except Exception:
         pass
     return styler
+
 
 def is_circuit_stock_badge(row, bands_map):
     sym = str(row.get("name", "")).replace("🚨", "").strip().upper()
