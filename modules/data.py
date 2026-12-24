@@ -1528,3 +1528,486 @@ def fetch_historical_data_yf_v7(symbols_tuple, period="3mo"):
                 pass
 
     return data_dict, sym_map
+
+
+# ==========================================
+# STOCK RESEARCH, FUNDAMENTALS & PEER ENGINE
+# ==========================================
+
+BENCHMARK_TICKER_MAP = {
+    "Nifty 500 (^CRSLDX)": "^CRSLDX",
+    "Nifty 50 (^NSEI)": "^NSEI",
+    "Nifty Midcap 150 ETF (MID150BEES)": "MID150BEES.NS",
+    "Nifty Smallcap 250 ETF (HDFCSML250)": "HDFCSML250.NS",
+    "Nifty Bank (^NSEBANK)": "^NSEBANK",
+    "None": None,
+}
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def get_nse_stock_directory():
+    """Returns {SYMBOL: Company Name} from nse_stock_master.csv for instant autocomplete search."""
+    text = _fetch_repo_text_file("nse_stock_master.csv")
+    directory = {}
+    if text:
+        reader = csv.DictReader(io.StringIO(text))
+        for row in reader:
+            sym = (row.get("symbol") or "").strip().upper()
+            comp = (row.get("company") or "").strip()
+            if sym:
+                directory[sym] = comp or sym
+    return directory
+
+
+def resolve_official_nse_symbol(raw_sym):
+    """Maps any TV/NSE symbol (e.g. M_M, BAJAJ_AUTO, ZOMATO) to official NSE symbol (M&M, BAJAJ-AUTO, ETERNAL)."""
+    base_master = load_nse_master_csv()
+    rename_map = load_symbol_changes_csv()
+    official_lookup = {_norm_sym(sym): sym for sym in base_master}
+    norm_rename = dict(rename_map)
+    for old_s, new_s in rename_map.items():
+        norm_rename.setdefault(_norm_sym(old_s), new_s)
+    return get_screener_symbol(raw_sym, official_lookup=official_lookup, rename_map=norm_rename)
+
+
+def _to_tv_nse_ticker(sym):
+    """Converts official NSE symbol (M&M, BAJAJ-AUTO) to TradingView ticker (NSE:M_M, NSE:BAJAJ_AUTO)."""
+    clean = str(sym).replace("🚨", "").split(":")[-1].strip().upper()
+    tv_sym = re.sub(r"[^A-Z0-9.]+", "_", clean).strip("_")
+    return f"NSE:{tv_sym}"
+
+
+def _flatten_yf_df(df):
+    if df is None or df.empty:
+        return pd.DataFrame()
+    out = df.copy()
+    if isinstance(out.columns, pd.MultiIndex):
+        out.columns = out.columns.get_level_values(0)
+    keep = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in out.columns]
+    out = out[keep].dropna(subset=["Close"])
+    if out.index.tz is not None:
+        out.index = out.index.tz_localize(None)
+    return out
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_stock_chart_data(symbol, period="2y", interval="1d", benchmark_ticker="^CRSLDX"):
+    """
+    Fetches OHLCV for the stock + benchmark + earnings dates via Yahoo Finance.
+    Always pulls enough lead-in history so 200 SMA & 52W RS Highs compute cleanly.
+    """
+    official_sym = resolve_official_nse_symbol(symbol)
+    yf_sym = f"{official_sym}.NS"
+
+    fetch_period_map = {
+        "3M": "2y",
+        "6M": "2y",
+        "1Y": "2y",
+        "2Y": "3y",
+        "3Y": "5y",
+        "5Y": "10y",
+    }
+    dl_period = fetch_period_map.get(period, "2y")
+    if interval == "1wk" and dl_period in ("2y", "3y"):
+        dl_period = "5y"
+
+    df_stock = pd.DataFrame()
+    for candidate in dict.fromkeys([yf_sym, f"{_norm_sym(symbol)}.NS"]):
+        try:
+            raw = yf.download(candidate, period=dl_period, interval=interval, progress=False, auto_adjust=True)
+            df_stock = _flatten_yf_df(raw)
+            if not df_stock.empty:
+                yf_sym = candidate
+                break
+        except Exception:
+            continue
+
+    df_bench = pd.DataFrame()
+    if benchmark_ticker and not df_stock.empty:
+        try:
+            raw_b = yf.download(benchmark_ticker, period=dl_period, interval=interval, progress=False, auto_adjust=True)
+            df_bench = _flatten_yf_df(raw_b)
+        except Exception:
+            df_bench = pd.DataFrame()
+
+    earnings_dates = []
+    try:
+        tk = yf.Ticker(yf_sym)
+        ed = tk.get_earnings_dates(limit=12)
+        if ed is not None and not ed.empty:
+            idx = ed.index
+            if idx.tz is not None:
+                idx = idx.tz_localize(None)
+            earnings_dates = [pd.Timestamp(d).normalize() for d in idx]
+    except Exception:
+        pass
+
+    return df_stock, df_bench, earnings_dates
+
+
+def _parse_screener_data_table(section):
+    """Parses a Screener.in <table class='data-table'> into (periods_list, {row_label_lower: [floats]})."""
+    if not section:
+        return [], {}
+    table = section.find("table", class_="data-table")
+    if not table:
+        return [], {}
+
+    headers = [th.get_text(" ", strip=True) for th in table.find_all("th")]
+    if len(headers) < 2:
+        return [], {}
+    periods = headers[1:]
+
+    rows_map = {}
+    tbody = table.find("tbody") or table
+    for tr in tbody.find_all("tr"):
+        tds = tr.find_all("td")
+        if len(tds) < 2:
+            continue
+        raw_label = tds[0].get_text(" ", strip=True)
+        label = re.sub(r"\s*\+\s*$", "", raw_label).strip().lower()
+        vals = []
+        for td in tds[1 : 1 + len(periods)]:
+            txt = td.get_text(" ", strip=True).replace(",", "").replace("%", "")
+            try:
+                vals.append(float(txt))
+            except ValueError:
+                vals.append(None)
+        if label:
+            rows_map[label] = vals
+    return periods, rows_map
+
+
+def _pick_row(rows_map, candidates):
+    for key in candidates:
+        if key in rows_map:
+            return rows_map[key]
+    for key in candidates:
+        for k, v in rows_map.items():
+            if k.startswith(key):
+                return v
+    return []
+
+
+def _pct_growth(curr, prev):
+    if curr is None or prev is None or pd.isna(curr) or pd.isna(prev) or prev == 0:
+        return None
+    return round(((curr - prev) / abs(prev)) * 100.0, 2)
+
+
+def _fmt_period_short(p_str):
+    m = re.match(r"^([A-Za-z]{3})\s+(\d{4})$", str(p_str).strip())
+    if m:
+        return f"{m.group(1)}-{m.group(2)[-2:]}"
+    return str(p_str).strip()
+
+
+def _extract_yf_bs_yoy_map(bs_df, lag):
+    """Computes Inventory YoY% and Receivables YoY% keyed by 'Mon-YY' from a yfinance balance sheet."""
+    inv_map, rec_map = {}, {}
+    if bs_df is None or bs_df.empty:
+        return inv_map, rec_map
+
+    cols_sorted = sorted(bs_df.columns)
+    row_lookup = {str(idx).strip().lower(): idx for idx in bs_df.index}
+
+    def _find_series(names):
+        for n in names:
+            if n in row_lookup:
+                return bs_df.loc[row_lookup[n], cols_sorted]
+        return None
+
+    inv_s = _find_series(["inventory", "inventories"])
+    rec_s = _find_series(["accounts receivable", "receivables", "gross accounts receivable"])
+
+    for i, dt_col in enumerate(cols_sorted):
+        if i < lag:
+            continue
+        lbl = pd.Timestamp(dt_col).strftime("%b-%y")
+        if inv_s is not None:
+            inv_map[lbl] = _pct_growth(inv_s.iloc[i], inv_s.iloc[i - lag])
+        if rec_s is not None:
+            rec_map[lbl] = _pct_growth(rec_s.iloc[i], rec_s.iloc[i - lag])
+
+    return inv_map, rec_map
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_stock_company_and_fundamentals(symbol):
+    """
+    Combines Screener.in (Quarterly P&L, Annual P&L, Ratios, Shareholding, About)
+    with Yahoo Finance (Business Summary, Free Float, Inventory/Receivables YoY%).
+    """
+    official_sym = resolve_official_nse_symbol(symbol)
+    yf_sym = f"{official_sym}.NS"
+
+    result = {
+        "company_name": official_sym,
+        "about": "",
+        "website": "",
+        "free_float_str": "N/A",
+        "ratios": {},
+        "quarterly_df": pd.DataFrame(),
+        "annual_df": pd.DataFrame(),
+        "shareholding_df": pd.DataFrame(),
+    }
+
+    # 1. Yahoo Finance info + balance sheets (Company Info, Free Float, Inv/Rec YoY%)
+    inv_q_map, rec_q_map, inv_a_map, rec_a_map = {}, {}, {}, {}
+    try:
+        tk = yf.Ticker(yf_sym)
+        info = tk.info or {}
+        result["company_name"] = info.get("longName") or info.get("shortName") or official_sym
+        result["about"] = (info.get("longBusinessSummary") or "").strip()
+        result["website"] = info.get("website") or ""
+
+        float_sh = info.get("floatShares")
+        if float_sh and float_sh > 0:
+            if float_sh >= 1e9:
+                result["free_float_str"] = f"{float_sh / 1e9:.2f}B"
+            elif float_sh >= 1e7:
+                result["free_float_str"] = f"{float_sh / 1e7:.2f} Cr"
+            else:
+                result["free_float_str"] = f"{float_sh / 1e6:.2f}M"
+
+        try:
+            inv_a_map, rec_a_map = _extract_yf_bs_yoy_map(tk.balance_sheet, lag=1)
+        except Exception:
+            pass
+        try:
+            inv_q_map, rec_q_map = _extract_yf_bs_yoy_map(tk.quarterly_balance_sheet, lag=4)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+    # 2. Screener.in HTML (Consolidated first for full group numbers, standalone fallback)
+    session = _make_screener_session()
+    encoded_sym = quote(official_sym, safe="&-")
+    soup = None
+    for path in (f"/company/{encoded_sym}/consolidated/", f"/company/{encoded_sym}/"):
+        html, status = _fetch_screener_page(f"https://www.screener.in{path}", session=session)
+        if status == 200 and html:
+            cand = BeautifulSoup(html, "html.parser")
+            if cand.find(id="quarters") or cand.find(id="profit-loss"):
+                soup = cand
+                break
+
+    if soup:
+        if not result["about"]:
+            about_div = soup.select_one(".company-profile .about p") or soup.select_one(".about p")
+            if about_div:
+                result["about"] = about_div.get_text(" ", strip=True)
+
+        top_ratios = soup.find(id="top-ratios")
+        if top_ratios:
+            for li in top_ratios.find_all("li"):
+                k_el = li.find("span", class_="name")
+                v_el = li.find("span", class_="nowrap")
+                if k_el and v_el:
+                    k_txt = k_el.get_text(" ", strip=True)
+                    v_txt = re.sub(r"\s+", " ", v_el.get_text(" ", strip=True))
+                    if k_txt and v_txt:
+                        result["ratios"][k_txt] = v_txt
+
+        # Quarterly Fundamentals Table (last 6 quarters)
+        q_periods, q_rows = _parse_screener_data_table(soup.find(id="quarters"))
+        if q_periods:
+            sales_q = _pick_row(q_rows, ["sales", "revenue"])
+            opm_q = _pick_row(q_rows, ["opm %", "financing margin %"])
+            np_q = _pick_row(q_rows, ["net profit"])
+            eps_q = _pick_row(q_rows, ["eps in rs"])
+
+            q_records = []
+            valid_indices = [i for i, p in enumerate(q_periods) if re.match(r"^[A-Za-z]{3}\s+\d{4}$", p)]
+            for i in reversed(valid_indices[-6:]):
+                p_lbl = _fmt_period_short(q_periods[i])
+                s_curr = sales_q[i] if i < len(sales_q) else None
+                s_prev_y = sales_q[i - 4] if i >= 4 and (i - 4) < len(sales_q) else None
+                s_prev_q = sales_q[i - 1] if i >= 1 and (i - 1) < len(sales_q) else None
+
+                e_curr = eps_q[i] if i < len(eps_q) else None
+                e_prev_y = eps_q[i - 4] if i >= 4 and (i - 4) < len(eps_q) else None
+                e_prev_q = eps_q[i - 1] if i >= 1 and (i - 1) < len(eps_q) else None
+
+                opm_val = opm_q[i] if i < len(opm_q) else None
+                np_val = np_q[i] if i < len(np_q) else None
+                npm_val = round((np_val / s_curr) * 100.0, 2) if (np_val is not None and s_curr and s_curr != 0) else None
+
+                q_records.append({
+                    "Period": p_lbl,
+                    "EPS YoY%": _pct_growth(e_curr, e_prev_y),
+                    "EPS QoQ%": _pct_growth(e_curr, e_prev_q),
+                    "Sale YoY%": _pct_growth(s_curr, s_prev_y),
+                    "Sale QoQ%": _pct_growth(s_curr, s_prev_q),
+                    "OPM %": opm_val,
+                    "NPM %": npm_val,
+                    "Inv YoY%": inv_q_map.get(p_lbl) if p_lbl in inv_q_map else inv_a_map.get(p_lbl),
+                    "Rec YoY%": rec_q_map.get(p_lbl) if p_lbl in rec_q_map else rec_a_map.get(p_lbl),
+                })
+            result["quarterly_df"] = pd.DataFrame(q_records)
+
+        # Annual Fundamentals Table (last 5 fiscal years)
+        a_periods, a_rows = _parse_screener_data_table(soup.find(id="profit-loss"))
+        if a_periods:
+            sales_a = _pick_row(a_rows, ["sales", "revenue"])
+            opm_a = _pick_row(a_rows, ["opm %", "financing margin %"])
+            np_a = _pick_row(a_rows, ["net profit"])
+            eps_a = _pick_row(a_rows, ["eps in rs"])
+
+            a_records = []
+            valid_indices = [i for i, p in enumerate(a_periods) if re.match(r"^[A-Za-z]{3}\s+\d{4}$", p)]
+            for i in reversed(valid_indices[-5:]):
+                p_lbl = _fmt_period_short(a_periods[i])
+                s_curr = sales_a[i] if i < len(sales_a) else None
+                s_prev = sales_a[i - 1] if i >= 1 and (i - 1) < len(sales_a) else None
+
+                e_curr = eps_a[i] if i < len(eps_a) else None
+                e_prev = eps_a[i - 1] if i >= 1 and (i - 1) < len(eps_a) else None
+
+                opm_val = opm_a[i] if i < len(opm_a) else None
+                np_val = np_a[i] if i < len(np_a) else None
+                npm_val = round((np_val / s_curr) * 100.0, 2) if (np_val is not None and s_curr and s_curr != 0) else None
+
+                a_records.append({
+                    "Period": p_lbl,
+                    "EPS YoY%": _pct_growth(e_curr, e_prev),
+                    "Sale YoY%": _pct_growth(s_curr, s_prev),
+                    "OPM %": opm_val,
+                    "NPM %": npm_val,
+                    "Inv YoY%": inv_a_map.get(p_lbl),
+                    "Rec YoY%": rec_a_map.get(p_lbl),
+                })
+            result["annual_df"] = pd.DataFrame(a_records)
+
+        # Institutional Shareholding Pattern (last 4 quarters)
+        sh_periods, sh_rows = _parse_screener_data_table(soup.find(id="shareholding"))
+        if sh_periods and sh_rows:
+            last_p = sh_periods[-4:]
+            sh_data = []
+            for label_key, disp_name in [
+                ("promoters", "Promoters %"),
+                ("fiis", "FIIs %"),
+                ("diis", "DIIs %"),
+                ("public", "Public %"),
+            ]:
+                vals = _pick_row(sh_rows, [label_key])
+                if vals:
+                    row_d = {"Holder": disp_name}
+                    for p_lbl, v in zip(last_p, vals[-len(last_p):]):
+                        row_d[_fmt_period_short(p_lbl)] = f"{v:.2f}%" if v is not None else "—"
+                    sh_data.append(row_d)
+            if sh_data:
+                result["shareholding_df"] = pd.DataFrame(sh_data)
+
+    return result
+
+
+def fetch_peer_group_table(symbol, peer_level="Basic Industry", vol_period_days=60):
+    """
+    Fetches full Screener-equivalent live metrics for every NSE stock in the same
+    Basic Industry / Industry / Sector, computes Peer Rank by RS Rating,
+    and pins the searched stock to Row 1.
+    Returns (peer_df, target_classification_dict, group_name, target_rank, total_peers).
+    """
+    merged_master, rename_map = get_merged_classification_master()
+    norm_master, norm_rename, _ = _build_symbol_lookup_indexes(merged_master, rename_map)
+
+    target_entry = _lookup_symbol_entry(symbol, merged_master, rename_map, norm_master, norm_rename)
+    if not target_entry:
+        target_entry = {
+            "Macro": "Unclassified",
+            "Sector": "Unclassified",
+            "Industry": "Unclassified",
+            "Basic Industry": "Unclassified",
+        }
+
+    group_name = target_entry.get(peer_level, "Unclassified")
+    peer_syms = []
+    if group_name and group_name != "Unclassified":
+        for s, entry in merged_master.items():
+            if entry.get(peer_level) == group_name:
+                peer_syms.append(s)
+
+    target_official = resolve_official_nse_symbol(symbol)
+    if target_official and target_official not in peer_syms:
+        peer_syms.insert(0, target_official)
+
+    tv_tickers = list(dict.fromkeys([_to_tv_nse_ticker(s) for s in peer_syms]))
+    tv_vol_col = f"average_volume_{vol_period_days}d_calc"
+
+    select_cols = (
+        ["name", "close", "change", "high", "low", "open", "volume", "market_cap_basic",
+         tv_vol_col, "relative_volume_10d_calc", "ADR", "price_52_week_high", "price_52_week_low",
+         "SMA50", "exchange", "type", "industry", "sector",
+         "ipo_offer_date", "offer_date", "recent_ipo_date", "ipo_date", "listing_date",
+         "Perf.W", "Perf.1M", "Perf.3M", "Perf.6M", "Perf.YTD", "Perf.Y"]
+        + EPS_Q_ALIASES + SALES_Q_ALIASES
+    )
+
+    try:
+        df = fetch_tv_scanner(
+            columns=select_cols,
+            tickers=tv_tickers,
+            limit=max(len(tv_tickers) * 2, 500),
+            market="india",
+        )
+    except Exception:
+        return pd.DataFrame(), target_entry, group_name, None, 0
+
+    if df.empty:
+        return pd.DataFrame(), target_entry, group_name, None, 0
+
+    df = df[df["exchange"] == "NSE"].drop_duplicates(subset=["name"], keep="first").copy()
+    df = apply_sector_industry_mapping(df)
+
+    rs_map = get_nse_rs_rating_map()
+    st.session_state.rs_rating_map = rs_map
+    df["_norm_name"] = df["name"].apply(_norm_sym)
+    df["RS Rating"] = (
+        df["name"].astype(str).str.upper().map(rs_map)
+        .fillna(df["_norm_name"].map(rs_map))
+        .astype("Int64")
+    )
+
+    for c in ["close", "change", "high", "low", "open", "market_cap_basic", tv_vol_col, "relative_volume_10d_calc", "ADR", "SMA50"]:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+
+    df["Close"] = df["close"].round(2)
+    df["Change %"] = df["change"].round(2)
+    df["ADR %"] = ((df["ADR"] / df["close"]) * 100).round(2)
+    df["Market Cap (₹ Cr)"] = (df["market_cap_basic"] / 10_000_000).round(2)
+    vol_display_label = f"{vol_period_days}D Close×AvgVol (₹ Cr)"
+    df[vol_display_label] = ((df["close"] * df[tv_vol_col]) / 10_000_000).round(2) if tv_vol_col in df.columns else None
+    df["Rel Vol"] = df["relative_volume_10d_calc"].round(2) if "relative_volume_10d_calc" in df.columns else None
+    df["EPS Q YoY %"] = coalesce_columns(df, EPS_Q_ALIASES).round(2)
+    df["Sales Q YoY %"] = coalesce_columns(df, SALES_Q_ALIASES).round(2)
+    df = add_clean_ipo_date_col(df)
+
+    for tv_c, disp_c in [
+        ("Perf.W", "Perf % 1W"), ("Perf.1M", "Perf % 1M"),
+        ("Perf.3M", "Perf % 3M"), ("Perf.6M", "Perf % 6M"),
+    ]:
+        df[disp_c] = pd.to_numeric(df[tv_c], errors="coerce").round(2) if tv_c in df.columns else None
+
+    # Rank peer group by RS Rating desc, tie-broken by Market Cap desc
+    df["_rs_sort"] = df["RS Rating"].fillna(-1).astype(float)
+    df["_mcap_sort"] = df["Market Cap (₹ Cr)"].fillna(-1).astype(float)
+    df = df.sort_values(by=["_rs_sort", "_mcap_sort"], ascending=[False, False]).reset_index(drop=True)
+    df["Peer Rank"] = range(1, len(df) + 1)
+
+    target_norm = _norm_sym(symbol)
+    target_match = df[df["_norm_name"] == target_norm]
+    target_rank = int(target_match.iloc[0]["Peer Rank"]) if not target_match.empty else None
+    total_peers = len(df)
+
+    # Pin searched stock to Row 1 while preserving true Peer Rank
+    df["_is_target"] = df["_norm_name"] == target_norm
+    df = df.sort_values(by=["_is_target", "Peer Rank"], ascending=[False, True]).reset_index(drop=True)
+
+    df["TV_Symbol"] = df["exchange"] + ":" + df["name"]
+    df["TV_Link"] = "https://www.tradingview.com/chart/?symbol=" + df["TV_Symbol"]
+    df["Screener_Link"] = build_screener_url_series(df["name"])
+
+    return df, target_entry, group_name, target_rank, total_peers
