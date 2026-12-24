@@ -1,9 +1,10 @@
+import json
+import math
 import time
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 import streamlit as st
+import streamlit.components.v1 as components
 from modules.config import parse_table_selection_multi
 from modules.data import (
     BENCHMARK_TICKER_MAP,
@@ -47,7 +48,6 @@ def _compute_stage2_telemetry(df_daily, rs_rating):
     prev_close = float(c.iloc[-2]) if len(c) >= 2 else close_now
     chg_pct = ((close_now - prev_close) / prev_close) * 100.0 if prev_close > 0 else 0.0
 
-    # 20D ADR% and 14D ATR
     adr_20 = float((((h / l) - 1.0) * 100.0).tail(20).mean())
     tr = pd.concat([
         h - l,
@@ -97,7 +97,14 @@ def _compute_stage2_telemetry(df_daily, rs_rating):
     }
 
 
-def _build_stock_chart_figure(
+def _safe_num(val):
+    if val is None or pd.isna(val):
+        return None
+    f = float(val)
+    return round(f, 4) if math.isfinite(f) else None
+
+
+def _render_lightweight_chart(
     symbol,
     df_full,
     df_bench,
@@ -105,17 +112,34 @@ def _build_stock_chart_figure(
     cfg,
     rs_rating=None,
     interval_override=None,
-    height=540,
+    height=570,
+    chart_uid="main",
 ):
-    """Builds a gap-free Plotly technical chart with MAs, RS Line + New High dots, AVWAP, Pocket Pivots & Volume."""
+    """
+    Renders a native interactive TradingView Lightweight Charts v5.2.0 widget with:
+      - Smooth drag-panning, mouse-wheel zoom, pinch-zoom & dynamic auto-scaling Y-axis
+      - Full multi-year history loaded with client-side range buttons (3M, 6M, 1Y, 2Y, All, Fit)
+      - Candles / authentic HLC Bars (openVisible=false) / OHLC Bars / Line
+      - 4 configurable MAs, Anchored VWAP (from Swing High), RS Line + 52W RS New High dots
+      - Volume pane with Pocket Pivot highlights + 30D Vol MA + Earnings 'E' markers
+      - Live crosshair OHLCV / MA / Volume HUD
+    """
     if df_full is None or df_full.empty:
-        return None
+        st.warning("Chart OHLCV data is currently unavailable on Yahoo Finance for this symbol.")
+        return
 
     interval_lbl = interval_override or cfg.get("interval", "1 Day")
     is_weekly = interval_lbl == "1 Week"
-    df = df_full.copy()
 
-    # Compute indicators on full lead-in history BEFORE slicing to Date Range
+    df = df_full.copy()
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    if df.empty:
+        st.warning("Chart OHLCV data is empty for this symbol.")
+        return
+
+    # 1. Moving Averages on full history
+    ma_configs = []
     for i in range(1, 5):
         if cfg.get(f"ma{i}_en", False):
             m_len = max(2, int(cfg.get(f"ma{i}_len", 50)))
@@ -125,20 +149,25 @@ def _build_stock_chart_figure(
                 df[col] = df["Close"].ewm(span=m_len, adjust=False).mean()
             else:
                 df[col] = df["Close"].rolling(m_len, min_periods=min(5, m_len)).mean()
+            ma_configs.append({
+                "key": col,
+                "label": f"{m_type}{m_len}",
+                "color": cfg.get(f"ma{i}_color", "#2563EB"),
+            })
 
+    # 2. Volume MA + Pocket Pivot scanner markers
     vol_ma_len = max(5, int(cfg.get("vol_ma_len", 30)))
-    df["_vol_ma"] = df["Volume"].rolling(vol_ma_len, min_periods=5).mean()
+    df["_vol_ma"] = df["Volume"].fillna(0.0).rolling(vol_ma_len, min_periods=5).mean()
 
-    # Pocket Pivot scanner markers: Up-close, Close in upper 50%, Volume > max down-day vol in prior 10 bars
     prev_c = df["Close"].shift(1)
     is_down = df["Close"] < prev_c
-    down_vol = df["Volume"].where(is_down, 0.0)
+    down_vol = df["Volume"].fillna(0.0).where(is_down, 0.0)
     max_down_vol_10 = down_vol.shift(1).rolling(10, min_periods=3).max()
     bar_range = (df["High"] - df["Low"]).replace(0, np.nan)
     close_pos = (df["Close"] - df["Low"]) / bar_range
     df["_is_pp"] = (df["Close"] > prev_c) & (df["Volume"] > max_down_vol_10) & (close_pos >= 0.50)
 
-    # Relative Strength line vs Benchmark + 52W RS New High dots
+    # 3. Relative Strength Line vs Benchmark + 52W RS New High dots
     show_rs = (
         cfg.get("rs_benchmark", "None") != "None"
         and df_bench is not None
@@ -150,361 +179,587 @@ def _build_stock_chart_figure(
         rs_lb = 52 if is_weekly else 252
         df["_rs_new_hi"] = df["_rs_line"] >= df["_rs_line"].rolling(rs_lb, min_periods=20).max()
 
-    # Slice to requested Date Range
-    range_days_map = {"3M": 92, "6M": 183, "1Y": 366, "2Y": 731, "3Y": 1096, "5Y": 1826}
-    days_back = range_days_map.get(cfg.get("date_range", "1Y"), 366)
-    cutoff_dt = df.index.max() - pd.Timedelta(days=days_back)
-    df_view = df[df.index >= cutoff_dt].copy()
-    if df_view.empty:
-        df_view = df.tail(120).copy()
+    # 4. Initial visible window bar count (based on Date Range setting)
+    bars_per_range = (
+        {"3M": 13, "6M": 26, "1Y": 52, "2Y": 104, "3Y": 156, "5Y": 260}
+        if is_weekly
+        else {"3M": 63, "6M": 126, "1Y": 252, "2Y": 504, "3Y": 756, "5Y": 1260}
+    )
+    init_bars = bars_per_range.get(cfg.get("date_range", "1Y"), 52 if is_weekly else 252)
 
-    df_view = df_view.reset_index()
-    date_col = df_view.columns[0]
-    df_view["_dt"] = pd.to_datetime(df_view[date_col])
-    df_view["_date_str"] = df_view["_dt"].dt.strftime("%d %b %Y")
-    x_idx = np.arange(len(df_view))
+    # 5. Anchored VWAP from Swing High inside the initial visible window
+    avwap_data = []
+    if cfg.get("show_avwap", False) and len(df) > 5:
+        win_start = max(0, len(df) - init_bars)
+        win_slice = df.iloc[win_start:]
+        hi_dt = win_slice["High"].idxmax()
+        anchor_pos = int(df.index.get_loc(hi_dt))
+        tp = (df["High"] + df["Low"] + df["Close"]) / 3.0
+        vol_s = df["Volume"].iloc[anchor_pos:].fillna(0.0)
+        cum_pv = (tp.iloc[anchor_pos:] * vol_s).cumsum()
+        cum_v = vol_s.cumsum().replace(0, np.nan)
+        avwap_s = cum_pv / cum_v
+        for dt_idx, val in avwap_s.items():
+            nv = _safe_num(val)
+            if nv is not None:
+                avwap_data.append({"time": dt_idx.strftime("%Y-%m-%d"), "value": nv})
 
-    # Anchored VWAP from Swing High inside displayed window
-    if cfg.get("show_avwap", False) and not df_view.empty:
-        hi_pos = int(df_view["High"].idxmax())
-        tp = (df_view["High"] + df_view["Low"] + df_view["Close"]) / 3.0
-        vol_slice = df_view["Volume"].iloc[hi_pos:].fillna(0.0)
-        tp_vol = (tp.iloc[hi_pos:] * vol_slice).cumsum()
-        cum_vol = vol_slice.cumsum().replace(0, np.nan)
-        avwap = pd.Series(np.nan, index=df_view.index)
-        avwap.iloc[hi_pos:] = tp_vol / cum_vol
-        df_view["_avwap"] = avwap
+    # 6. Serialize OHLC, MAs, Volume, RS, and HUD lookup table
+    candles = []
+    line_close = []
+    vol_data = []
+    vol_ma_data = []
+    rs_data = []
+    rs_markers = []
+    ma_series_payload = [{"label": m["label"], "color": m["color"], "data": []} for m in ma_configs]
+    hud_map = {}
 
-    # Theme palette
+    show_markers = bool(cfg.get("scanner_markers", True))
+    vol_up_c = cfg.get("vol_up_color", "#26A69A")
+    vol_dn_c = cfg.get("vol_down_color", "#EF5350")
+    pp_c = cfg.get("pp_color", "#2563EB")
+
+    prev_close_val = None
+    all_dt_list = []
+
+    for dt_idx, row in df.iterrows():
+        t_str = dt_idx.strftime("%Y-%m-%d")
+        all_dt_list.append((pd.Timestamp(dt_idx).normalize(), t_str))
+
+        o = _safe_num(row["Open"])
+        h = _safe_num(row["High"])
+        l = _safe_num(row["Low"])
+        c = _safe_num(row["Close"])
+        v = _safe_num(row["Volume"]) or 0.0
+        if None in (o, h, l, c):
+            continue
+
+        candles.append({"time": t_str, "open": o, "high": h, "low": l, "close": c})
+        line_close.append({"time": t_str, "value": c})
+
+        is_up = (c >= prev_close_val) if prev_close_val is not None else (c >= o)
+        is_pp = bool(row.get("_is_pp", False)) if show_markers else False
+        v_col = pp_c if is_pp else (vol_up_c if is_up else vol_dn_c)
+        vol_data.append({"time": t_str, "value": v, "color": v_col})
+
+        vma = _safe_num(row.get("_vol_ma"))
+        if vma is not None:
+            vol_ma_data.append({"time": t_str, "value": vma})
+
+        ma_vals_for_hud = {}
+        for m_idx, m_cfg in enumerate(ma_configs):
+            mv = _safe_num(row.get(m_cfg["key"]))
+            if mv is not None:
+                ma_series_payload[m_idx]["data"].append({"time": t_str, "value": mv})
+                ma_vals_for_hud[m_cfg["label"]] = round(mv, 2)
+
+        rs_val = _safe_num(row.get("_rs_line")) if show_rs else None
+        if rs_val is not None:
+            rs_data.append({"time": t_str, "value": rs_val})
+            if show_markers and bool(row.get("_rs_new_hi", False)):
+                rs_markers.append({
+                    "time": t_str,
+                    "position": "inBar",
+                    "color": "#7C3AED",
+                    "shape": "circle",
+                    "size": 0.4,
+                })
+
+        chg_abs = (c - prev_close_val) if prev_close_val is not None else (c - o)
+        chg_pct = (chg_abs / prev_close_val * 100.0) if (prev_close_val and prev_close_val > 0) else 0.0
+        hud_map[t_str] = {
+            "o": round(o, 2),
+            "h": round(h, 2),
+            "l": round(l, 2),
+            "c": round(c, 2),
+            "chg": round(chg_abs, 2),
+            "chgp": round(chg_pct, 2),
+            "v": int(v),
+            "pp": is_pp,
+            "mas": ma_vals_for_hud,
+        }
+        prev_close_val = c
+
+    # 7. Earnings markers (snapped to nearest trading bar, sorted strictly ascending)
+    earnings_markers = []
+    if show_markers and earnings_dates and all_dt_list:
+        seen_e = set()
+        for ed in sorted(set(earnings_dates)):
+            best_t = None
+            best_diff = 999
+            for bar_dt, t_str in all_dt_list:
+                diff = abs((bar_dt - ed).days)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_t = t_str
+            if best_t and best_diff <= (7 if is_weekly else 3) and best_t not in seen_e:
+                seen_e.add(best_t)
+                earnings_markers.append({
+                    "time": best_t,
+                    "position": "belowBar",
+                    "color": "#4F46E5",
+                    "shape": "square",
+                    "text": "E",
+                    "size": 1,
+                })
+        earnings_markers.sort(key=lambda x: x["time"])
+
+    rs_markers.sort(key=lambda x: x["time"])
+
     is_light = cfg.get("theme", "Light") == "Light"
-    bg_color = "#FFFFFF" if is_light else "#0E1117"
-    fg_color = "#1E293B" if is_light else "#E2E8F0"
-    grid_color = "#F1F5F9" if is_light else "#1E222D"
-    border_color = "#CBD5E1" if is_light else "#2B2F3E"
+    payload = {
+        "symbol": symbol,
+        "tf": "1W" if is_weekly else "1D",
+        "isWeekly": is_weekly,
+        "chartType": cfg.get("chart_type", "Candles"),
+        "isLog": cfg.get("price_scale", "Logarithmic") == "Logarithmic",
+        "isLight": is_light,
+        "showRS": show_rs and len(rs_data) > 0,
+        "rsBench": cfg.get("rs_benchmark", "").split(" (")[0],
+        "rsRating": int(rs_rating) if (rs_rating is not None and pd.notna(rs_rating)) else None,
+        "volPlotType": cfg.get("vol_plot_type", "Columns"),
+        "showVolMA": bool(cfg.get("show_vol_ma", True)),
+        "bodyUp": cfg.get("body_up_color", "#089981"),
+        "bodyDn": cfg.get("body_down_color", "#F23645"),
+        "wickUp": cfg.get("wick_up_color", "#089981"),
+        "wickDn": cfg.get("wick_down_color", "#F23645"),
+        "volUp": vol_up_c,
+        "initBars": init_bars,
+        "rangeButtons": bars_per_range,
+        "candles": candles,
+        "lineClose": line_close,
+        "maSeries": ma_series_payload,
+        "avwap": avwap_data,
+        "rsData": rs_data,
+        "rsMarkers": rs_markers,
+        "volData": vol_data,
+        "volMaData": vol_ma_data,
+        "earningsMarkers": earnings_markers,
+        "hudMap": hud_map,
+        "height": height,
+    }
 
-    rows = 3 if show_rs else 2
-    row_heights = [0.62, 0.18, 0.20] if show_rs else [0.76, 0.24]
-    vol_row = 3 if show_rs else 2
+    payload_json = json.dumps(payload)
+    bg = "#FFFFFF" if is_light else "#0E1117"
+    fg = "#1E293B" if is_light else "#E2E8F0"
+    sub_fg = "#475569" if is_light else "#94A3B8"
+    btn_bg = "#F1F5F9" if is_light else "#1E222D"
+    btn_border = "#CBD5E1" if is_light else "#334155"
+    btn_hover = "#E2E8F0" if is_light else "#2B3245"
 
-    fig = make_subplots(
-        rows=rows,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.02,
-        row_heights=row_heights,
-    )
+    html_code = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="utf-8" />
+      <style>
+        html, body {{
+          margin: 0; padding: 0; width: 100%; height: 100%;
+          background: {bg}; color: {fg};
+          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+          overflow: hidden;
+        }}
+        .wrap {{
+          position: relative;
+          width: 100%;
+          height: {height}px;
+          border: 1px solid {btn_border};
+          border-radius: 8px;
+          box-sizing: border-box;
+          overflow: hidden;
+          background: {bg};
+        }}
+        #chart_{chart_uid} {{
+          width: 100%;
+          height: 100%;
+        }}
+        .hud-top {{
+          position: absolute;
+          top: 8px; left: 12px;
+          z-index: 20;
+          pointer-events: none;
+          background: {bg}D9;
+          padding: 4px 8px;
+          border-radius: 6px;
+          max-width: 72%;
+        }}
+        .hud-main {{
+          font-size: 13px;
+          font-weight: 600;
+          line-height: 1.35;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }}
+        .hud-sub {{
+          font-size: 11.5px;
+          color: {sub_fg};
+          line-height: 1.35;
+          margin-top: 2px;
+        }}
+        .toolbar {{
+          position: absolute;
+          top: 8px; right: 72px;
+          z-index: 25;
+          display: flex;
+          align-items: center;
+          gap: 4px;
+        }}
+        .tb-btn {{
+          background: {btn_bg};
+          color: {fg};
+          border: 1px solid {btn_border};
+          border-radius: 5px;
+          padding: 3px 7px;
+          font-size: 11px;
+          font-weight: 600;
+          cursor: pointer;
+          transition: background 0.15s;
+        }}
+        .tb-btn:hover {{
+          background: {btn_hover};
+        }}
+        .rs-badge {{
+          background: rgba(37, 99, 235, 0.14);
+          color: {fg};
+          border: 1px solid #2563EB;
+          border-radius: 5px;
+          padding: 3px 8px;
+          font-size: 12px;
+          font-weight: 700;
+          margin-left: 4px;
+        }}
+      </style>
+      <script src="https://unpkg.com/lightweight-charts@5.2.0/dist/lightweight-charts.standalone.production.js"
+              onerror="var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/lightweight-charts@5.2.0/dist/lightweight-charts.standalone.production.js';s.onload=window.__initLWC_{chart_uid};document.head.appendChild(s);"></script>
+    </head>
+    <body>
+      <div class="wrap">
+        <div class="hud-top">
+          <div class="hud-main" id="hud_main_{chart_uid}"></div>
+          <div class="hud-sub" id="hud_sub_{chart_uid}"></div>
+        </div>
+        <div class="toolbar" id="tb_{chart_uid}">
+          <button class="tb-btn" data-range="3M">3M</button>
+          <button class="tb-btn" data-range="6M">6M</button>
+          <button class="tb-btn" data-range="1Y">1Y</button>
+          <button class="tb-btn" data-range="2Y">2Y</button>
+          <button class="tb-btn" data-range="ALL">All</button>
+          <button class="tb-btn" data-range="FIT">Reset</button>
+          <span class="rs-badge" id="rs_badge_{chart_uid}" style="display:none;"></span>
+        </div>
+        <div id="chart_{chart_uid}"></div>
+      </div>
 
-    chart_type = cfg.get("chart_type", "Candles")
-    up_col = cfg.get("body_up_color", "#089981")
-    dn_col = cfg.get("body_down_color", "#F23645")
+      <script>
+        (function() {{
+          const P = {payload_json};
+          let initialized = false;
 
-    hover_text = [
-        f"<b>{d}</b><br>O: {o:,.2f} | H: {h:,.2f}<br>L: {l:,.2f} | C: {c:,.2f}<br>Vol: {v:,.0f}"
-        for d, o, h, l, c, v in zip(
-            df_view["_date_str"], df_view["Open"], df_view["High"],
-            df_view["Low"], df_view["Close"], df_view["Volume"],
-        )
-    ]
+          function fmtVol(v) {{
+            if (v >= 1e7) return (v / 1e7).toFixed(2) + " Cr";
+            if (v >= 1e5) return (v / 1e5).toFixed(2) + " L";
+            if (v >= 1e3) return (v / 1e3).toFixed(1) + "K";
+            return String(v);
+          }}
 
-    if chart_type == "Candles":
-        fig.add_trace(
-            go.Candlestick(
-                x=x_idx,
-                open=df_view["Open"],
-                high=df_view["High"],
-                low=df_view["Low"],
-                close=df_view["Close"],
-                name=symbol,
-                increasing=dict(line=dict(color=cfg.get("wick_up_color", up_col), width=1), fillcolor=up_col),
-                decreasing=dict(line=dict(color=cfg.get("wick_down_color", dn_col), width=1), fillcolor=dn_col),
-                text=hover_text,
-                hoverinfo="text",
-                showlegend=False,
-            ),
-            row=1,
-            col=1,
-        )
-    elif chart_type == "OHLC Bars":
-        fig.add_trace(
-            go.Ohlc(
-                x=x_idx,
-                open=df_view["Open"],
-                high=df_view["High"],
-                low=df_view["Low"],
-                close=df_view["Close"],
-                name=symbol,
-                increasing=dict(line=dict(color=up_col, width=1.4)),
-                decreasing=dict(line=dict(color=dn_col, width=1.4)),
-                text=hover_text,
-                hoverinfo="text",
-                showlegend=False,
-            ),
-            row=1,
-            col=1,
-        )
-    elif chart_type == "HLC Bars":
-        # Authentic HLC Bars (High-Low stem + right-side Close tick, crisp black/white or colored)
-        bar_col = "#111827" if is_light else "#E2E8F0"
-        xs, ys = [], []
-        for xi, hi, lo, cl in zip(x_idx, df_view["High"], df_view["Low"], df_view["Close"]):
-            xs.extend([xi, xi, None, xi, xi + 0.36, None])
-            ys.extend([lo, hi, None, cl, cl, None])
-        fig.add_trace(
-            go.Scatter(
-                x=xs,
-                y=ys,
-                mode="lines",
-                line=dict(color=bar_col, width=1.5),
-                hoverinfo="skip",
-                showlegend=False,
-            ),
-            row=1,
-            col=1,
-        )
-        # Invisible hover anchor at Close
-        fig.add_trace(
-            go.Scatter(
-                x=x_idx,
-                y=df_view["Close"],
-                mode="markers",
-                marker=dict(size=6, opacity=0),
-                text=hover_text,
-                hoverinfo="text",
-                showlegend=False,
-            ),
-            row=1,
-            col=1,
-        )
-    else:
-        fig.add_trace(
-            go.Scatter(
-                x=x_idx,
-                y=df_view["Close"],
-                mode="lines",
-                line=dict(color="#2563EB", width=2),
-                text=hover_text,
-                hoverinfo="text",
-                name=symbol,
-                showlegend=False,
-            ),
-            row=1,
-            col=1,
-        )
+          function updateHud(tStr) {{
+            const b = P.hudMap[tStr];
+            if (!b) return;
+            const cHex = b.chg >= 0 ? "#089981" : "#F23645";
+            const sign = b.chg >= 0 ? "+" : "";
+            const ppTag = b.pp ? " <span style='color:#2563EB;font-weight:700;'>● PP</span>" : "";
+            document.getElementById("hud_main_{chart_uid}").innerHTML =
+              "<b>" + P.symbol + " · " + P.tf + " · NSE</b> &nbsp;" +
+              "<span style='font-weight:500;color:{sub_fg};'>" + tStr + "</span> &nbsp;" +
+              "<span style='color:" + cHex + ";'>" +
+              "O:" + b.o.toFixed(2) + " H:" + b.h.toFixed(2) + " L:" + b.l.toFixed(2) + " C:" + b.c.toFixed(2) +
+              " (" + sign + b.chg.toFixed(2) + " / " + sign + b.chgp.toFixed(2) + "%)</span>" +
+              " &nbsp; Vol:" + fmtVol(b.v) + ppTag;
 
-    # Moving Averages (4 configurable slots)
-    for i in range(1, 5):
-        col = f"_ma_{i}"
-        if cfg.get(f"ma{i}_en", False) and col in df_view.columns:
-            m_lbl = f"{cfg.get(f'ma{i}_type', 'SMA')} {cfg.get(f'ma{i}_len', 50)}"
-            fig.add_trace(
-                go.Scatter(
-                    x=x_idx,
-                    y=df_view[col],
-                    mode="lines",
-                    name=m_lbl,
-                    line=dict(color=cfg.get(f"ma{i}_color", "#2563EB"), width=1.3),
-                    hovertemplate=f"{m_lbl}: %{{y:,.2f}}<extra></extra>",
-                ),
-                row=1,
-                col=1,
-            )
+            let maHtml = "";
+            for (const m of P.maSeries) {{
+              if (b.mas && b.mas[m.label] !== undefined) {{
+                maHtml += "<span style='color:" + m.color + ";font-weight:600;margin-right:10px;'>" +
+                          m.label + ": " + b.mas[m.label].toFixed(2) + "</span>";
+              }}
+            }}
+            if (P.showRS) {{
+              maHtml += "<span style='color:#2563EB;font-weight:600;'>RS vs " + P.rsBench + "</span>";
+            }}
+            document.getElementById("hud_sub_{chart_uid}").innerHTML = maHtml;
+          }}
 
-    # Anchored VWAP from Swing High
-    if cfg.get("show_avwap", False) and "_avwap" in df_view.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=x_idx,
-                y=df_view["_avwap"],
-                mode="lines",
-                name="AVWAP (Swing Hi)",
-                line=dict(color="#9333EA", width=1.5, dash="dot"),
-                hovertemplate="AVWAP: %{y:,.2f}<extra></extra>",
-            ),
-            row=1,
-            col=1,
-        )
+          function initChart() {{
+            if (initialized || typeof LightweightCharts === "undefined") return;
+            initialized = true;
 
-    # Earnings Markers ('E' badges near bottom of price pane)
-    if cfg.get("scanner_markers", True) and earnings_dates:
-        min_price = float(df_view["Low"].min()) * 0.96
-        e_x, e_txt = [], []
-        view_dts = df_view["_dt"].dt.normalize().tolist()
-        for ed in earnings_dates:
-            if df_view["_dt"].min() <= ed <= df_view["_dt"].max():
-                diffs = [abs((d - ed).days) for d in view_dts]
-                best_i = int(np.argmin(diffs))
-                if diffs[best_i] <= (7 if is_weekly else 3) and best_i not in e_x:
-                    e_x.append(best_i)
-                    e_txt.append(f"Earnings ({ed.strftime('%d %b %Y')})")
-        if e_x:
-            fig.add_trace(
-                go.Scatter(
-                    x=e_x,
-                    y=[min_price] * len(e_x),
-                    mode="markers+text",
-                    marker=dict(symbol="square", size=16, color="#EFF6FF", line=dict(color="#4F46E5", width=1.5)),
-                    text=["E"] * len(e_x),
-                    textfont=dict(size=9, color="#4F46E5", family="Arial Black"),
-                    hovertext=e_txt,
-                    hoverinfo="text",
-                    name="Earnings",
-                    showlegend=False,
-                ),
-                row=1,
-                col=1,
-            )
+            const container = document.getElementById("chart_{chart_uid}");
+            const bg = P.isLight ? "#FFFFFF" : "#0E1117";
+            const fg = P.isLight ? "#1E293B" : "#E2E8F0";
+            const grid = P.isLight ? "#F1F5F9" : "#1E222D";
+            const border = P.isLight ? "#CBD5E1" : "#2B2F3E";
 
-    # Row 2: Relative Strength Line + 52W RS New High dots
-    if show_rs and "_rs_line" in df_view.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=x_idx,
-                y=df_view["_rs_line"],
-                mode="lines",
-                name=f"RS vs {cfg.get('rs_benchmark', '').split(' (')[0]}",
-                line=dict(color="#2563EB", width=1.6),
-                hovertemplate="RS Line: %{y:.2f}<extra></extra>",
-            ),
-            row=2,
-            col=1,
-        )
-        if cfg.get("scanner_markers", True) and "_rs_new_hi" in df_view.columns:
-            nh_mask = df_view["_rs_new_hi"].fillna(False)
-            if nh_mask.any():
-                fig.add_trace(
-                    go.Scatter(
-                        x=x_idx[nh_mask],
-                        y=df_view.loc[nh_mask, "_rs_line"],
-                        mode="markers",
-                        name="RS New High",
-                        marker=dict(color="#7C3AED", size=5),
-                        hovertemplate="52W RS New High<extra></extra>",
-                        showlegend=False,
-                    ),
-                    row=2,
-                    col=1,
-                )
+            const chart = LightweightCharts.createChart(container, {{
+              width: container.clientWidth || 900,
+              height: P.height - 2,
+              layout: {{
+                background: {{ type: LightweightCharts.ColorType.Solid, color: bg }},
+                textColor: fg,
+                fontSize: 11,
+                attributionLogo: true,
+              }},
+              grid: {{
+                vertLines: {{ color: grid }},
+                horzLines: {{ color: grid }},
+              }},
+              crosshair: {{
+                mode: LightweightCharts.CrosshairMode.Normal,
+              }},
+              rightPriceScale: {{
+                borderColor: border,
+                mode: P.isLog ? LightweightCharts.PriceScaleMode.Logarithmic : LightweightCharts.PriceScaleMode.Normal,
+                autoScale: true,
+                scaleMargins: {{ top: 0.12, bottom: 0.08 }},
+              }},
+              timeScale: {{
+                borderColor: border,
+                rightOffset: 6,
+                barSpacing: 7,
+                minBarSpacing: 1.5,
+                fixLeftEdge: false,
+                timeVisible: false,
+              }},
+              handleScroll: {{
+                mouseWheel: true,
+                pressedMouseMove: true,
+                horzTouchDrag: true,
+                vertTouchDrag: true,
+              }},
+              handleScale: {{
+                axisPressedMouseMove: true,
+                mouseWheel: true,
+                pinch: true,
+              }},
+            }});
 
-    # Bottom Row: Volume + Pocket Pivot highlights + 30D Volume MA
-    up_mask = df_view["Close"] >= df_view["Close"].shift(1).fillna(df_view["Open"])
-    pp_mask = df_view["_is_pp"].fillna(False) if cfg.get("scanner_markers", True) else pd.Series(False, index=df_view.index)
-    vol_colors = [
-        cfg.get("pp_color", "#2563EB") if is_pp else (cfg.get("vol_up_color", "#26A69A") if is_up else cfg.get("vol_down_color", "#EF5350"))
-        for is_up, is_pp in zip(up_mask, pp_mask)
-    ]
+            // Pane 0: Main Price Series
+            let mainSeries;
+            if (P.chartType === "HLC Bars") {{
+              const hlcColor = P.isLight ? "#111827" : "#E2E8F0";
+              mainSeries = chart.addSeries(LightweightCharts.BarSeries, {{
+                upColor: hlcColor,
+                downColor: hlcColor,
+                openVisible: false,
+                thinBars: true,
+              }}, 0);
+              mainSeries.setData(P.candles);
+            }} else if (P.chartType === "OHLC Bars") {{
+              mainSeries = chart.addSeries(LightweightCharts.BarSeries, {{
+                upColor: P.bodyUp,
+                downColor: P.bodyDn,
+                openVisible: true,
+                thinBars: true,
+              }}, 0);
+              mainSeries.setData(P.candles);
+            }} else if (P.chartType === "Line") {{
+              mainSeries = chart.addSeries(LightweightCharts.LineSeries, {{
+                color: "#2563EB",
+                lineWidth: 2,
+              }}, 0);
+              mainSeries.setData(P.lineClose);
+            }} else {{
+              mainSeries = chart.addSeries(LightweightCharts.CandlestickSeries, {{
+                upColor: P.bodyUp,
+                downColor: P.bodyDn,
+                borderUpColor: P.bodyUp,
+                borderDownColor: P.bodyDn,
+                wickUpColor: P.wickUp,
+                wickDownColor: P.wickDn,
+              }}, 0);
+              mainSeries.setData(P.candles);
+            }}
 
-    if cfg.get("vol_plot_type", "Columns") == "Line":
-        fig.add_trace(
-            go.Scatter(
-                x=x_idx,
-                y=df_view["Volume"],
-                mode="lines",
-                line=dict(color=cfg.get("vol_up_color", "#26A69A"), width=1.4),
-                name="Volume",
-                showlegend=False,
-            ),
-            row=vol_row,
-            col=1,
-        )
-    else:
-        fig.add_trace(
-            go.Bar(
-                x=x_idx,
-                y=df_view["Volume"],
-                marker_color=vol_colors,
-                opacity=0.82,
-                name="Volume",
-                hovertemplate="Vol: %{y:,.0f}<extra></extra>",
-                showlegend=False,
-            ),
-            row=vol_row,
-            col=1,
-        )
+            // Earnings markers on Pane 0
+            if (P.earningsMarkers && P.earningsMarkers.length > 0) {{
+              try {{
+                if (typeof LightweightCharts.createSeriesMarkers === "function") {{
+                  LightweightCharts.createSeriesMarkers(mainSeries, P.earningsMarkers);
+                }} else if (typeof mainSeries.setMarkers === "function") {{
+                  mainSeries.setMarkers(P.earningsMarkers);
+                }}
+              }} catch (e) {{}}
+            }}
 
-    if cfg.get("show_vol_ma", True) and "_vol_ma" in df_view.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=x_idx,
-                y=df_view["_vol_ma"],
-                mode="lines",
-                name=f"Vol MA {vol_ma_len}",
-                line=dict(color="#64748B", width=1.2),
-                hovertemplate=f"Vol MA{vol_ma_len}: %{{y:,.0f}}<extra></extra>",
-                showlegend=False,
-            ),
-            row=vol_row,
-            col=1,
-        )
+            // Moving Averages on Pane 0
+            for (const m of P.maSeries) {{
+              if (!m.data || m.data.length === 0) continue;
+              const s = chart.addSeries(LightweightCharts.LineSeries, {{
+                color: m.color,
+                lineWidth: 1.5,
+                priceLineVisible: false,
+                lastValueVisible: false,
+                crosshairMarkerVisible: false,
+              }}, 0);
+              s.setData(m.data);
+            }}
 
-    # Clean evenly-spaced x-axis date ticks
-    n_pts = len(df_view)
-    step = max(1, n_pts // 8)
-    tick_pos = list(range(0, n_pts, step))
-    tick_lbls = [df_view["_dt"].iloc[p].strftime("%b %y" if days_back > 400 else "%d %b") for p in tick_pos]
+            // Anchored VWAP from Swing High on Pane 0
+            if (P.avwap && P.avwap.length > 0) {{
+              const av = chart.addSeries(LightweightCharts.LineSeries, {{
+                color: "#9333EA",
+                lineWidth: 1.6,
+                lineStyle: LightweightCharts.LineStyle.Dashed,
+                priceLineVisible: false,
+                lastValueVisible: false,
+                crosshairMarkerVisible: false,
+              }}, 0);
+              av.setData(P.avwap);
+            }}
 
-    last_bar = df_view.iloc[-1]
-    prev_bar_c = float(df_view["Close"].iloc[-2]) if n_pts >= 2 else float(last_bar["Close"])
-    chg_abs = float(last_bar["Close"]) - prev_bar_c
-    chg_p = (chg_abs / prev_bar_c) * 100.0 if prev_bar_c > 0 else 0.0
-    chg_hex = "#089981" if chg_abs >= 0 else "#F23645"
+            // Pane 1 (optional): Relative Strength Line + 52W RS New High Dots
+            let volPaneIdx = 1;
+            if (P.showRS && P.rsData.length > 0) {{
+              const rsSeries = chart.addSeries(LightweightCharts.LineSeries, {{
+                color: "#2563EB",
+                lineWidth: 1.8,
+                priceLineVisible: false,
+                lastValueVisible: false,
+              }}, 1);
+              rsSeries.setData(P.rsData);
 
-    title_str = (
-        f"<b>{symbol} · {'1W' if is_weekly else '1D'} · NSE</b>  "
-        f"<span style='font-size:12px; color:{chg_hex};'>"
-        f"O:{last_bar['Open']:,.2f}  H:{last_bar['High']:,.2f}  L:{last_bar['Low']:,.2f}  "
-        f"C:{last_bar['Close']:,.2f} ({chg_abs:+.2f} / {chg_p:+.2f}%)</span>"
-    )
+              if (P.rsMarkers && P.rsMarkers.length > 0) {{
+                try {{
+                  if (typeof LightweightCharts.createSeriesMarkers === "function") {{
+                    LightweightCharts.createSeriesMarkers(rsSeries, P.rsMarkers);
+                  }} else if (typeof rsSeries.setMarkers === "function") {{
+                    rsSeries.setMarkers(P.rsMarkers);
+                  }}
+                }} catch (e) {{}}
+              }}
+              volPaneIdx = 2;
+            }}
 
-    annotations = []
-    if rs_rating is not None and pd.notna(rs_rating):
-        annotations.append(
-            dict(
-                text=f"<b>RS: {int(rs_rating)}</b>",
-                xref="paper",
-                yref="paper",
-                x=0.985,
-                y=0.985,
-                showarrow=False,
-                font=dict(size=14, color=fg_color),
-                bgcolor="rgba(37, 99, 235, 0.12)",
-                bordercolor="#2563EB",
-                borderwidth=1,
-                borderpad=4,
-            )
-        )
+            // Bottom Pane: Volume + Pocket Pivot highlights + 30D Volume MA
+            let volSeries;
+            if (P.volPlotType === "Line") {{
+              volSeries = chart.addSeries(LightweightCharts.LineSeries, {{
+                color: P.volUp,
+                lineWidth: 1.5,
+                priceFormat: {{ type: "volume" }},
+                priceLineVisible: false,
+              }}, volPaneIdx);
+              volSeries.setData(P.volData.map(d => ({{ time: d.time, value: d.value }})));
+            }} else {{
+              volSeries = chart.addSeries(LightweightCharts.HistogramSeries, {{
+                priceFormat: {{ type: "volume" }},
+                priceLineVisible: false,
+              }}, volPaneIdx);
+              volSeries.setData(P.volData);
+            }}
 
-    fig.update_layout(
-        title=dict(text=title_str, x=0.01, font=dict(size=14, color=fg_color)),
-        height=height,
-        paper_bgcolor=bg_color,
-        plot_bgcolor=bg_color,
-        font=dict(color=fg_color),
-        margin=dict(l=12, r=60, t=42, b=24),
-        xaxis_rangeslider_visible=False,
-        hovermode="x unified",
-        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=0.88, font=dict(size=11)),
-        annotations=annotations,
-    )
+            if (P.showVolMA && P.volMaData && P.volMaData.length > 0) {{
+              const vmaSeries = chart.addSeries(LightweightCharts.LineSeries, {{
+                color: "#64748B",
+                lineWidth: 1.2,
+                priceFormat: {{ type: "volume" }},
+                priceLineVisible: false,
+                lastValueVisible: false,
+                crosshairMarkerVisible: false,
+              }}, volPaneIdx);
+              vmaSeries.setData(P.volMaData);
+            }}
 
-    y_type = "log" if cfg.get("price_scale", "Logarithmic") == "Logarithmic" else "linear"
-    fig.update_yaxes(side="right", showgrid=True, gridcolor=grid_color, linecolor=border_color, row=1, col=1, type=y_type)
-    if show_rs:
-        fig.update_yaxes(side="right", showgrid=False, showticklabels=False, linecolor=border_color, row=2, col=1)
-    fig.update_yaxes(side="right", showgrid=True, gridcolor=grid_color, linecolor=border_color, row=vol_row, col=1)
+            // Proportionally size panes (Price / RS / Volume)
+            try {{
+              const panes = chart.panes();
+              const totalH = P.height - 28;
+              if (P.showRS && panes.length >= 3) {{
+                panes[0].setHeight(Math.round(totalH * 0.60));
+                panes[1].setHeight(Math.round(totalH * 0.19));
+                panes[2].setHeight(Math.round(totalH * 0.21));
+              }} else if (!P.showRS && panes.length >= 2) {{
+                panes[0].setHeight(Math.round(totalH * 0.76));
+                panes[1].setHeight(Math.round(totalH * 0.24));
+              }}
+            }} catch (e) {{}}
 
-    for r in range(1, rows + 1):
-        fig.update_xaxes(
-            showgrid=True,
-            gridcolor=grid_color,
-            linecolor=border_color,
-            tickmode="array",
-            tickvals=tick_pos,
-            ticktext=tick_lbls if r == rows else [""] * len(tick_pos),
-            row=r,
-            col=1,
-        )
+            // RS Rating Badge
+            if (P.rsRating !== null) {{
+              const badge = document.getElementById("rs_badge_{chart_uid}");
+              badge.textContent = "RS: " + P.rsRating;
+              badge.style.display = "inline-block";
+            }}
 
-    return fig
+            // Helper to snap visible range while keeping full multi-year pan history
+            function setVisibleBars(count) {{
+              const n = P.candles.length;
+              if (n === 0) return;
+              if (count >= n) {{
+                chart.timeScale().fitContent();
+              }} else {{
+                chart.timeScale().setVisibleLogicalRange({{ from: Math.max(0, n - count), to: n + 5 }});
+              }}
+            }}
+
+            setVisibleBars(P.initBars);
+
+            // Wire quick range buttons
+            document.querySelectorAll("#tb_{chart_uid} .tb-btn").forEach(btn => {{
+              btn.addEventListener("click", () => {{
+                const r = btn.getAttribute("data-range");
+                if (r === "ALL") {{
+                  chart.timeScale().fitContent();
+                }} else if (r === "FIT") {{
+                  setVisibleBars(P.initBars);
+                }} else if (P.rangeButtons[r]) {{
+                  setVisibleBars(P.rangeButtons[r]);
+                }}
+              }});
+            }});
+
+            // Initialize HUD to latest bar & bind live crosshair readout
+            const lastTime = P.candles.length > 0 ? P.candles[P.candles.length - 1].time : null;
+            if (lastTime) updateHud(lastTime);
+
+            chart.subscribeCrosshairMove(param => {{
+              if (!param || !param.time) {{
+                if (lastTime) updateHud(lastTime);
+                return;
+              }}
+              let tKey = param.time;
+              if (typeof tKey === "object" && tKey.year) {{
+                tKey = tKey.year + "-" + String(tKey.month).padStart(2, "0") + "-" + String(tKey.day).padStart(2, "0");
+              }}
+              if (P.hudMap[tKey]) {{
+                updateHud(tKey);
+              }}
+            }});
+
+            // Responsive resize observer
+            if (typeof ResizeObserver !== "undefined") {{
+              const ro = new ResizeObserver(entries => {{
+                for (const entry of entries) {{
+                  const w = Math.floor(entry.contentRect.width);
+                  if (w > 100) chart.applyOptions({{ width: w }});
+                }}
+              }});
+              ro.observe(container);
+            }}
+          }}
+
+          window.__initLWC_{chart_uid} = initChart;
+          if (typeof LightweightCharts !== "undefined") {{
+            initChart();
+          }} else {{
+            window.addEventListener("load", initChart);
+          }}
+        }})();
+      </script>
+    </body>
+    </html>
+    """
+    components.html(html_code, height=height + 6, scrolling=False)
 
 
 @st.dialog("⚙️ Chart Settings", width="medium")
@@ -517,7 +772,7 @@ def _show_chart_settings_dialog():
         scanner_markers = st.checkbox("Scanner Markers (Pocket Pivots, RS New High, Earnings)", value=bool(cfg.get("scanner_markers", True)))
     with c2:
         ranges = ["3M", "6M", "1Y", "2Y", "3Y", "5Y"]
-        date_range = st.selectbox("Date Range:", ranges, index=ranges.index(cfg.get("date_range", "1Y")))
+        date_range = st.selectbox("Initial Date Range:", ranges, index=ranges.index(cfg.get("date_range", "1Y")))
         multi_tf = st.checkbox("Multi Timeframe Charts (1 × 2 Daily + Weekly)", value=bool(cfg.get("multi_timeframe", False)))
 
     st.markdown("##### Moving Averages")
@@ -595,6 +850,22 @@ def _show_chart_settings_dialog():
 
 
 def render_search_tab():
+    # Scroll smoothly back to top after 1-click peer navigation
+    if st.session_state.pop("_research_scroll_top", False):
+        components.html(
+            """
+            <script>
+              try {
+                const mainSec = window.parent.document.querySelector('section.main')
+                             || window.parent.document.querySelector('[data-testid="stAppViewContainer"]');
+                if (mainSec) mainSec.scrollTo({ top: 0, behavior: 'smooth' });
+                window.parent.scrollTo({ top: 0, behavior: 'smooth' });
+              } catch (e) {}
+            </script>
+            """,
+            height=0,
+        )
+
     st.subheader("🔍 Stock Research, Fundamentals & Peer Group Studio")
 
     # 1. Build Searchable NSE Stock Directory
@@ -605,6 +876,17 @@ def render_search_tab():
     all_syms = sorted(set(directory.keys()) | set(rs_map.keys()))
     options = [f"{s} — {directory.get(s, s)}" for s in all_syms]
     sym_to_opt = {s: f"{s} — {directory.get(s, s)}" for s in all_syms}
+
+    # Handle pending 1-click peer selection BEFORE the selectbox widget is instantiated
+    pending_sym = st.session_state.pop("_pending_research_sym", None)
+    if pending_sym:
+        p_clean = resolve_official_nse_symbol(pending_sym)
+        if p_clean in sym_to_opt:
+            st.session_state.research_selected_sym = p_clean
+            st.session_state.research_stock_selectbox = sym_to_opt[p_clean]
+        elif pending_sym in sym_to_opt:
+            st.session_state.research_selected_sym = pending_sym
+            st.session_state.research_stock_selectbox = sym_to_opt[pending_sym]
 
     if "research_selected_sym" not in st.session_state:
         st.session_state.research_selected_sym = "360ONE" if "360ONE" in sym_to_opt else (all_syms[0] if all_syms else "RELIANCE")
@@ -652,6 +934,7 @@ def render_search_tab():
     vol_period_days = st.session_state.get("f_vol_period", 60)
 
     peer_level = st.session_state.get("research_peer_level", "Basic Industry")
+    peer_rank_by = st.session_state.get("research_peer_rank_by", "Composite")
 
     with st.spinner(f"📡 Loading live chart, fundamentals & peer rankings for {official_sym}..."):
         df_daily, df_bench_d, earnings_dates = fetch_stock_chart_data(
@@ -659,7 +942,7 @@ def render_search_tab():
         )
         fund_data = fetch_stock_company_and_fundamentals(official_sym)
         peer_df, target_class, group_name, target_rank, total_peers = fetch_peer_group_table(
-            official_sym, peer_level=peer_level, vol_period_days=vol_period_days
+            official_sym, peer_level=peer_level, vol_period_days=vol_period_days, rank_by=peer_rank_by
         )
 
     stock_rs = rs_map.get(official_sym) or rs_map.get(normalize_ticker_key(official_sym))
@@ -682,7 +965,7 @@ def render_search_tab():
         m1, m2, m3, m4, m5, m6, m7 = st.columns(7)
         m1.metric("Last Close", f"₹{telemetry['close']:,.2f}", f"{telemetry['chg_pct']:+.2f}%")
         m2.metric("RS Rating", f"{stock_rs}" if stock_rs else "N/A")
-        m3.metric("Peer Rank", f"#{target_rank} / {total_peers}" if target_rank else "N/A", peer_level)
+        m3.metric("Peer Rank", f"#{target_rank} / {total_peers}" if target_rank else "N/A", f"{peer_rank_by} · {peer_level}")
         m4.metric("20D ADR %", f"{telemetry['adr_20']:.2f}%")
         m5.metric("From 52W High", f"{telemetry['pct_off_52h']:+.1f}%" if pd.notna(telemetry["pct_off_52h"]) else "N/A")
         ext_str = f"{telemetry['dist_50_atr']:+.1f}x ATR" if pd.notna(telemetry["dist_50_atr"]) else ""
@@ -696,25 +979,24 @@ def render_search_tab():
                 chk_cols[idx_c % 4].markdown(f"{'✅' if passed else '❌'} {rule}")
 
     # ==========================================
-    # 1. INTERACTIVE CHARTING SECTION
+    # 1. INTERACTIVE TRADINGVIEW LIGHTWEIGHT CHARTS v5
     # ==========================================
+    uid_base = normalize_ticker_key(official_sym).lower()
     if cfg.get("multi_timeframe", False):
         df_weekly, df_bench_w, _ = fetch_stock_chart_data(
             official_sym, period=cfg.get("date_range", "1Y"), interval="1wk", benchmark_ticker=bench_ticker
         )
         ch_l, ch_r = st.columns(2)
         with ch_l:
-            fig_d = _build_stock_chart_figure(official_sym, df_daily, df_bench_d, earnings_dates, cfg, rs_rating=stock_rs, interval_override="1 Day", height=520)
-            if fig_d:
-                st.plotly_chart(fig_d, use_container_width=True, config={"displayModeBar": True})
-            else:
-                st.warning("Daily chart data unavailable for this symbol on Yahoo Finance.")
+            _render_lightweight_chart(
+                official_sym, df_daily, df_bench_d, earnings_dates, cfg,
+                rs_rating=stock_rs, interval_override="1 Day", height=540, chart_uid=f"{uid_base}_d"
+            )
         with ch_r:
-            fig_w = _build_stock_chart_figure(official_sym, df_weekly, df_bench_w, earnings_dates, cfg, rs_rating=stock_rs, interval_override="1 Week", height=520)
-            if fig_w:
-                st.plotly_chart(fig_w, use_container_width=True, config={"displayModeBar": True})
-            else:
-                st.warning("Weekly chart data unavailable.")
+            _render_lightweight_chart(
+                official_sym, df_weekly, df_bench_w, earnings_dates, cfg,
+                rs_rating=stock_rs, interval_override="1 Week", height=540, chart_uid=f"{uid_base}_w"
+            )
     else:
         if cfg.get("interval", "1 Day") == "1 Week":
             df_plot, df_b_plot, _ = fetch_stock_chart_data(
@@ -723,32 +1005,45 @@ def render_search_tab():
         else:
             df_plot, df_b_plot = df_daily, df_bench_d
 
-        fig_main = _build_stock_chart_figure(official_sym, df_plot, df_b_plot, earnings_dates, cfg, rs_rating=stock_rs, height=560)
-        if fig_main:
-            st.plotly_chart(fig_main, use_container_width=True, config={"displayModeBar": True})
-        else:
-            st.warning("Chart OHLCV data is currently unavailable on Yahoo Finance for this symbol.")
+        _render_lightweight_chart(
+            official_sym, df_plot, df_b_plot, earnings_dates, cfg,
+            rs_rating=stock_rs, height=580, chart_uid=f"{uid_base}_m"
+        )
 
+    st.caption("🖱️ **Chart Controls:** Drag to pan across multi-year history · Scroll wheel to zoom · Drag price axis to scale · Click **3M / 6M / 1Y / 2Y / All / Reset** to snap timeframe.")
     st.markdown("---")
 
     # ==========================================
     # 2. FUNDAMENTALS + COMPANY INFO + AI SUMMARY
     # ==========================================
-    col_fund, col_info = st.columns([1.45, 1.0])
+    col_fund, col_info = st.columns([1.4, 1.05])
 
     with col_fund:
         st.markdown("#### 📊 Institutional Fundamentals (Quarterly & Annual)")
+        opm_note = fund_data.get("opm_basis", "OPM %")
         header_meta = (
             f"<b>Sector:</b> {target_class.get('Sector', 'Unclassified')} &nbsp;|&nbsp; "
             f"<b>Industry:</b> {target_class.get('Industry', 'Unclassified')} &nbsp;|&nbsp; "
-            f"<b>FF:</b> {fund_data.get('free_float_str', 'N/A')}"
+            f"<b>FF:</b> {fund_data.get('free_float_str', 'N/A')} &nbsp;|&nbsp; "
+            f"<b>OPM:</b> {opm_note}"
         )
-        ftab_q, ftab_a, ftab_sh = st.tabs(["📅 Quarterly", "📆 Annual", "🏦 Shareholding (CAN SLIM 'I')"])
+        ftab_q, ftab_a, ftab_cagr, ftab_sh = st.tabs([
+            "📅 Quarterly",
+            "📆 Annual",
+            "📈 CAGR & ROE",
+            "🏦 Shareholding (CAN SLIM 'I')",
+        ])
 
         with ftab_q:
             st.markdown(render_fundamentals_html_table(fund_data.get("quarterly_df"), header_meta), unsafe_allow_html=True)
         with ftab_a:
             st.markdown(render_fundamentals_html_table(fund_data.get("annual_df"), header_meta), unsafe_allow_html=True)
+        with ftab_cagr:
+            gm_df = fund_data.get("growth_matrix_df")
+            if gm_df is not None and not gm_df.empty:
+                st.dataframe(gm_df, use_container_width=True, hide_index=True)
+            else:
+                st.info("Compounded growth matrix unavailable on Screener.in for this ticker.")
         with ftab_sh:
             sh_df = fund_data.get("shareholding_df")
             if sh_df is not None and not sh_df.empty:
@@ -767,21 +1062,71 @@ def render_search_tab():
                     r_c.metric(k_name, ratios[k_name])
 
     with col_info:
-        st.markdown("#### 🏢 Company Info & AI Intelligence")
-        tab_comp, tab_ai = st.tabs(["🏢 Company Info", "🧠 AI Summary & Catalysts"])
+        st.markdown("#### 🏢 Company Intelligence & AI Research")
+        tab_comp, tab_pros, tab_docs, tab_ai = st.tabs([
+            "🏢 Profile",
+            "⚖️ Pros & Cons",
+            "📄 Concalls & Filings",
+            "🧠 AI Summary",
+        ])
 
         with tab_comp:
             about_txt = fund_data.get("about", "")
-            if about_txt:
-                st.markdown(
-                    f"<div style='background:#161b26; border:1px solid #2b2f3e; border-radius:8px; "
-                    f"padding:14px; font-size:13.5px; line-height:1.6; color:#e2e8f0;'>{about_txt}</div>",
-                    unsafe_allow_html=True,
-                )
-            else:
-                st.info("Company business description unavailable.")
-            if fund_data.get("website"):
-                st.caption(f"🌐 Website: {fund_data['website']}")
+            key_pts = fund_data.get("key_points", [])
+            with st.container(height=315):
+                if about_txt:
+                    st.markdown(
+                        f"<div style='background:#161b26; border:1px solid #2b2f3e; border-radius:8px; "
+                        f"padding:12px; font-size:13.5px; line-height:1.6; color:#e2e8f0;'>{about_txt}</div>",
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    st.info("Company business overview unavailable.")
+
+                if key_pts:
+                    st.markdown("**Key Business Highlights:**")
+                    for pt in key_pts:
+                        st.markdown(f"- {pt}")
+
+                if fund_data.get("website"):
+                    st.caption(f"🌐 Website: [{fund_data['website']}]({fund_data['website']})")
+
+        with tab_pros:
+            pros = fund_data.get("pros", [])
+            cons = fund_data.get("cons", [])
+            with st.container(height=315):
+                p_col, c_col = st.columns(2)
+                with p_col:
+                    st.markdown("##### 🟢 Strengths")
+                    if pros:
+                        for pr in pros:
+                            st.markdown(f"- {pr}")
+                    else:
+                        st.caption("No automated strengths listed.")
+                with c_col:
+                    st.markdown("##### 🔴 Watchouts")
+                    if cons:
+                        for co in cons:
+                            st.markdown(f"- {co}")
+                    else:
+                        st.caption("No automated watchouts listed.")
+
+        with tab_docs:
+            docs = fund_data.get("documents", {})
+            concalls = docs.get("concalls", [])
+            annual_reports = docs.get("annual_reports", [])
+            with st.container(height=315):
+                if concalls:
+                    st.markdown("**🎙️ Recent Earnings Concalls & Presentations**")
+                    for period_txt, links in concalls:
+                        link_md = " · ".join(f"[{lbl}]({url})" for lbl, url in links)
+                        st.markdown(f"- **{period_txt}:** {link_md}")
+                if annual_reports:
+                    st.markdown("**📘 Annual Reports**")
+                    for lbl, url in annual_reports:
+                        st.markdown(f"- [{lbl}]({url})")
+                if not concalls and not annual_reports:
+                    st.info(f"No direct filings parsed. Open full filings on [Screener.in]({screener_url}#documents).")
 
         with tab_ai:
             clean_key = normalize_ticker_key(official_sym)
@@ -826,7 +1171,7 @@ def render_search_tab():
                     or ""
                 )
                 if report_body:
-                    with st.container(height=270):
+                    with st.container(height=230):
                         st.markdown(report_body)
             else:
                 st.info("No saved AI Fundamental report yet. Click **⚡ Run AI Analysis** above to analyze Screener PDFs & earnings quality.")
@@ -838,11 +1183,11 @@ def render_search_tab():
     st.markdown("---")
 
     # ==========================================
-    # 3. PEER GROUP TABLE (WITH PEER RANK & FULL SCREENER COLUMNS)
+    # 3. PEER GROUP TABLE (COMPOSITE RANK + 1-CLICK SAME-TAB OPEN)
     # ==========================================
-    ph1, ph2 = st.columns([2.6, 1.4])
+    ph1, ph2, ph3, ph4 = st.columns([2.0, 1.3, 1.15, 1.25])
     with ph1:
-        st.markdown(f"#### 🏆 Peer Group — **{group_name}** ({total_peers} NSE Stocks)")
+        st.markdown(f"#### 🏆 Peer Group — **{group_name}** ({total_peers} Stocks)")
     with ph2:
         st.radio(
             "Peer Scope:",
@@ -851,25 +1196,40 @@ def render_search_tab():
             key="research_peer_level",
             label_visibility="collapsed",
         )
+    with ph3:
+        st.selectbox(
+            "Rank By:",
+            options=["Composite", "RS Rating", "EPS Growth", "Market Cap"],
+            key="research_peer_rank_by",
+            label_visibility="collapsed",
+            help="Composite = 45% RS + 30% EPS/Sales Growth + 15% 1M/3M Momentum + 10% Market Cap.",
+        )
+    with ph4:
+        peer_click_mode = st.radio(
+            "Click Mode:",
+            options=["🖱️ 1-Click Open", "☑️ Multi-Select"],
+            horizontal=True,
+            key="research_peer_click_mode",
+            label_visibility="collapsed",
+        )
 
     if peer_df is None or peer_df.empty:
         st.info("No peer group data found for this classification.")
     else:
-        # Group breadth summary strip
         valid_rs = peer_df["RS Rating"].dropna()
         med_rs = int(valid_rs.median()) if not valid_rs.empty else "N/A"
         above_50 = int((peer_df["Close"] > peer_df["SMA50"]).sum()) if "SMA50" in peer_df.columns else 0
         pct_above_50 = round((above_50 / max(len(peer_df), 1)) * 100.0, 1)
         leader_row = peer_df[peer_df["Peer Rank"] == 1]
-        leader_txt = f"{leader_row.iloc[0]['name']} (RS {leader_row.iloc[0]['RS Rating']})" if not leader_row.empty else "N/A"
+        leader_txt = f"{leader_row.iloc[0]['name']} (RS {leader_row.iloc[0]['RS Rating']}, Score {leader_row.iloc[0]['Peer Score']})" if not leader_row.empty else "N/A"
         st.caption(
-            f"📊 **Group Health:** Leader: **{leader_txt}** &nbsp;|&nbsp; "
+            f"📊 **Group Health:** #1 Leader ({peer_rank_by}): **{leader_txt}** &nbsp;|&nbsp; "
             f"Median RS: **{med_rs}** &nbsp;|&nbsp; "
             f"Peers > 50 SMA: **{above_50}/{len(peer_df)} ({pct_above_50}%)** &nbsp;|&nbsp; "
-            f"⭐ Searched stock pinned at Row 1 with its true Peer Rank."
+            f"{'🖱️ Click any peer row to open it immediately above.' if peer_click_mode.startswith('🖱️') else '☑️ Check rows to bulk-add to Watchlist or copy to TradingView.'}"
         )
 
-        # Enrich with Watchlist dots, Circuit badges & Fundamental verdicts (matching Screener tab)
+        # Enrich with Watchlist dots, Circuit badges & Fundamental verdicts
         df_p = peer_df.copy()
         wl_dot_map = {}
         for wl_name, sym_list in st.session_state.watchlists.items():
@@ -888,7 +1248,6 @@ def render_search_tab():
 
         nse_bands_map = get_nse_circuit_bands()
         df_p["_is_circuit"] = df_p.apply(lambda r: is_circuit_stock_badge(r, nse_bands_map), axis=1)
-        df_p["_clean_upper"] = df_p["name"].astype(str).str.upper()
 
         def _fmt_verdict(v_str):
             if v_str == "PASS 🟢": return "🟢 PASS"
@@ -913,7 +1272,7 @@ def render_search_tab():
 
         vol_display_label = f"{vol_period_days}D Close×AvgVol (₹ Cr)"
         peer_cols = [
-            "Peer Rank", "TV_Symbol", "name", "RS Rating", "Fundamental",
+            "Peer Rank", "Peer Score", "TV_Symbol", "name", "RS Rating", "Fundamental",
             "Close", "Change %", "ADR %", "EPS Q YoY %", "Sales Q YoY %",
             "Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M",
             vol_display_label, "Rel Vol", "Market Cap (₹ Cr)", "IPO Date",
@@ -921,41 +1280,46 @@ def render_search_tab():
         ]
         peer_cols = [c for c in peer_cols if c in df_p.columns]
 
+        is_one_click = peer_click_mode.startswith("🖱️")
+        sel_mode = "single-row" if is_one_click else "multi-row"
+
         peer_event = st.dataframe(
             df_p[peer_cols],
             use_container_width=True,
             hide_index=True,
-            height=420,
+            height=430,
             on_select="rerun",
-            selection_mode="multi-row",
+            selection_mode=sel_mode,
             column_config=get_left_aligned_column_config(peer_cols),
-            key=f"research_peer_table_{official_sym}_{peer_level}",
+            key=f"research_peer_tbl_{official_sym}_{peer_level}_{peer_rank_by}_{sel_mode}",
         )
 
         sel_peers = parse_table_selection_multi(peer_event, df_p, "TV_Symbol")
 
-        pa1, pa2, pa3, pa4 = st.columns([1.4, 1.5, 1.3, 1.8])
-        with pa1:
-            if len(sel_peers) == 1:
-                jump_sym = resolve_official_nse_symbol(sel_peers[0])
-                if st.button(f"🔍 Research {jump_sym}", type="primary", use_container_width=True, key="peer_jump_btn"):
-                    st.session_state.research_selected_sym = jump_sym
-                    st.rerun()
-            else:
-                st.button("🔍 Select 1 Peer to Open", disabled=True, use_container_width=True, key="peer_jump_dis")
-        with pa2:
-            peer_wl_target = st.selectbox("Target Watchlist:", options=wl_names, key="peer_wl_target_sel", label_visibility="collapsed")
-        with pa3:
-            if st.button(f"➕ Add Selected ({len(sel_peers)})", type="primary", disabled=(len(sel_peers) == 0), use_container_width=True, key="peer_add_wl_btn"):
-                added = 0
-                for ps in sel_peers:
-                    if ps not in st.session_state.watchlists[peer_wl_target]:
-                        st.session_state.watchlists[peer_wl_target].append(ps)
-                        added += 1
-                save_watchlists(st.session_state.watchlists)
-                st.success(f"Added {added} peer(s) to **{peer_wl_target}**!")
-        with pa4:
-            if sel_peers:
-                st.code(", ".join(sel_peers), language="text")
-            else:
-                st.caption("💡 Select 1 row to switch stock, or multi-select peers to add/copy to TradingView.")
+        # 1-Click Same-Tab Navigation
+        if is_one_click and len(sel_peers) == 1:
+            clicked_sym = resolve_official_nse_symbol(sel_peers[0])
+            if normalize_ticker_key(clicked_sym) != normalize_ticker_key(official_sym):
+                st.session_state._pending_research_sym = clicked_sym
+                st.session_state._research_scroll_top = True
+                st.rerun()
+
+        # Multi-Select Bulk Watchlist / TradingView Copy Bar (shown in Multi-Select mode)
+        if not is_one_click:
+            pa1, pa2, pa3 = st.columns([1.6, 1.4, 2.2])
+            with pa1:
+                peer_wl_target = st.selectbox("Target Watchlist:", options=wl_names, key="peer_wl_target_sel", label_visibility="collapsed")
+            with pa2:
+                if st.button(f"➕ Add Selected ({len(sel_peers)})", type="primary", disabled=(len(sel_peers) == 0), use_container_width=True, key="peer_add_wl_btn"):
+                    added = 0
+                    for ps in sel_peers:
+                        if ps not in st.session_state.watchlists[peer_wl_target]:
+                            st.session_state.watchlists[peer_wl_target].append(ps)
+                            added += 1
+                    save_watchlists(st.session_state.watchlists)
+                    st.success(f"Added {added} peer(s) to **{peer_wl_target}**!")
+            with pa3:
+                if sel_peers:
+                    st.code(", ".join(sel_peers), language="text")
+                else:
+                    st.caption("☑️ Check one or more peer rows above to add to Watchlist or copy to TradingView.")
