@@ -28,6 +28,7 @@ DEFAULT_CHART_SETTINGS = {
     "ma2_en": True,  "ma2_type": "EMA", "ma2_len": 21,  "ma2_color": "#FFA500",
     "ma3_en": True,  "ma3_type": "SMA", "ma3_len": 50,  "ma3_color": "#002B80",
     "ma4_en": True,  "ma4_type": "SMA", "ma4_len": 200, "ma4_color": "#E53935",
+    "ma5_en": True,  "ma5_type": "SMA", "ma5_len": 150, "ma5_color": "#8E24AA",
     "rs_benchmark": "Nifty 500 (^CRSLDX)",
     "show_avwap": False,
     "show_vol_ma": True,
