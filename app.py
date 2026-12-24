@@ -1,6 +1,7 @@
 import streamlit as st
-from modules.config import TABLE_CUSTOM_CSS, INDIAN_SECTOR_HIERARCHY, EXHAUSTIVE_INDICES
+from modules.config import TABLE_CUSTOM_CSS, EXHAUSTIVE_INDICES
 from modules.state import init_session_state, save_filter_presets
+from modules.data import get_classification_hierarchy
 
 # ==========================================
 # PAGE CONFIGURATION
@@ -19,8 +20,11 @@ except AttributeError:
 
 st.markdown(TABLE_CUSTOM_CSS, unsafe_allow_html=True)
 
-# Initialize all Session State variables from GitHub Gists
+# Initialize all Session State variables from Firestore / GitHub Gists
 init_session_state()
+
+# Build dynamic official NSE 4-tier hierarchy from nse_stock_master.csv + Firestore overrides
+nse_hierarchy = get_classification_hierarchy(st.session_state.get("sector_overrides"))
 
 st.title("🏡 StockHome")
 st.markdown(
@@ -32,11 +36,10 @@ st.markdown(
 # SIDEBAR CONTROLS & STRATEGY PRESETS
 # ==========================================
 
-# Display the custom StockHome logo at the very top of the sidebar
 try:
     st.sidebar.image("StockHome Logo.png", use_container_width=True)
 except Exception:
-    pass  # Failsafe if image path is not resolved
+    pass
 
 st.sidebar.markdown("### 💾 Saved Filter Presets")
 preset_names = list(st.session_state.filter_presets.keys())
@@ -52,9 +55,10 @@ with col_load:
     if st.sidebar.button("⚡ Load", use_container_width=True, type="primary"):
         if selected_preset_name in st.session_state.filter_presets:
             p = st.session_state.filter_presets[selected_preset_name]
-            st.session_state["f_exchanges"] = p.get("exchanges", ["NSE", "BSE"])
+            st.session_state["f_exchanges"] = p.get("exchanges", ["NSE"])
             st.session_state["f_sectors"] = p.get("sectors", [])
             st.session_state["f_industries"] = p.get("industries", [])
+            st.session_state["f_basic_industries"] = p.get("basic_industries", [])
             st.session_state["f_indices"] = p.get("indices", [])
             st.session_state["f_en_mcap"] = p.get("en_mcap", True)
             st.session_state["f_min_mcap"] = p.get("min_mcap_cr", 1000)
@@ -84,7 +88,7 @@ with col_load:
             st.session_state["f_perf_labels"] = p.get("selected_perf_labels", ["1 Week", "1 Month", "3 Months", "6 Months"])
             st.session_state["f_max_res"] = p.get("max_results", 4000)
 
-            # Load new TV Filters
+            # Load Custom TV Filters
             st.session_state["f_en_price_chk"] = p.get("f_en_price_chk", True)
             st.session_state["f_min_price_val"] = p.get("f_min_price_val", 30.0)
             st.session_state["f_en_chg_chk"] = p.get("f_en_chg_chk", True)
@@ -111,65 +115,71 @@ with col_load:
             st.success(f"Loaded '{selected_preset_name}'!")
             st.rerun()
 
+
+def _build_current_preset_payload():
+    return {
+        "exchanges": st.session_state.get("f_exchanges", ["NSE"]),
+        "sectors": st.session_state.get("f_sectors", []),
+        "industries": st.session_state.get("f_industries", []),
+        "basic_industries": st.session_state.get("f_basic_industries", []),
+        "indices": st.session_state.get("f_indices", []),
+        "en_mcap": st.session_state.get("f_en_mcap", True),
+        "min_mcap_cr": st.session_state.get("f_min_mcap", 1000),
+        "vol_period_days": st.session_state.get("f_vol_period", 60),
+        "en_vol": st.session_state.get("f_en_vol", True),
+        "min_vol_cr": st.session_state.get("f_min_vol", 5.0),
+        "en_ipo": st.session_state.get("f_en_ipo", False),
+        "ipo_filter": st.session_state.get("f_ipo", "All Stocks (No IPO Filter)"),
+        "en_eps_q": st.session_state.get("f_en_eps_q", False),
+        "min_eps_q": st.session_state.get("f_min_eps_q", 10.0),
+        "en_sales_q": st.session_state.get("f_en_sales_q", False),
+        "min_sales_q": st.session_state.get("f_min_sales_q", 10.0),
+        "allow_na_growth": st.session_state.get("f_allow_na_growth", True),
+        "en_rs_rating": st.session_state.get("f_en_rs_rating", True),
+        "min_rs_rating": st.session_state.get("f_min_rs_rating", 80),
+        "en_adr": st.session_state.get("f_en_adr", True),
+        "min_adr": st.session_state.get("f_min_adr", 2.25),
+        "en_above_52l": st.session_state.get("f_en_52l", True),
+        "min_above_52l": st.session_state.get("f_min_52l", 20),
+        "en_below_52h": st.session_state.get("f_en_52h", True),
+        "max_below_52h": st.session_state.get("f_max_52h", 30),
+        "en_circuit": st.session_state.get("f_en_circuit", True),
+        "circuit_val": st.session_state.get("f_circuit_val", ["2%", "5%", "10%"]),
+        "selected_perf_labels": st.session_state.get("f_perf_labels", ["1 Week", "1 Month", "3 Months", "6 Months"]),
+        "max_results": st.session_state.get("f_max_res", 4000),
+        "f_en_price_chk": st.session_state.get("f_en_price_chk", True),
+        "f_min_price_val": st.session_state.get("f_min_price_val", 30.0),
+        "f_en_chg_chk": st.session_state.get("f_en_chg_chk", True),
+        "f_min_chg_val": st.session_state.get("f_min_chg_val", 3.0),
+        "f_en_avg_vol_chk": st.session_state.get("f_en_avg_vol_chk", True),
+        "f_vol_period_days_tv": st.session_state.get("f_vol_period_days_tv", 30),
+        "f_min_avg_vol_k_val": st.session_state.get("f_min_avg_vol_k_val", 200.0),
+        "f_en_rel_vol_chk": st.session_state.get("f_en_rel_vol_chk", True),
+        "f_min_rel_vol_val": st.session_state.get("f_min_rel_vol_val", 3.0),
+        "f_en_new_high_chk": st.session_state.get("f_en_new_high_chk", False),
+        "f_new_high_period_val": st.session_state.get("f_new_high_period_val", "1 month"),
+        "ma_configs": [
+            {
+                "en": st.session_state.get(f"ma_{i}_en", False),
+                "type": st.session_state.get(f"ma_{i}_type", "SMA"),
+                "len": st.session_state.get(f"ma_{i}_len", 50),
+            }
+            for i in range(1, 6)
+        ],
+        "perf_configs": {
+            col: {
+                "en": st.session_state.get(f"en_perf_{col}", False),
+                "val": st.session_state.get(f"val_perf_{col}", 0.0),
+            }
+            for col in ["Perf.W", "Perf.1M", "Perf.3M", "Perf.6M", "Perf.YTD", "Perf.Y"]
+        },
+    }
+
+
 with col_update:
     if st.sidebar.button("🔄 Update", use_container_width=True):
         if selected_preset_name in st.session_state.filter_presets:
-            st.session_state.filter_presets[selected_preset_name] = {
-                "exchanges": st.session_state.get("f_exchanges", ["NSE", "BSE"]),
-                "sectors": st.session_state.get("f_sectors", []),
-                "industries": st.session_state.get("f_industries", []),
-                "indices": st.session_state.get("f_indices", []),
-                "en_mcap": st.session_state.get("f_en_mcap", True),
-                "min_mcap_cr": st.session_state.get("f_min_mcap", 1000),
-                "vol_period_days": st.session_state.get("f_vol_period", 60),
-                "en_vol": st.session_state.get("f_en_vol", True),
-                "min_vol_cr": st.session_state.get("f_min_vol", 5.0),
-                "en_ipo": st.session_state.get("f_en_ipo", False),
-                "ipo_filter": st.session_state.get("f_ipo", "All Stocks (No IPO Filter)"),
-                "en_eps_q": st.session_state.get("f_en_eps_q", False),
-                "min_eps_q": st.session_state.get("f_min_eps_q", 10.0),
-                "en_sales_q": st.session_state.get("f_en_sales_q", False),
-                "min_sales_q": st.session_state.get("f_min_sales_q", 10.0),
-                "allow_na_growth": st.session_state.get("f_allow_na_growth", True),
-                "en_rs_rating": st.session_state.get("f_en_rs_rating", True),
-                "min_rs_rating": st.session_state.get("f_min_rs_rating", 80),
-                "en_adr": st.session_state.get("f_en_adr", True),
-                "min_adr": st.session_state.get("f_min_adr", 2.25),
-                "en_above_52l": st.session_state.get("f_en_52l", True),
-                "min_above_52l": st.session_state.get("f_min_52l", 20),
-                "en_below_52h": st.session_state.get("f_en_52h", True),
-                "max_below_52h": st.session_state.get("f_max_52h", 30),
-                "en_circuit": st.session_state.get("f_en_circuit", True),
-                "circuit_val": st.session_state.get("f_circuit_val", ["2%", "5%", "10%"]),
-                "selected_perf_labels": st.session_state.get("f_perf_labels", ["1 Week", "1 Month", "3 Months", "6 Months"]),
-                "max_results": st.session_state.get("f_max_res", 4000),
-                "f_en_price_chk": st.session_state.get("f_en_price_chk", True),
-                "f_min_price_val": st.session_state.get("f_min_price_val", 30.0),
-                "f_en_chg_chk": st.session_state.get("f_en_chg_chk", True),
-                "f_min_chg_val": st.session_state.get("f_min_chg_val", 3.0),
-                "f_en_avg_vol_chk": st.session_state.get("f_en_avg_vol_chk", True),
-                "f_vol_period_days_tv": st.session_state.get("f_vol_period_days_tv", 30),
-                "f_min_avg_vol_k_val": st.session_state.get("f_min_avg_vol_k_val", 200.0),
-                "f_en_rel_vol_chk": st.session_state.get("f_en_rel_vol_chk", True),
-                "f_min_rel_vol_val": st.session_state.get("f_min_rel_vol_val", 3.0),
-                "f_en_new_high_chk": st.session_state.get("f_en_new_high_chk", False),
-                "f_new_high_period_val": st.session_state.get("f_new_high_period_val", "1 month"),
-                "ma_configs": [
-                    {
-                        "en": st.session_state.get(f"ma_{i}_en", False),
-                        "type": st.session_state.get(f"ma_{i}_type", "SMA"),
-                        "len": st.session_state.get(f"ma_{i}_len", 50),
-                    }
-                    for i in range(1, 6)
-                ],
-                "perf_configs": {
-                    col: {
-                        "en": st.session_state.get(f"en_perf_{col}", False),
-                        "val": st.session_state.get(f"val_perf_{col}", 0.0),
-                    }
-                    for col in ["Perf.W", "Perf.1M", "Perf.3M", "Perf.6M", "Perf.YTD", "Perf.Y"]
-                },
-            }
+            st.session_state.filter_presets[selected_preset_name] = _build_current_preset_payload()
             save_filter_presets(st.session_state.filter_presets)
             st.success(f"Updated '{selected_preset_name}'!")
             st.rerun()
@@ -186,62 +196,7 @@ with st.sidebar.expander("➕ Save Current Filters as New Preset"):
         new_preset_name = st.text_input("Preset Name:", placeholder="e.g., Breakout Momentum")
         if st.form_submit_button("💾 Save Preset", use_container_width=True):
             if new_preset_name:
-                st.session_state.filter_presets[new_preset_name] = {
-                    "exchanges": st.session_state.get("f_exchanges", ["NSE", "BSE"]),
-                    "sectors": st.session_state.get("f_sectors", []),
-                    "industries": st.session_state.get("f_industries", []),
-                    "indices": st.session_state.get("f_indices", []),
-                    "en_mcap": st.session_state.get("f_en_mcap", True),
-                    "min_mcap_cr": st.session_state.get("f_min_mcap", 1000),
-                    "vol_period_days": st.session_state.get("f_vol_period", 60),
-                    "en_vol": st.session_state.get("f_en_vol", True),
-                    "min_vol_cr": st.session_state.get("f_min_vol", 5.0),
-                    "en_ipo": st.session_state.get("f_en_ipo", False),
-                    "ipo_filter": st.session_state.get("f_ipo", "All Stocks (No IPO Filter)"),
-                    "en_eps_q": st.session_state.get("f_en_eps_q", False),
-                    "min_eps_q": st.session_state.get("f_min_eps_q", 10.0),
-                    "en_sales_q": st.session_state.get("f_en_sales_q", False),
-                    "min_sales_q": st.session_state.get("f_min_sales_q", 10.0),
-                    "allow_na_growth": st.session_state.get("f_allow_na_growth", True),
-                    "en_rs_rating": st.session_state.get("f_en_rs_rating", True),
-                    "min_rs_rating": st.session_state.get("f_min_rs_rating", 80),
-                    "en_adr": st.session_state.get("f_en_adr", True),
-                    "min_adr": st.session_state.get("f_min_adr", 2.25),
-                    "en_above_52l": st.session_state.get("f_en_52l", True),
-                    "min_above_52l": st.session_state.get("f_min_52l", 20),
-                    "en_below_52h": st.session_state.get("f_en_52h", True),
-                    "max_below_52h": st.session_state.get("f_max_52h", 30),
-                    "en_circuit": st.session_state.get("f_en_circuit", True),
-                    "circuit_val": st.session_state.get("f_circuit_val", ["2%", "5%", "10%"]),
-                    "selected_perf_labels": st.session_state.get("f_perf_labels", ["1 Week", "1 Month", "3 Months", "6 Months"]),
-                    "max_results": st.session_state.get("f_max_res", 4000),
-                    "f_en_price_chk": st.session_state.get("f_en_price_chk", True),
-                    "f_min_price_val": st.session_state.get("f_min_price_val", 30.0),
-                    "f_en_chg_chk": st.session_state.get("f_en_chg_chk", True),
-                    "f_min_chg_val": st.session_state.get("f_min_chg_val", 3.0),
-                    "f_en_avg_vol_chk": st.session_state.get("f_en_avg_vol_chk", True),
-                    "f_vol_period_days_tv": st.session_state.get("f_vol_period_days_tv", 30),
-                    "f_min_avg_vol_k_val": st.session_state.get("f_min_avg_vol_k_val", 200.0),
-                    "f_en_rel_vol_chk": st.session_state.get("f_en_rel_vol_chk", True),
-                    "f_min_rel_vol_val": st.session_state.get("f_min_rel_vol_val", 3.0),
-                    "f_en_new_high_chk": st.session_state.get("f_en_new_high_chk", False),
-                    "f_new_high_period_val": st.session_state.get("f_new_high_period_val", "1 month"),
-                    "ma_configs": [
-                        {
-                            "en": st.session_state.get(f"ma_{i}_en", False),
-                            "type": st.session_state.get(f"ma_{i}_type", "SMA"),
-                            "len": st.session_state.get(f"ma_{i}_len", 50),
-                        }
-                        for i in range(1, 6)
-                    ],
-                    "perf_configs": {
-                        col: {
-                            "en": st.session_state.get(f"en_perf_{col}", False),
-                            "val": st.session_state.get(f"val_perf_{col}", 0.0),
-                        }
-                        for col in ["Perf.W", "Perf.1M", "Perf.3M", "Perf.6M", "Perf.YTD", "Perf.Y"]
-                    },
-                }
+                st.session_state.filter_presets[new_preset_name] = _build_current_preset_payload()
                 save_filter_presets(st.session_state.filter_presets)
                 st.success(f"Saved preset '{new_preset_name}'!")
                 st.rerun()
@@ -285,12 +240,12 @@ with c_nh1:
     en_new_high = st.checkbox("New High", value=st.session_state.get("f_en_new_high_chk", False), key="f_en_new_high_chk")
 with c_nh2:
     st.selectbox(
-        "Period", 
-        options=["1 month", "3 months", "6 months", "52 weeks", "All Time"], 
-        index=["1 month", "3 months", "6 months", "52 weeks", "All Time"].index(st.session_state.get("f_new_high_period_val", "1 month")), 
-        disabled=not en_new_high, 
-        key="f_new_high_period_val", 
-        label_visibility="collapsed"
+        "Period",
+        options=["1 month", "3 months", "6 months", "52 weeks", "All Time"],
+        index=["1 month", "3 months", "6 months", "52 weeks", "All Time"].index(st.session_state.get("f_new_high_period_val", "1 month")),
+        disabled=not en_new_high,
+        key="f_new_high_period_val",
+        label_visibility="collapsed",
     )
 
 # ----------------------------------------------------
@@ -298,24 +253,82 @@ with c_nh2:
 # ----------------------------------------------------
 st.sidebar.markdown("---")
 st.sidebar.header("1. Exchange & Universe")
-st.sidebar.multiselect("Select Exchanges:", options=["NSE", "BSE"], default=st.session_state.get("f_exchanges", ["NSE", "BSE"]), key="f_exchanges")
+st.sidebar.multiselect(
+    "Select Exchanges:",
+    options=["NSE", "BSE"],
+    default=st.session_state.get("f_exchanges", ["NSE"]),
+    key="f_exchanges",
+)
 
+# ----------------------------------------------------
+# 1B. OFFICIAL NSE 3-TIER FILTERS & INDICES (DYNAMIC)
+# ----------------------------------------------------
 st.sidebar.markdown("---")
 st.sidebar.header("🏛️ Official NSE Filters & Indices")
-sector_options = list(INDIAN_SECTOR_HIERARCHY.keys())
-sector_choice = st.sidebar.multiselect("NSE Sector (22 Economic Sectors):", options=sector_options, default=st.session_state.get("f_sectors", []), key="f_sectors")
+
+sector_options = nse_hierarchy["sectors"]
+if "f_sectors" in st.session_state:
+    st.session_state["f_sectors"] = [x for x in st.session_state["f_sectors"] if x in sector_options]
+
+sector_choice = st.sidebar.multiselect(
+    f"NSE Sector ({len(sector_options)} Official Sectors):",
+    options=sector_options,
+    default=st.session_state.get("f_sectors", []),
+    key="f_sectors",
+)
 
 if sector_choice:
-    industry_options = []
-    for sec in sector_choice:
-        industry_options.extend(INDIAN_SECTOR_HIERARCHY.get(sec, []))
-    industry_options = sorted(list(set(industry_options)))
+    industry_options = sorted({
+        ind
+        for sec in sector_choice
+        for ind in nse_hierarchy["sector_to_industries"].get(sec, [])
+    })
 else:
-    all_industries = [ind for inds in INDIAN_SECTOR_HIERARCHY.values() for ind in inds]
-    industry_options = sorted(list(set(all_industries)))
+    industry_options = nse_hierarchy["all_industries"]
 
-st.sidebar.multiselect("NSE Industry (59 Distinct Classifications):", options=industry_options, default=st.session_state.get("f_industries", []), key="f_industries")
-st.sidebar.multiselect("Index Membership (45+ Available):", options=EXHAUSTIVE_INDICES, default=st.session_state.get("f_indices", []), key="f_indices")
+if "f_industries" in st.session_state:
+    st.session_state["f_industries"] = [x for x in st.session_state["f_industries"] if x in industry_options]
+
+industry_choice = st.sidebar.multiselect(
+    f"NSE Industry ({len(industry_options)} Official Industries):",
+    options=industry_options,
+    default=st.session_state.get("f_industries", []),
+    key="f_industries",
+)
+
+if industry_choice:
+    basic_industry_options = sorted({
+        bi
+        for ind in industry_choice
+        for bi in nse_hierarchy["industry_to_basic"].get(ind, [])
+    })
+elif sector_choice:
+    basic_industry_options = sorted({
+        bi
+        for sec in sector_choice
+        for bi in nse_hierarchy["sector_to_basic"].get(sec, [])
+    })
+else:
+    basic_industry_options = nse_hierarchy["all_basic_industries"]
+
+if "f_basic_industries" in st.session_state:
+    st.session_state["f_basic_industries"] = [
+        x for x in st.session_state["f_basic_industries"] if x in basic_industry_options
+    ]
+
+st.sidebar.multiselect(
+    f"NSE Basic Industry ({len(basic_industry_options)} Basic Industries):",
+    options=basic_industry_options,
+    default=st.session_state.get("f_basic_industries", []),
+    key="f_basic_industries",
+)
+
+st.sidebar.multiselect(
+    "Index Membership (45+ Available):",
+    options=EXHAUSTIVE_INDICES,
+    default=st.session_state.get("f_indices", []),
+    key="f_indices",
+)
 
 # ----------------------------------------------------
 # 2. FUNDAMENTAL, LIQUIDITY & IPO DATE
@@ -329,13 +342,13 @@ st.sidebar.number_input("Min Market Cap (₹ Crores):", min_value=0, value=st.se
 st.sidebar.selectbox("Average Volume Period (Total Value):", options=[10, 30, 60, 90], index=[10, 30, 60, 90].index(st.session_state.get("f_vol_period", 60)), format_func=lambda x: f"{x} Days", key="f_vol_period")
 
 en_vol = st.sidebar.checkbox("Filter by Min Avg Rupee Volume", value=st.session_state.get("f_en_vol", True), key="f_en_vol")
-st.sidebar.number_input(f"Min Avg Rupee Volume (₹ Cr):", min_value=0.0, value=st.session_state.get("f_min_vol", 5.0), step=0.5, key="f_min_vol", disabled=not en_vol)
+st.sidebar.number_input("Min Avg Rupee Volume (₹ Cr):", min_value=0.0, value=st.session_state.get("f_min_vol", 5.0), step=0.5, key="f_min_vol", disabled=not en_vol)
 
 en_ipo = st.sidebar.checkbox("Filter by IPO Listing Age", value=st.session_state.get("f_en_ipo", False), key="f_en_ipo")
 ipo_filter_options = [
-    "All Stocks (No IPO Filter)", "Recent IPO: Past 1 Month", "Recent IPO: Past 3 Months", 
-    "Recent IPO: Past 6 Months", "Recent IPO: Past 1 Year", "Recent IPO: Past 2 Years", 
-    "Seasoned: Listed > 1 Year Ago", "Seasoned: Listed > 3 Years Ago", "Seasoned: Listed > 5 Years Ago"
+    "All Stocks (No IPO Filter)", "Recent IPO: Past 1 Month", "Recent IPO: Past 3 Months",
+    "Recent IPO: Past 6 Months", "Recent IPO: Past 1 Year", "Recent IPO: Past 2 Years",
+    "Seasoned: Listed > 1 Year Ago", "Seasoned: Listed > 3 Years Ago", "Seasoned: Listed > 5 Years Ago",
 ]
 st.sidebar.selectbox("IPO Date / Listing Age Filter:", options=ipo_filter_options, index=ipo_filter_options.index(st.session_state.get("f_ipo", "All Stocks (No IPO Filter)")), key="f_ipo", disabled=not en_ipo)
 
@@ -432,7 +445,6 @@ tab_screener, tab_watchlists, tab_tradebook, tab_market_health = st.tabs([
     "🏥 Market Health & Sector Rotation",
 ])
 
-# Import and execute tab components
 from tabs.screener_tab import render_screener_tab
 from tabs.watchlist_tab import render_watchlist_tab
 from tabs.tradebook_tab import render_tradebook_tab
