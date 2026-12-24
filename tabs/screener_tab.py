@@ -302,7 +302,7 @@ def render_screener_tab():
                 df = df[df["high"] >= df[high_col]]
 
         # =========================================================
-        # 🔄 SELF-HEALING CLASSIFICATION SYNC BANNER (NEW IPOs)
+        # 🔄 SELF-HEALING CLASSIFICATION SYNC BANNER (NEW IPOs / SME)
         # =========================================================
         unmapped_in_pass = (
             sorted(
@@ -322,33 +322,58 @@ def render_screener_tab():
                 f"🏛️ NSE Classification Health — {len(unmapped_in_pass)} Unclassified in Scan ({len(unmapped_nse_universe)} in NSE Universe)",
                 expanded=(len(unmapped_in_pass) > 0),
             ):
-                sc_info, sc_btn = st.columns([2.6, 1.4])
+                sc_info, sc_size, sc_chk, sc_btn = st.columns([2.0, 0.85, 0.95, 1.2])
                 with sc_info:
                     preview = ", ".join(prioritized_missing[:10])
                     more = f" (+{len(prioritized_missing) - 10} more)" if len(prioritized_missing) > 10 else ""
                     st.caption(
-                        f"New IPOs or missing NSE stocks detected: **{preview}{more}**. "
-                        "Click sync to fetch official 4-tier NSE classifications from Screener.in and cache permanently in Firestore."
+                        f"New IPOs / SME NSE stocks detected: **{preview}{more}**. "
+                        "Checkpoints to Firestore every 15 stocks so progress is always saved."
+                    )
+                with sc_size:
+                    sync_batch_choice = st.selectbox(
+                        "Batch Size",
+                        options=["50", "100", "All", "25"],
+                        index=2,
+                        key="nse_sync_batch_size",
+                        label_visibility="collapsed",
+                    )
+                with sc_chk:
+                    force_retry_sync = st.checkbox(
+                        "Force retry failed",
+                        value=False,
+                        key="force_retry_nse_sync_chk",
+                        help="Recheck symbols that previously missed during the 7-day cooldown (e.g., MADHURKNIT).",
                     )
                 with sc_btn:
+                    btn_label = (
+                        f"🔄 Sync All ({len(prioritized_missing)})"
+                        if sync_batch_choice == "All"
+                        else f"🔄 Sync {min(len(prioritized_missing), int(sync_batch_choice))}"
+                    )
                     if st.button(
-                        f"🔄 Sync Missing ({min(len(prioritized_missing), 15)} Batch)",
+                        btn_label,
                         key="sync_missing_nse_scan_btn",
                         type="primary",
                         use_container_width=True,
                     ):
+                        batch_limit = None if sync_batch_choice == "All" else int(sync_batch_choice)
                         with st.status("🔄 Self-Healing Missing NSE Classifications via Screener.in...", expanded=True) as sync_status:
+                            p_bar = st.progress(0.0)
                             stats = sync_missing_classifications(
                                 prioritized_missing,
                                 st.session_state.sector_overrides,
-                                max_batch=15,
-                                force=False,
+                                max_batch=batch_limit,
+                                force=force_retry_sync,
                                 status_log=sync_status,
+                                progress_bar=p_bar,
+                                checkpoint_every=15,
                             )
                             sync_status.update(
                                 label=(
                                     f"✅ Sync Complete: {stats['resolved']} resolved, "
-                                    f"{stats['missed']} pending, {stats['skipped_cooldown']} on 7d cooldown"
+                                    f"{stats['missed']} missed, {stats['transient']} temporary errors, "
+                                    f"{stats['skipped_cooldown']} on 7d cooldown"
                                 ),
                                 state="complete",
                             )
