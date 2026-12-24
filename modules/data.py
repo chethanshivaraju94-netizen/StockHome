@@ -4,6 +4,7 @@ import os
 import re
 import time
 from datetime import datetime, timedelta
+from urllib.parse import quote
 import requests
 import pandas as pd
 import streamlit as st
@@ -26,6 +27,17 @@ SALES_Q_ALIASES = [
     "revenue_yoy_growth_quarterly",
     "sales_yoy_growth_fq",
 ]
+
+
+def _norm_sym(sym):
+    """Normalizes NSE/TV ticker punctuation so M_M matches M&M and BAJAJ_AUTO matches BAJAJ-AUTO."""
+    clean = str(sym).replace("🚨", "").split(":")[-1].strip().upper()
+    return re.sub(r"[^A-Z0-9]+", "_", clean).strip("_")
+
+
+def _norm_label(text):
+    """Normalizes NSE taxonomy names for resilient parent-tier reverse lookup."""
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
 
 
 def fetch_tv_scanner(
@@ -200,7 +212,6 @@ def load_symbol_changes_csv():
         if old_s and new_s and old_s != new_s:
             raw_map[old_s] = new_s
 
-    # Resolve multi-hop renames safely (A -> B -> C)
     resolved = {}
     for old_s in raw_map:
         curr = old_s
@@ -216,6 +227,7 @@ def get_merged_classification_master(overrides_dict=None):
     """
     Combines Layer 1 (nse_stock_master.csv), Layer 2 (nse_symbol_changes.csv),
     and Layer 3 (Firestore sector_master_overrides).
+    Also builds normalized lookup indexes so M_M -> M&M and BAJAJ_AUTO -> BAJAJ-AUTO match automatically.
     """
     base_master = load_nse_master_csv()
     rename_map = load_symbol_changes_csv()
@@ -244,6 +256,91 @@ def get_merged_classification_master(overrides_dict=None):
                 }
 
     return merged, rename_map
+
+
+def _build_symbol_lookup_indexes(merged_master, rename_map):
+    """Builds exact + normalized symbol lookup maps."""
+    norm_master = {}
+    for sym, entry in merged_master.items():
+        norm_master[_norm_sym(sym)] = entry
+
+    norm_rename = {}
+    for old_s, new_s in rename_map.items():
+        norm_rename[_norm_sym(old_s)] = new_s
+
+    return norm_master, norm_rename
+
+
+def _lookup_symbol_entry(raw_sym, merged_master, rename_map, norm_master, norm_rename):
+    """Resolves exact symbol, TradingView underscore-normalized symbol, and NSE renames."""
+    sym = str(raw_sym).replace("🚨", "").split(":")[-1].strip().upper()
+    if not sym:
+        return None
+
+    # 1. Direct exact hit
+    if sym in merged_master:
+        return merged_master[sym]
+
+    # 2. Exact rename hit
+    renamed = rename_map.get(sym)
+    if renamed and renamed in merged_master:
+        return merged_master[renamed]
+
+    # 3. Normalized hit (e.g., M_M -> M&M, BAJAJ_AUTO -> BAJAJ-AUTO, GVT_D -> GVT&D)
+    nsym = _norm_sym(sym)
+    if nsym in norm_master:
+        return norm_master[nsym]
+
+    # 4. Normalized rename hit (e.g., MCDOWELL_N -> UNITDSPR)
+    renamed_norm = norm_rename.get(nsym)
+    if renamed_norm:
+        if renamed_norm in merged_master:
+            return merged_master[renamed_norm]
+        if _norm_sym(renamed_norm) in norm_master:
+            return norm_master[_norm_sym(renamed_norm)]
+
+    return None
+
+
+def _build_taxonomy_parent_maps(merged_master):
+    """
+    Builds reverse lookup maps from official nse_stock_master.csv so Screener's compact
+    2-link breadcrumb (Industry > Basic Industry) resolves cleanly to all 4 official NSE tiers.
+    """
+    pair_to_full = {}
+    basic_to_full = {}
+    ind_to_parent = {}
+    sec_to_macro = {}
+
+    for entry in merged_master.values():
+        macro = entry.get("Macro", "Unclassified")
+        sec = entry.get("Sector", "Unclassified")
+        ind = entry.get("Industry", "Unclassified")
+        basic = entry.get("Basic Industry", "Unclassified")
+
+        if sec == "Unclassified":
+            continue
+
+        sec_key = _norm_label(sec)
+        if sec_key and macro != "Unclassified":
+            sec_to_macro.setdefault(sec_key, (macro, sec))
+
+        ind_key = _norm_label(ind)
+        if ind_key and ind != "Unclassified":
+            ind_to_parent.setdefault(ind_key, (macro, sec, ind))
+
+        basic_key = _norm_label(basic)
+        if basic_key and basic != "Unclassified":
+            basic_to_full.setdefault(basic_key, (macro, sec, ind, basic))
+            if ind_key and ind != "Unclassified":
+                pair_to_full.setdefault((ind_key, basic_key), (macro, sec, ind, basic))
+
+    return {
+        "pair_to_full": pair_to_full,
+        "basic_to_full": basic_to_full,
+        "ind_to_parent": ind_to_parent,
+        "sec_to_macro": sec_to_macro,
+    }
 
 
 def get_classification_hierarchy(overrides_dict=None):
@@ -296,13 +393,14 @@ def get_classification_hierarchy(overrides_dict=None):
 def apply_sector_industry_mapping(df):
     """
     Maps each ticker strictly to its official 4-tier NSE classification (Macro, Sector, Industry, Basic Industry).
-    Resolves renamed symbols via nse_symbol_changes.csv and overlays Firestore self-healed IPO entries.
-    Unmapped symbols are explicitly tagged as 'Unclassified' so official counts are never distorted.
+    Handles TradingView underscore normalization (M_M -> M&M, BAJAJ_AUTO -> BAJAJ-AUTO),
+    resolves renamed symbols via nse_symbol_changes.csv, and overlays Firestore self-healed IPO entries.
     """
     if df.empty:
         return df
 
     merged_master, rename_map = get_merged_classification_master()
+    norm_master, norm_rename = _build_symbol_lookup_indexes(merged_master, rename_map)
 
     mapped_macros = []
     mapped_sectors = []
@@ -310,10 +408,13 @@ def apply_sector_industry_mapping(df):
     mapped_basic = []
 
     for _, row in df.iterrows():
-        raw_sym = str(row.get("name", "")).replace("🚨", "").split(":")[-1].strip().upper()
-        lookup_sym = raw_sym if raw_sym in merged_master else rename_map.get(raw_sym, raw_sym)
-
-        entry = merged_master.get(lookup_sym)
+        entry = _lookup_symbol_entry(
+            row.get("name", ""),
+            merged_master,
+            rename_map,
+            norm_master,
+            norm_rename,
+        )
         if entry:
             mapped_macros.append(entry.get("Macro", "Unclassified"))
             mapped_sectors.append(entry.get("Sector", "Unclassified"))
@@ -332,96 +433,200 @@ def apply_sector_industry_mapping(df):
     return df
 
 
-def _fetch_screener_company_html(symbol):
-    """Fetches Screener.in company page HTML with direct + proxy fallback."""
-    screener_sid = st.secrets.get("SCREENER_SESSION_ID", "")
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+def _make_screener_session():
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
         "Referer": "https://www.screener.in/",
-    }
-    cookies = {"sessionid": screener_sid} if screener_sid else None
+    })
+    return session
 
-    urls = [
-        f"https://www.screener.in/company/{symbol}/",
-        f"https://www.screener.in/company/{symbol}/consolidated/",
-    ]
-    for url in urls:
+
+def _fetch_screener_page(url, session=None):
+    """Fetches a public Screener.in HTML page cleanly (no stale login cookie), with 429 retry + proxy fallback."""
+    sess = session or _make_screener_session()
+    last_status = None
+
+    for attempt in range(2):
         try:
-            r = requests.get(url, headers=headers, cookies=cookies, timeout=8)
-            if r.status_code == 200 and "/market/IN" in r.text:
-                return r.text
+            r = sess.get(url, timeout=10, allow_redirects=True)
+            last_status = r.status_code
+            if r.status_code == 200 and r.text:
+                return r.text, 200
+            if r.status_code == 404:
+                return None, 404
+            if r.status_code == 429 and attempt == 0:
+                time.sleep(2.5)
+                continue
+            break
+        except requests.RequestException:
+            last_status = "network_error"
+            break
+
+    # Fallback via public proxy only on non-404 failures
+    if last_status != 404:
+        try:
+            proxy_url = f"https://api.allorigins.win/raw?url={quote(url, safe='')}"
+            r = requests.get(proxy_url, timeout=12)
+            if r.status_code == 200 and r.text and "<html" in r.text.lower():
+                return r.text, 200
         except Exception:
             pass
 
-    for url in urls:
-        try:
-            proxy_url = f"https://api.allorigins.win/raw?url={url}"
-            r = requests.get(proxy_url, timeout=10)
-            if r.status_code == 200 and "/market/IN" in r.text:
-                return r.text
-        except Exception:
-            pass
-
-    return None
+    return None, last_status
 
 
-def scrape_screener_classification(symbol):
+def _fetch_market_code_title(market_path, session=None, code_cache=None):
+    """Fallback: reads the official NSE tier name from Screener's /market/INxx/... heading."""
+    if code_cache is not None and market_path in code_cache:
+        return code_cache[market_path]
+
+    url = f"https://www.screener.in{market_path}"
+    html, status = _fetch_screener_page(url, session=session)
+    title_text = ""
+    if status == 200 and html:
+        soup = BeautifulSoup(html, "html.parser")
+        h1 = soup.find("h1")
+        if h1:
+            title_text = h1.get_text(" ", strip=True)
+            title_text = re.sub(r"\s+Companies$", "", title_text, flags=re.IGNORECASE).strip()
+
+    if code_cache is not None:
+        code_cache[market_path] = title_text
+    return title_text
+
+
+def scrape_screener_classification(symbol, parent_maps=None, session=None, code_cache=None):
     """
-    Extracts official 4-tier NSE/BSE classification from Screener.in Peer Comparison breadcrumbs.
-    Screener links follow /market/INxx/ (Macro) -> /INxxxx/ (Sector) -> /INxxxxxx/ (Industry) -> /INxxxxxxxx/ (Basic Industry).
+    Extracts official 4-tier NSE classification from Screener.in Peer Comparison breadcrumbs.
+    Handles both full 4-link breadcrumbs and Screener's compact 2-link breadcrumbs (Industry > Basic Industry),
+    inferring parent Macro & Sector cleanly from nse_stock_master.csv or Screener's /market/INxx/ code path.
+    Returns (result_dict, status_message, is_definitive_miss).
     """
-    clean_sym = str(symbol).split(":")[-1].strip().upper()
-    html = _fetch_screener_company_html(clean_sym)
+    clean_sym = str(symbol).replace("🚨", "").split(":")[-1].strip().upper()
+    encoded_sym = quote(clean_sym, safe="")
+
+    html = None
+    last_status = None
+    for path in (f"/company/{encoded_sym}/consolidated/", f"/company/{encoded_sym}/"):
+        html, status = _fetch_screener_page(f"https://www.screener.in{path}", session=session)
+        last_status = status
+        if status == 200 and html:
+            break
+
     if not html:
-        return None
+        if last_status == 404:
+            return None, "Not found on Screener.in (404)", True
+        return None, f"Temporary fetch error ({last_status}) — will retry next sync", False
 
     soup = BeautifulSoup(html, "html.parser")
-    peers_section = soup.find(id="peers") or soup
+    peers_section = soup.find(id="peers")
 
-    market_links = []
-    for a in peers_section.find_all("a", href=True):
-        href = a["href"].strip()
-        if re.match(r"^/market/IN\d+", href, re.IGNORECASE):
-            parts = [p for p in href.strip("/").split("/") if p]
-            # parts looks like ['market', 'IN07', 'IN0702', ...]
-            depth = len(parts) - 1
+    def extract_links(container):
+        found = {}
+        codes = {}
+        if not container:
+            return found, codes
+        for a in container.find_all("a", href=True):
+            href = a["href"].strip()
+            m = re.search(r"/market/(IN[0-9A-Z/]+)", href, re.IGNORECASE)
+            if not m:
+                continue
+            segments = [p for p in m.group(1).strip("/").split("/") if p]
+            depth = len(segments)
             label = a.get_text(" ", strip=True)
             if label and 1 <= depth <= 4:
-                market_links.append((depth, label))
+                found.setdefault(depth, label)
+                for d in range(1, depth + 1):
+                    codes.setdefault(d, "/market/" + "/".join(segments[:d]) + "/")
+        return found, codes
 
-    if not market_links:
-        return None
+    by_depth, code_paths = extract_links(peers_section)
+    if not by_depth:
+        by_depth, code_paths = extract_links(soup)
 
-    by_depth = {}
-    for depth, label in market_links:
-        if depth not in by_depth:
-            by_depth[depth] = label
+    if not by_depth:
+        return None, "No NSE classification links on Screener page", True
 
+    macro = by_depth.get(1, "").strip()
     sector = by_depth.get(2, "").strip()
+    industry = by_depth.get(3, "").strip()
+    basic_ind = by_depth.get(4, "").strip()
+
+    # Infer missing parent tiers (Macro / Sector / Industry) from local official nse_stock_master.csv
+    if parent_maps:
+        ind_key = _norm_label(industry)
+        basic_key = _norm_label(basic_ind)
+        sec_key = _norm_label(sector)
+
+        if (not sector or not macro) and ind_key and basic_key:
+            hit = parent_maps["pair_to_full"].get((ind_key, basic_key))
+            if hit:
+                macro = macro or hit[0]
+                sector = sector or hit[1]
+                industry = industry or hit[2]
+                basic_ind = basic_ind or hit[3]
+
+        if (not sector or not macro) and basic_key:
+            hit = parent_maps["basic_to_full"].get(basic_key)
+            if hit:
+                macro = macro or hit[0]
+                sector = sector or hit[1]
+                industry = industry or hit[2]
+
+        if (not sector or not macro) and ind_key:
+            hit = parent_maps["ind_to_parent"].get(ind_key)
+            if hit:
+                macro = macro or hit[0]
+                sector = sector or hit[1]
+
+        if not macro and sec_key:
+            hit = parent_maps["sec_to_macro"].get(sec_key)
+            if hit:
+                macro = hit[0]
+
+    # Secondary fallback: if Sector/Macro still missing, read Screener's /market/INxx/INxxxx/ heading once
+    if not sector and 2 in code_paths:
+        sector = _fetch_market_code_title(code_paths[2], session=session, code_cache=code_cache)
+    if not macro and 1 in code_paths:
+        macro = _fetch_market_code_title(code_paths[1], session=session, code_cache=code_cache)
+    if not industry and 3 in code_paths:
+        industry = _fetch_market_code_title(code_paths[3], session=session, code_cache=code_cache)
+
+    # Final graceful fallback if Screener only exposed Industry without Sector
+    if not sector and industry:
+        sector = industry
+
     if not sector:
-        return None
+        return None, "Could not resolve Sector from Screener links", True
 
     return {
-        "Macro": by_depth.get(1, "Unclassified").strip() or "Unclassified",
+        "Macro": macro or "Unclassified",
         "Sector": sector,
-        "Industry": by_depth.get(3, "Unclassified").strip() or "Unclassified",
-        "Basic Industry": by_depth.get(4, "Unclassified").strip() or "Unclassified",
+        "Industry": industry or "Unclassified",
+        "Basic Industry": basic_ind or "Unclassified",
         "source": "screener",
         "updated_on": time.strftime("%Y-%m-%d"),
-    }
+    }, "ok", False
 
 
 def sync_missing_classifications(symbols, overrides_dict=None, max_batch=15, force=False, status_log=None):
     """
     Self-healing updater for newly listed / unmapped NSE tickers.
     Fetches up to `max_batch` symbols from Screener.in and persists them permanently to Firestore.
-    Uses a 7-day cooldown for symbols Screener.in hasn't categorized yet.
+    Only applies a 7-day cooldown on definitive misses (not on HTTP 429 or transient network errors).
     """
     if overrides_dict is None:
         overrides_dict = st.session_state.get("sector_overrides", {})
     if not isinstance(overrides_dict, dict):
         overrides_dict = {}
+
+    merged_master, _ = get_merged_classification_master(overrides_dict)
+    parent_maps = _build_taxonomy_parent_maps(merged_master)
+    session = _make_screener_session()
+    code_cache = {}
 
     today_dt = datetime.now()
     today_str = today_dt.strftime("%Y-%m-%d")
@@ -448,12 +653,18 @@ def sync_missing_classifications(symbols, overrides_dict=None, max_batch=15, for
     batch = eligible[:max_batch]
     resolved_cnt = 0
     missed_cnt = 0
+    transient_cnt = 0
     changed = False
 
     for idx, sym in enumerate(batch, 1):
         if status_log:
             status_log.write(f"🔎 [{idx}/{len(batch)}] Looking up **{sym}** on Screener.in...")
-        result = scrape_screener_classification(sym)
+        result, msg, is_definitive = scrape_screener_classification(
+            sym,
+            parent_maps=parent_maps,
+            session=session,
+            code_cache=code_cache,
+        )
         if result:
             overrides_dict[sym] = result
             resolved_cnt += 1
@@ -462,14 +673,19 @@ def sync_missing_classifications(symbols, overrides_dict=None, max_batch=15, for
                 status_log.write(
                     f"  ✅ **{sym}** → {result['Sector']} › {result['Industry']} › {result['Basic Industry']}"
                 )
-        else:
+        elif is_definitive:
             overrides_dict[sym] = {"not_found_on": today_str}
             missed_cnt += 1
             changed = True
             if status_log:
-                status_log.write(f"  ⚪ **{sym}** — Not yet classified on Screener.in (recheck in 7d)")
+                status_log.write(f"  ⚪ **{sym}** — {msg} (recheck in 7d)")
+        else:
+            transient_cnt += 1
+            if status_log:
+                status_log.write(f"  ⚠️ **{sym}** — {msg}")
+
         if idx < len(batch):
-            time.sleep(0.6)
+            time.sleep(0.8)
 
     if changed:
         st.session_state.sector_overrides = overrides_dict
@@ -479,6 +695,7 @@ def sync_missing_classifications(symbols, overrides_dict=None, max_batch=15, for
         "attempted": len(batch),
         "resolved": resolved_cnt,
         "missed": missed_cnt,
+        "transient": transient_cnt,
         "remaining": max(0, len(eligible) - len(batch)),
         "skipped_cooldown": skipped_cooldown,
     }
