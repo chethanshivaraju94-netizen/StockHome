@@ -145,6 +145,7 @@ def load_filter_presets():
             "industries": [],
             "basic_industries": [],
             "indices": [],
+            "index_match_mode": "Match ANY (OR)",
             "min_mcap_cr": 1000,
             "vol_period_days": 60,
             "min_vol_cr": 5.0,
