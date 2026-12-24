@@ -908,8 +908,6 @@ def load_sector_monitor_data():
 
 
 def fetch_screener_data(exchanges, min_mcap, vol_period_days, ma_columns_to_fetch, limit_rows):
-    if not exchanges:
-        return pd.DataFrame()
     min_mcap_inr = min_mcap * 10_000_000
     tv_vol_col = f"average_volume_{vol_period_days}d_calc"
     select_cols = (
@@ -929,7 +927,10 @@ def fetch_screener_data(exchanges, min_mcap, vol_period_days, ma_columns_to_fetc
     try:
         df = fetch_tv_scanner(
             columns=select_cols,
-            filters=[{"left": "market_cap_basic", "operation": "egreater", "right": min_mcap_inr}],
+            filters=[
+                {"left": "exchange", "operation": "equal", "right": "NSE"},
+                {"left": "market_cap_basic", "operation": "egreater", "right": min_mcap_inr},
+            ],
             sort_by="volume",
             sort_order="desc",
             limit=limit_rows,
@@ -953,7 +954,7 @@ def fetch_watchlist_enrichMENT(symbol_list):
         if ":" in s_clean:
             tv_tickers.append(s_clean)
         elif s_clean:
-            tv_tickers.extend([f"NSE:{s_clean}", f"BSE:{s_clean}"])
+            tv_tickers.append(f"NSE:{s_clean}")
 
     select_cols = (
         ["name", "close", "change", "ADR", "market_cap_basic", "exchange", "industry", "sector",
