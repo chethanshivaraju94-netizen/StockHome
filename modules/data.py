@@ -92,6 +92,10 @@ _INDUSTRY_ALIAS_KEYS = {
 _BASIC_INDUSTRY_ALIAS_KEYS = {
     "chemicals speciality": ("specialty chemicals", "speciality chemicals"),
     "chemicals specialty": ("specialty chemicals", "speciality chemicals"),
+    "copper and copper products": ("copper",),
+    "copper copper products": ("copper",),
+    "industrial equipments": ("industrial products",),
+    "industrial equipment": ("industrial products",),
 }
 
 
