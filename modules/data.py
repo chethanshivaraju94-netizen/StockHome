@@ -1,6 +1,7 @@
 import csv
 import difflib
 import io
+import json
 import os
 import random
 import re
@@ -1535,6 +1536,7 @@ def fetch_historical_data_yf_v7(symbols_tuple, period="3mo"):
 
 BENCHMARK_TICKER_MAP = {
     "Nifty 500 (^CRSLDX)": "^CRSLDX",
+    "Nifty MidSmallcap 400": "NIFTYMIDSML400_AUTO",
     "Nifty 50 (^NSEI)": "^NSEI",
     "Nifty Midcap 150 ETF (MID150BEES)": "MID150BEES.NS",
     "Nifty Smallcap 250 ETF (HDFCSML250)": "HDFCSML250.NS",
@@ -1590,6 +1592,82 @@ def _flatten_yf_df(df):
     return out
 
 
+def _fetch_midsmallcap400_df(dl_period="5y", interval="1d"):
+    """
+    3-layer resolver for Nifty MidSmallcap 400 benchmark closes:
+      1. Direct Yahoo Finance index candidates (NIFTYMIDSML400.NS / ^NIFTYMIDSML400 / NIFTY_MIDSML_400.NS)
+      2. Official niftyindices.com historical closes API
+      3. Guaranteed 66/34 Midcap 150 + Smallcap 250 ETF composite (MID150BEES.NS + HDFCSML250.NS)
+    """
+    # Layer 1: Direct Yahoo Finance index tickers
+    for cand in ("NIFTYMIDSML400.NS", "^NIFTYMIDSML400", "NIFTY_MIDSML_400.NS"):
+        try:
+            raw = yf.download(cand, period=dl_period, interval=interval, progress=False, auto_adjust=True)
+            df_c = _flatten_yf_df(raw)
+            if len(df_c) >= 40:
+                return df_c
+        except Exception:
+            continue
+
+    # Layer 2: Official niftyindices.com historical API
+    try:
+        years_back = 10 if dl_period == "10y" else 5
+        end_dt = datetime.now()
+        start_dt = end_dt - timedelta(days=years_back * 366)
+        cinfo = json.dumps({
+            "name": "NIFTY MIDSMALLCAP 400",
+            "startDate": start_dt.strftime("%d-%b-%Y"),
+            "endDate": end_dt.strftime("%d-%b-%Y"),
+            "indexName": "NIFTY MIDSMALLCAP 400",
+        })
+        r = requests.post(
+            "https://www.niftyindices.com/Backpage.aspx/getHistoricaldatatabletoString",
+            json={"cinfo": cinfo},
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Content-Type": "application/json; charset=UTF-8",
+                "Referer": "https://www.niftyindices.com/reports/historical-data",
+            },
+            timeout=6,
+        )
+        if r.status_code == 200:
+            raw_d = r.json().get("d")
+            records = json.loads(raw_d) if isinstance(raw_d, str) else raw_d
+            if isinstance(records, list) and len(records) >= 40:
+                rows = []
+                for rec in records:
+                    dt_v = pd.to_datetime(rec.get("HistoricalDate"), errors="coerce")
+                    cl_v = pd.to_numeric(rec.get("CLOSE"), errors="coerce")
+                    if pd.notna(dt_v) and pd.notna(cl_v) and cl_v > 0:
+                        rows.append((dt_v, float(cl_v)))
+                if len(rows) >= 40:
+                    df_ni = pd.DataFrame(rows, columns=["Date", "Close"]).set_index("Date").sort_index()
+                    df_ni = df_ni[~df_ni.index.duplicated(keep="last")]
+                    if interval == "1wk":
+                        df_ni = df_ni.resample("W-MON").last().dropna()
+                    return df_ni
+    except Exception:
+        pass
+
+    # Layer 3: Guaranteed 66/34 Midcap 150 + Smallcap 250 ETF composite via Yahoo Finance
+    try:
+        df_mid = _flatten_yf_df(yf.download("MID150BEES.NS", period=dl_period, interval=interval, progress=False, auto_adjust=True))
+        df_sml = _flatten_yf_df(yf.download("HDFCSML250.NS", period=dl_period, interval=interval, progress=False, auto_adjust=True))
+        if not df_mid.empty and not df_sml.empty:
+            mid_ret = df_mid["Close"].pct_change().fillna(0.0)
+            sml_ret = df_sml["Close"].pct_change().reindex(mid_ret.index)
+            # Blend 66% Midcap 150 + 34% Smallcap 250 where both exist; fallback to Midcap 150 before ETF launch
+            blended_ret = mid_ret.where(sml_ret.isna(), 0.66 * mid_ret + 0.34 * sml_ret)
+            comp_close = 100.0 * (1.0 + blended_ret).cumprod()
+            return pd.DataFrame({"Close": comp_close})
+        if not df_mid.empty:
+            return df_mid[["Close"]]
+    except Exception:
+        pass
+
+    return pd.DataFrame()
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def fetch_stock_chart_data(symbol, period="5y", interval="1d", benchmark_ticker="^CRSLDX"):
     """
@@ -1599,7 +1677,6 @@ def fetch_stock_chart_data(symbol, period="5y", interval="1d", benchmark_ticker=
     official_sym = resolve_official_nse_symbol(symbol)
     yf_sym = f"{official_sym}.NS"
 
-    # Always pull full multi-year buffer for smooth horizontal panning
     dl_period = "10y" if interval == "1wk" else ("10y" if period == "5Y" else "5y")
 
     df_stock = pd.DataFrame()
@@ -1615,11 +1692,14 @@ def fetch_stock_chart_data(symbol, period="5y", interval="1d", benchmark_ticker=
 
     df_bench = pd.DataFrame()
     if benchmark_ticker and not df_stock.empty:
-        try:
-            raw_b = yf.download(benchmark_ticker, period=dl_period, interval=interval, progress=False, auto_adjust=True)
-            df_bench = _flatten_yf_df(raw_b)
-        except Exception:
-            df_bench = pd.DataFrame()
+        if benchmark_ticker == "NIFTYMIDSML400_AUTO":
+            df_bench = _fetch_midsmallcap400_df(dl_period=dl_period, interval=interval)
+        else:
+            try:
+                raw_b = yf.download(benchmark_ticker, period=dl_period, interval=interval, progress=False, auto_adjust=True)
+                df_bench = _flatten_yf_df(raw_b)
+            except Exception:
+                df_bench = pd.DataFrame()
 
     earnings_dates = []
     try:
@@ -1805,7 +1885,6 @@ def _parse_screener_documents(soup):
             return f"https://www.screener.in{href}"
         return href
 
-    # Annual Reports
     ar_container = doc_sec.select_one(".annual-reports")
     if ar_container:
         for a in ar_container.find_all("a", href=True)[:4]:
@@ -1814,7 +1893,6 @@ def _parse_screener_documents(soup):
             if label and url.startswith("http"):
                 docs["annual_reports"].append((label, url))
 
-    # Concalls (Transcripts & PPTs)
     cc_container = doc_sec.select_one(".concalls")
     if cc_container:
         for li in cc_container.find_all("li")[:5]:
@@ -1920,7 +1998,6 @@ def fetch_stock_company_and_fundamentals(symbol):
                 break
 
     if soup:
-        # Company About & Key Points (Commentary)
         about_div = soup.select_one(".company-profile .about p") or soup.select_one(".about p")
         sc_about = _clean_screener_prose(about_div.get_text(" ", strip=True)) if about_div else ""
         if not result["about"] and sc_about:
@@ -1939,7 +2016,6 @@ def fetch_stock_company_and_fundamentals(symbol):
                     raw_pts.append(pt)
             result["key_points"] = raw_pts[:6]
 
-        # Official Company Website fallback from Screener links
         if not result["website"]:
             for a in soup.select(".company-links a[href]"):
                 href = a.get("href", "").strip()
@@ -1947,17 +2023,11 @@ def fetch_stock_company_and_fundamentals(symbol):
                     result["website"] = href
                     break
 
-        # Pros & Cons
         result["pros"] = [_clean_screener_prose(li.get_text(" ", strip=True)) for li in soup.select("#analysis .pros li")]
         result["cons"] = [_clean_screener_prose(li.get_text(" ", strip=True)) for li in soup.select("#analysis .cons li")]
-
-        # Compounded Growth & ROE Matrix
         result["growth_matrix_df"] = _parse_screener_growth_matrix(soup)
-
-        # Annual Reports & Concalls
         result["documents"] = _parse_screener_documents(soup)
 
-        # Top Ratios
         top_ratios = soup.find(id="top-ratios")
         if top_ratios:
             for li in top_ratios.find_all("li"):
@@ -1994,7 +2064,6 @@ def fetch_stock_company_and_fundamentals(symbol):
 
                 op_val = op_q[i] if i < len(op_q) else None
                 dep_val = dep_q[i] if i < len(dep_q) else None
-                # Exact 2-decimal EBIT margin when Operating Profit & Depreciation are present
                 if op_val is not None and dep_val is not None and s_curr and s_curr != 0:
                     opm_val = round(((op_val - dep_val) / s_curr) * 100.0, 2)
                     used_ebit = True
@@ -2213,7 +2282,6 @@ def fetch_peer_group_table(symbol, peer_level="Basic Industry", vol_period_days=
     comp_raw = (v_sum / w_sum.where(w_sum > 0)).fillna(0.0)
     df["Peer Score"] = ((comp_raw.rank(pct=True) * 98.0) + 1.0).round().clip(1, 99).astype("Int64")
 
-    # Sort peer group by chosen ranking lens
     df["_comp_sort"] = df["Peer Score"].fillna(-1).astype(float)
     df["_rs_sort"] = df["RS Rating"].fillna(-1).astype(float)
     df["_eps_sort"] = pd.to_numeric(df["EPS Q YoY %"], errors="coerce").fillna(-1e9)
@@ -2236,7 +2304,6 @@ def fetch_peer_group_table(symbol, peer_level="Basic Industry", vol_period_days=
     target_rank = int(target_match.iloc[0]["Peer Rank"]) if not target_match.empty else None
     total_peers = len(df)
 
-    # Pin searched stock to Row 1 while preserving its true Peer Rank
     df["_is_target"] = df["_norm_name"] == target_norm
     df = df.sort_values(by=["_is_target", "Peer Rank"], ascending=[False, True]).reset_index(drop=True)
 
