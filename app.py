@@ -59,7 +59,8 @@ with col_load:
             st.session_state["f_sectors"] = p.get("sectors", [])
             st.session_state["f_industries"] = p.get("industries", [])
             st.session_state["f_basic_industries"] = p.get("basic_industries", [])
-            st.session_state["f_indices"] = p.get("indices", [])
+            st.session_state["f_indices"] = [x for x in p.get("indices", []) if x in EXHAUSTIVE_INDICES]
+            st.session_state["f_index_match_mode"] = p.get("index_match_mode", "Match ANY (OR)")
             st.session_state["f_en_mcap"] = p.get("en_mcap", True)
             st.session_state["f_min_mcap"] = p.get("min_mcap_cr", 1000)
             st.session_state["f_vol_period"] = p.get("vol_period_days", 60)
@@ -123,6 +124,7 @@ def _build_current_preset_payload():
         "industries": st.session_state.get("f_industries", []),
         "basic_industries": st.session_state.get("f_basic_industries", []),
         "indices": st.session_state.get("f_indices", []),
+        "index_match_mode": st.session_state.get("f_index_match_mode", "Match ANY (OR)"),
         "en_mcap": st.session_state.get("f_en_mcap", True),
         "min_mcap_cr": st.session_state.get("f_min_mcap", 1000),
         "vol_period_days": st.session_state.get("f_vol_period", 60),
@@ -322,11 +324,25 @@ st.sidebar.multiselect(
 if "f_indices" in st.session_state:
     st.session_state["f_indices"] = [x for x in st.session_state["f_indices"] if x in EXHAUSTIVE_INDICES]
 
-st.sidebar.multiselect(
+selected_indices = st.sidebar.multiselect(
     f"NSE Index Membership ({len(EXHAUSTIVE_INDICES)} Available):",
     options=EXHAUSTIVE_INDICES,
     default=st.session_state.get("f_indices", []),
     key="f_indices",
+)
+
+match_mode_options = ["Match ANY (OR)", "Match ALL (AND)"]
+curr_match_mode = st.session_state.get("f_index_match_mode", "Match ANY (OR)")
+if curr_match_mode not in match_mode_options:
+    curr_match_mode = "Match ANY (OR)"
+st.sidebar.radio(
+    "Multi-Index Match Logic:",
+    options=match_mode_options,
+    index=match_mode_options.index(curr_match_mode),
+    horizontal=True,
+    key="f_index_match_mode",
+    disabled=(len(selected_indices) < 2),
+    help="OR combines stocks from any selected index; AND keeps only stocks present in every selected index.",
 )
 
 # ----------------------------------------------------
