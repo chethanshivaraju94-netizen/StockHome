@@ -83,6 +83,17 @@ _SECTOR_ALIAS_KEYS = {
     "finance": "financial services",
 }
 
+# Retired / shortened Industry labels -> official NSE Industry key candidates
+_INDUSTRY_ALIAS_KEYS = {
+    "chemicals": ("chemicals and petrochemicals",),
+}
+
+# Retired Basic Industry labels -> official NSE Basic Industry key candidates
+_BASIC_INDUSTRY_ALIAS_KEYS = {
+    "chemicals speciality": ("specialty chemicals", "speciality chemicals"),
+    "chemicals specialty": ("specialty chemicals", "speciality chemicals"),
+}
+
 
 def _norm_sym(sym):
     """Normalizes NSE/TV ticker punctuation so M_M matches M&M and BAJAJ_AUTO matches BAJAJ-AUTO."""
@@ -94,6 +105,17 @@ def _norm_label(text):
     """Normalizes NSE taxonomy labels (case, &/and, commas, hyphens) for canonical matching."""
     s = str(text or "").lower().replace("&", " and ")
     return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+def _resolve_alias_key(raw_key, alias_map, valid_keys):
+    """Resolves a retired alias key to whichever candidate target exists in the canonical index."""
+    targets = alias_map.get(raw_key)
+    if not targets:
+        return raw_key
+    for candidate in targets:
+        if candidate in valid_keys:
+            return candidate
+    return targets[0]
 
 
 def fetch_tv_scanner(
@@ -282,9 +304,9 @@ def load_symbol_changes_csv():
 @st.cache_data(ttl=86400, show_spinner=False)
 def _get_canonical_taxonomy():
     """
-    Builds cached canonical lookup tables strictly restricted to NSE's 22 official Sectors
-    from nse_stock_master.csv (+ REIT_CLASSIFICATION) so retired/shortened labels like 'Metals'
-    never register as extra sectors.
+    Builds cached canonical lookup tables strictly restricted to NSE's official taxonomy
+    from nse_stock_master.csv (+ REIT_CLASSIFICATION), excluding retired/shortened labels
+    (e.g., 'Metals' Sector, 'Chemicals' Industry, 'Chemicals - Speciality' Basic Industry).
     """
     base_master = load_nse_master_csv()
 
@@ -313,7 +335,7 @@ def _get_canonical_taxonomy():
         canon_macro, canon_sec = sec_to_macro[sec_key]
 
         ind_key = _norm_label(ind)
-        if ind_key and ind != "Unclassified":
+        if ind_key and ind != "Unclassified" and ind_key not in _INDUSTRY_ALIAS_KEYS:
             ind_to_parent.setdefault(ind_key, (canon_macro, canon_sec, ind))
             _, _, canon_ind = ind_to_parent[ind_key]
             sec_to_ind_map.setdefault(canon_sec, {}).setdefault(ind_key, canon_ind)
@@ -321,9 +343,9 @@ def _get_canonical_taxonomy():
             canon_ind = "Unclassified"
 
         basic_key = _norm_label(basic)
-        if basic_key and basic != "Unclassified":
-            basic_to_full.setdefault(basic_key, (canon_macro, canon_sec, canon_ind, basic))
-            if ind_key and canon_ind != "Unclassified":
+        if basic_key and basic != "Unclassified" and basic_key not in _BASIC_INDUSTRY_ALIAS_KEYS:
+            if canon_ind != "Unclassified":
+                basic_to_full.setdefault(basic_key, (canon_macro, canon_sec, canon_ind, basic))
                 pair_to_full.setdefault((ind_key, basic_key), (canon_macro, canon_sec, canon_ind, basic))
                 ind_to_basic_map.setdefault(canon_ind, {}).setdefault(basic_key, basic)
 
@@ -360,8 +382,8 @@ def _canonicalize_entry(entry, canon=None):
         basic = ""
 
     sec_key = _SECTOR_ALIAS_KEYS.get(_norm_label(sec), _norm_label(sec))
-    ind_key = _norm_label(ind)
-    basic_key = _norm_label(basic)
+    ind_key = _resolve_alias_key(_norm_label(ind), _INDUSTRY_ALIAS_KEYS, canon["ind_to_parent"])
+    basic_key = _resolve_alias_key(_norm_label(basic), _BASIC_INDUSTRY_ALIAS_KEYS, canon["basic_to_full"])
 
     # 1. Exact normalized (Industry, Basic Industry) match -> snap all 4 official tiers
     if ind_key and basic_key:
@@ -452,7 +474,7 @@ def get_merged_classification_master(overrides_dict=None):
     """
     Combines Layer 1 (nse_stock_master.csv), Layer 2 (nse_symbol_changes.csv),
     and Layer 3 (Firestore sector_master_overrides), canonicalizing any non-official
-    labels from either CSV or Firestore into NSE's exact 22 / 59 / 197 taxonomy.
+    or retired labels from either CSV or Firestore into NSE's exact official taxonomy.
     """
     base_master = load_nse_master_csv()
     rename_map = load_symbol_changes_csv()
@@ -460,7 +482,14 @@ def get_merged_classification_master(overrides_dict=None):
 
     merged = {}
     for sym, entry in base_master.items():
-        if _norm_label(entry.get("Sector", "")) in _OFFICIAL_NSE_SECTOR_KEYS:
+        sec_k = _norm_label(entry.get("Sector", ""))
+        ind_k = _norm_label(entry.get("Industry", ""))
+        basic_k = _norm_label(entry.get("Basic Industry", ""))
+        if (
+            sec_k in _OFFICIAL_NSE_SECTOR_KEYS
+            and ind_k not in _INDUSTRY_ALIAS_KEYS
+            and basic_k not in _BASIC_INDUSTRY_ALIAS_KEYS
+        ):
             merged[sym] = entry
         else:
             merged[sym] = _canonicalize_entry(entry, canon=canon)
@@ -592,7 +621,7 @@ def build_screener_url_series(name_series):
 def get_classification_hierarchy(overrides_dict=None):
     """
     Builds dynamic cascading hierarchy dictionaries directly from the merged official NSE master.
-    Guarantees sidebar dropdowns match official NSE Sector (22) / Industry (59) / Basic Industry (197) 1-to-1.
+    Guarantees sidebar dropdowns match official NSE Sector / Industry / Basic Industry 1-to-1.
     """
     merged, _ = get_merged_classification_master(overrides_dict)
 
