@@ -1,4 +1,5 @@
 import csv
+import difflib
 import io
 import os
 import random
@@ -38,6 +39,24 @@ REIT_CLASSIFICATION = {
 
 _TV_SERIES_SUFFIX_RE = re.compile(r"\.(RR|E\d+|IV|SM|ST|BE|BZ|IT|W\d+)$", re.IGNORECASE)
 
+_SECTOR_ALIAS_KEYS = {
+    "metals": "metals and mining",
+    "metal": "metals and mining",
+    "oil and gas": "oil gas and consumable fuels",
+    "oil gas": "oil gas and consumable fuels",
+    "it": "information technology",
+    "tech": "information technology",
+    "fmcg": "fast moving consumer goods",
+    "auto": "automobile and auto components",
+    "automobiles": "automobile and auto components",
+    "telecom": "telecommunication",
+    "media": "media entertainment and publication",
+    "real estate": "realty",
+    "pharma": "healthcare",
+    "banking": "financial services",
+    "finance": "financial services",
+}
+
 
 def _norm_sym(sym):
     """Normalizes NSE/TV ticker punctuation so M_M matches M&M and BAJAJ_AUTO matches BAJAJ-AUTO."""
@@ -46,8 +65,9 @@ def _norm_sym(sym):
 
 
 def _norm_label(text):
-    """Normalizes NSE taxonomy names for resilient parent-tier reverse lookup."""
-    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
+    """Normalizes NSE taxonomy labels (case, &/and, commas, hyphens) for canonical matching."""
+    s = str(text or "").lower().replace("&", " and ")
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
 
 
 def fetch_tv_scanner(
@@ -233,13 +253,181 @@ def load_symbol_changes_csv():
     return resolved
 
 
+@st.cache_data(ttl=86400, show_spinner=False)
+def _get_canonical_taxonomy():
+    """
+    Builds cached canonical lookup tables strictly from official nse_stock_master.csv (+ REIT_CLASSIFICATION)
+    so Firestore overrides and Screener.in scrapes always snap to exact official NSE 22 / 59 / 197 labels.
+    """
+    base_master = load_nse_master_csv()
+
+    pair_to_full = {}
+    basic_to_full = {}
+    ind_to_parent = {}
+    sec_to_macro = {}
+    sec_to_ind_map = {}
+    ind_to_basic_map = {}
+
+    for entry in list(base_master.values()) + [REIT_CLASSIFICATION]:
+        macro = entry.get("Macro", "Unclassified")
+        sec = entry.get("Sector", "Unclassified")
+        ind = entry.get("Industry", "Unclassified")
+        basic = entry.get("Basic Industry", "Unclassified")
+
+        if not sec or sec == "Unclassified":
+            continue
+
+        sec_key = _norm_label(sec)
+        if sec_key:
+            sec_to_macro.setdefault(sec_key, (macro, sec))
+            canon_macro, canon_sec = sec_to_macro[sec_key]
+        else:
+            continue
+
+        ind_key = _norm_label(ind)
+        if ind_key and ind != "Unclassified":
+            ind_to_parent.setdefault(ind_key, (canon_macro, canon_sec, ind))
+            _, _, canon_ind = ind_to_parent[ind_key]
+            sec_to_ind_map.setdefault(canon_sec, {}).setdefault(ind_key, canon_ind)
+        else:
+            canon_ind = "Unclassified"
+
+        basic_key = _norm_label(basic)
+        if basic_key and basic != "Unclassified":
+            basic_to_full.setdefault(basic_key, (canon_macro, canon_sec, canon_ind, basic))
+            if ind_key and canon_ind != "Unclassified":
+                pair_to_full.setdefault((ind_key, basic_key), (canon_macro, canon_sec, canon_ind, basic))
+                ind_to_basic_map.setdefault(canon_ind, {}).setdefault(basic_key, basic)
+
+    return {
+        "pair_to_full": pair_to_full,
+        "basic_to_full": basic_to_full,
+        "ind_to_parent": ind_to_parent,
+        "sec_to_macro": sec_to_macro,
+        "sec_to_ind_map": sec_to_ind_map,
+        "ind_to_basic_map": ind_to_basic_map,
+    }
+
+
+def _canonicalize_entry(entry, canon=None):
+    """
+    Snaps any classification dict (e.g., from Firestore overrides or Screener.in)
+    to exact official NSE spellings from nse_stock_master.csv so duplicate buckets never appear.
+    """
+    if canon is None:
+        canon = _get_canonical_taxonomy()
+
+    macro = str(entry.get("Macro", "") or "").strip()
+    sec = str(entry.get("Sector", "") or "").strip()
+    ind = str(entry.get("Industry", "") or "").strip()
+    basic = str(entry.get("Basic Industry", "") or "").strip()
+
+    if macro.lower() == "unclassified":
+        macro = ""
+    if sec.lower() == "unclassified":
+        sec = ""
+    if ind.lower() == "unclassified":
+        ind = ""
+    if basic.lower() == "unclassified":
+        basic = ""
+
+    sec_key = _SECTOR_ALIAS_KEYS.get(_norm_label(sec), _norm_label(sec))
+    ind_key = _norm_label(ind)
+    basic_key = _norm_label(basic)
+
+    # 1. Exact normalized (Industry, Basic Industry) match -> snap all 4 official tiers
+    if ind_key and basic_key:
+        hit = canon["pair_to_full"].get((ind_key, basic_key))
+        if hit:
+            return {"Macro": hit[0], "Sector": hit[1], "Industry": hit[2], "Basic Industry": hit[3]}
+
+    # 2. Exact normalized Basic Industry match -> snap all 4 official tiers
+    if basic_key:
+        hit = canon["basic_to_full"].get(basic_key)
+        if hit:
+            return {"Macro": hit[0], "Sector": hit[1], "Industry": hit[2], "Basic Industry": hit[3]}
+
+    # 3. Exact normalized Industry match -> snap Macro/Sector/Industry, then fuzzy-snap Basic Industry within Industry
+    if ind_key:
+        hit = canon["ind_to_parent"].get(ind_key)
+        if hit:
+            c_macro, c_sec, c_ind = hit
+            c_basic = basic or "Unclassified"
+            if basic_key:
+                child_basics = canon["ind_to_basic_map"].get(c_ind, {})
+                if basic_key in child_basics:
+                    c_basic = child_basics[basic_key]
+                elif child_basics:
+                    close = difflib.get_close_matches(basic_key, list(child_basics.keys()), n=1, cutoff=0.82)
+                    if close:
+                        c_basic = child_basics[close[0]]
+            return {"Macro": c_macro, "Sector": c_sec, "Industry": c_ind, "Basic Industry": c_basic}
+
+    # 4. Exact/aliased/fuzzy Sector match -> snap Macro/Sector, then fuzzy-snap Industry & Basic Industry within Sector
+    c_macro, c_sec = macro, sec
+    if sec_key:
+        hit = canon["sec_to_macro"].get(sec_key)
+        if not hit:
+            close_sec = difflib.get_close_matches(sec_key, list(canon["sec_to_macro"].keys()), n=1, cutoff=0.84)
+            if close_sec:
+                hit = canon["sec_to_macro"][close_sec[0]]
+        if hit:
+            c_macro, c_sec = hit
+
+    c_ind = ind
+    if c_sec and ind_key:
+        child_inds = canon["sec_to_ind_map"].get(c_sec, {})
+        if ind_key in child_inds:
+            c_ind = child_inds[ind_key]
+        elif child_inds:
+            close_ind = difflib.get_close_matches(ind_key, list(child_inds.keys()), n=1, cutoff=0.82)
+            if close_ind:
+                c_ind = child_inds[close_ind[0]]
+
+    c_basic = basic
+    if c_ind and basic_key:
+        child_basics = canon["ind_to_basic_map"].get(c_ind, {})
+        if basic_key in child_basics:
+            c_basic = child_basics[basic_key]
+        elif child_basics:
+            close_b = difflib.get_close_matches(basic_key, list(child_basics.keys()), n=1, cutoff=0.82)
+            if close_b:
+                c_basic = child_basics[close_b[0]]
+
+    # 5. High-confidence global fuzzy fallback for spelling/plural drift
+    if basic_key and (not c_sec or c_sec not in canon["sec_to_ind_map"]):
+        close_global_b = difflib.get_close_matches(basic_key, list(canon["basic_to_full"].keys()), n=1, cutoff=0.90)
+        if close_global_b:
+            hit = canon["basic_to_full"][close_global_b[0]]
+            return {"Macro": hit[0], "Sector": hit[1], "Industry": hit[2], "Basic Industry": hit[3]}
+
+    if ind_key and (not c_sec or c_sec not in canon["sec_to_ind_map"]):
+        close_global_i = difflib.get_close_matches(ind_key, list(canon["ind_to_parent"].keys()), n=1, cutoff=0.90)
+        if close_global_i:
+            hit = canon["ind_to_parent"][close_global_i[0]]
+            return {
+                "Macro": hit[0],
+                "Sector": hit[1],
+                "Industry": hit[2],
+                "Basic Industry": c_basic or "Unclassified",
+            }
+
+    return {
+        "Macro": c_macro or "Unclassified",
+        "Sector": c_sec or "Unclassified",
+        "Industry": c_ind or "Unclassified",
+        "Basic Industry": c_basic or "Unclassified",
+    }
+
+
 def get_merged_classification_master(overrides_dict=None):
     """
     Combines Layer 1 (nse_stock_master.csv), Layer 2 (nse_symbol_changes.csv),
-    and Layer 3 (Firestore sector_master_overrides).
+    and Layer 3 (Firestore sector_master_overrides canonicalized to official NSE spellings).
     """
     base_master = load_nse_master_csv()
     rename_map = load_symbol_changes_csv()
+    canon = _get_canonical_taxonomy()
 
     merged = dict(base_master)
 
@@ -252,17 +440,12 @@ def get_merged_classification_master(overrides_dict=None):
         for sym, entry in overrides_dict.items():
             if not isinstance(entry, dict):
                 continue
-            sec = str(entry.get("Sector", "")).strip()
-            ind = str(entry.get("Industry", "")).strip()
-            basic = str(entry.get("Basic Industry", "")).strip()
-            macro = str(entry.get("Macro", "")).strip() or "Unclassified"
-            if sec and sec != "Unclassified":
-                merged[sym.strip().upper()] = {
-                    "Macro": macro,
-                    "Sector": sec,
-                    "Industry": ind or "Unclassified",
-                    "Basic Industry": basic or "Unclassified",
-                }
+            raw_sec = str(entry.get("Sector", "")).strip()
+            if not raw_sec or raw_sec == "Unclassified":
+                continue
+            snapped = _canonicalize_entry(entry, canon=canon)
+            if snapped["Sector"] != "Unclassified":
+                merged[sym.strip().upper()] = snapped
 
     return merged, rename_map
 
@@ -372,48 +555,6 @@ def build_screener_url_series(name_series):
     )
 
 
-def _build_taxonomy_parent_maps(merged_master):
-    """
-    Builds reverse lookup maps from official nse_stock_master.csv so Screener's compact
-    2-link breadcrumb (Industry > Basic Industry) resolves cleanly to all 4 official NSE tiers.
-    """
-    pair_to_full = {}
-    basic_to_full = {}
-    ind_to_parent = {}
-    sec_to_macro = {}
-
-    all_entries = list(merged_master.values()) + [REIT_CLASSIFICATION]
-    for entry in all_entries:
-        macro = entry.get("Macro", "Unclassified")
-        sec = entry.get("Sector", "Unclassified")
-        ind = entry.get("Industry", "Unclassified")
-        basic = entry.get("Basic Industry", "Unclassified")
-
-        if sec == "Unclassified":
-            continue
-
-        sec_key = _norm_label(sec)
-        if sec_key and macro != "Unclassified":
-            sec_to_macro.setdefault(sec_key, (macro, sec))
-
-        ind_key = _norm_label(ind)
-        if ind_key and ind != "Unclassified":
-            ind_to_parent.setdefault(ind_key, (macro, sec, ind))
-
-        basic_key = _norm_label(basic)
-        if basic_key and basic != "Unclassified":
-            basic_to_full.setdefault(basic_key, (macro, sec, ind, basic))
-            if ind_key and ind != "Unclassified":
-                pair_to_full.setdefault((ind_key, basic_key), (macro, sec, ind, basic))
-
-    return {
-        "pair_to_full": pair_to_full,
-        "basic_to_full": basic_to_full,
-        "ind_to_parent": ind_to_parent,
-        "sec_to_macro": sec_to_macro,
-    }
-
-
 def get_classification_hierarchy(overrides_dict=None):
     """
     Builds dynamic cascading hierarchy dictionaries directly from the merged official NSE master.
@@ -465,7 +606,7 @@ def apply_sector_industry_mapping(df):
     """
     Maps each ticker strictly to its official 4-tier NSE classification (Macro, Sector, Industry, Basic Industry).
     Auto-classifies .RR REITs locally, handles TradingView underscore normalization (M_M -> M&M, BAJAJ_AUTO -> BAJAJ-AUTO),
-    resolves renamed symbols via nse_symbol_changes.csv, and overlays Firestore self-healed IPO entries.
+    resolves renamed symbols via nse_symbol_changes.csv, and overlays canonicalized Firestore self-healed IPO entries.
     """
     if df.empty:
         return df
@@ -600,12 +741,15 @@ def _extract_screener_market_links(soup):
     return by_depth, code_paths
 
 
-def scrape_screener_classification(symbol, parent_maps=None, session=None, code_cache=None):
+def scrape_screener_classification(symbol, canon=None, session=None, code_cache=None):
     """
-    Extracts official 4-tier NSE classification from Screener.in Peer Comparison breadcrumbs.
-    Checks standalone /company/{SYM}/ FIRST, and falls back to /consolidated/ only if links aren't found.
+    Extracts official 4-tier NSE classification from Screener.in Peer Comparison breadcrumbs
+    and snaps all 4 levels to exact official nse_stock_master.csv spellings.
     Returns (result_dict, status_message, is_definitive_miss).
     """
+    if canon is None:
+        canon = _get_canonical_taxonomy()
+
     clean_sym = get_screener_symbol(symbol)
     encoded_sym = quote(clean_sym, safe="&-")
 
@@ -640,60 +784,34 @@ def scrape_screener_classification(symbol, parent_maps=None, session=None, code_
             return None, "Not found on Screener.in (404)", True
         return None, f"Temporary/rate-limit response ({last_status}) — will retry", False
 
-    macro = by_depth.get(1, "").strip()
-    sector = by_depth.get(2, "").strip()
-    industry = by_depth.get(3, "").strip()
-    basic_ind = by_depth.get(4, "").strip()
+    raw_entry = {
+        "Macro": by_depth.get(1, "").strip(),
+        "Sector": by_depth.get(2, "").strip(),
+        "Industry": by_depth.get(3, "").strip(),
+        "Basic Industry": by_depth.get(4, "").strip(),
+    }
 
-    if parent_maps:
-        ind_key = _norm_label(industry)
-        basic_key = _norm_label(basic_ind)
-        sec_key = _norm_label(sector)
+    # First pass: snap directly via official nse_stock_master.csv taxonomy
+    snapped = _canonicalize_entry(raw_entry, canon=canon)
 
-        if (not sector or not macro) and ind_key and basic_key:
-            hit = parent_maps["pair_to_full"].get((ind_key, basic_key))
-            if hit:
-                macro = macro or hit[0]
-                sector = sector or hit[1]
-                industry = industry or hit[2]
-                basic_ind = basic_ind or hit[3]
+    # Secondary fallback if Sector/Macro/Industry still missing: fetch Screener's /market/INxx/... heading
+    if snapped["Sector"] == "Unclassified" and 2 in code_paths:
+        raw_entry["Sector"] = _fetch_market_code_title(code_paths[2], session=session, code_cache=code_cache)
+    if snapped["Macro"] == "Unclassified" and 1 in code_paths:
+        raw_entry["Macro"] = _fetch_market_code_title(code_paths[1], session=session, code_cache=code_cache)
+    if snapped["Industry"] == "Unclassified" and 3 in code_paths:
+        raw_entry["Industry"] = _fetch_market_code_title(code_paths[3], session=session, code_cache=code_cache)
 
-        if (not sector or not macro) and basic_key:
-            hit = parent_maps["basic_to_full"].get(basic_key)
-            if hit:
-                macro = macro or hit[0]
-                sector = sector or hit[1]
-                industry = industry or hit[2]
+    snapped = _canonicalize_entry(raw_entry, canon=canon)
 
-        if (not sector or not macro) and ind_key:
-            hit = parent_maps["ind_to_parent"].get(ind_key)
-            if hit:
-                macro = macro or hit[0]
-                sector = sector or hit[1]
-
-        if not macro and sec_key:
-            hit = parent_maps["sec_to_macro"].get(sec_key)
-            if hit:
-                macro = hit[0]
-
-    if not sector and 2 in code_paths:
-        sector = _fetch_market_code_title(code_paths[2], session=session, code_cache=code_cache)
-    if not macro and 1 in code_paths:
-        macro = _fetch_market_code_title(code_paths[1], session=session, code_cache=code_cache)
-    if not industry and 3 in code_paths:
-        industry = _fetch_market_code_title(code_paths[3], session=session, code_cache=code_cache)
-
-    if not sector and industry:
-        sector = industry
-
-    if not sector:
-        return None, "Could not resolve Sector from Screener links", True
+    if snapped["Sector"] == "Unclassified":
+        return None, "Could not resolve official NSE Sector from Screener links", True
 
     return {
-        "Macro": macro or "Unclassified",
-        "Sector": sector,
-        "Industry": industry or "Unclassified",
-        "Basic Industry": basic_ind or "Unclassified",
+        "Macro": snapped["Macro"],
+        "Sector": snapped["Sector"],
+        "Industry": snapped["Industry"],
+        "Basic Industry": snapped["Basic Industry"],
         "source": "screener",
         "updated_on": time.strftime("%Y-%m-%d"),
     }, "ok", False
@@ -718,8 +836,7 @@ def sync_missing_classifications(
     if not isinstance(overrides_dict, dict):
         overrides_dict = {}
 
-    merged_master, _ = get_merged_classification_master(overrides_dict)
-    parent_maps = _build_taxonomy_parent_maps(merged_master)
+    canon = _get_canonical_taxonomy()
     session = _make_screener_session()
     code_cache = {}
 
@@ -760,7 +877,7 @@ def sync_missing_classifications(
 
         result, msg, is_definitive = scrape_screener_classification(
             sym,
-            parent_maps=parent_maps,
+            canon=canon,
             session=session,
             code_cache=code_cache,
         )
