@@ -29,6 +29,15 @@ SALES_Q_ALIASES = [
     "sales_yoy_growth_fq",
 ]
 
+REIT_CLASSIFICATION = {
+    "Macro": "Consumer Discretionary",
+    "Sector": "Realty",
+    "Industry": "Realty",
+    "Basic Industry": "Real Estate Investment Trusts (REITs)",
+}
+
+_TV_SERIES_SUFFIX_RE = re.compile(r"\.(RR|E\d+|IV|SM|ST|BE|BZ|IT|W\d+)$", re.IGNORECASE)
+
 
 def _norm_sym(sym):
     """Normalizes NSE/TV ticker punctuation so M_M matches M&M and BAJAJ_AUTO matches BAJAJ-AUTO."""
@@ -261,33 +270,49 @@ def get_merged_classification_master(overrides_dict=None):
 def _build_symbol_lookup_indexes(merged_master, rename_map):
     """Builds exact + normalized symbol lookup maps."""
     norm_master = {}
+    norm_to_official = {}
     for sym, entry in merged_master.items():
-        norm_master[_norm_sym(sym)] = entry
+        nsym = _norm_sym(sym)
+        norm_master[nsym] = entry
+        norm_to_official.setdefault(nsym, sym)
 
     norm_rename = {}
     for old_s, new_s in rename_map.items():
         norm_rename[_norm_sym(old_s)] = new_s
 
-    return norm_master, norm_rename
+    return norm_master, norm_rename, norm_to_official
 
 
 def _lookup_symbol_entry(raw_sym, merged_master, rename_map, norm_master, norm_rename):
-    """Resolves exact symbol, TradingView underscore-normalized symbol, and NSE renames."""
+    """
+    Resolves:
+      1. .RR series tickers -> local official NSE REIT classification.
+      2. Exact symbol, renamed symbol, and TradingView underscore-normalized symbol (M_M -> M&M, BAJAJ_AUTO -> BAJAJ-AUTO).
+      3. Everything else (e.g. .E1 partly paid-up shares, unmapped listings) -> None (Unclassified).
+    """
     sym = str(raw_sym).replace("🚨", "").split(":")[-1].strip().upper()
     if not sym:
         return None
 
+    # 1. Local auto-classification for NSE REIT series (.RR)
+    if sym.endswith(".RR"):
+        return REIT_CLASSIFICATION
+
+    # 2. Direct exact hit
     if sym in merged_master:
         return merged_master[sym]
 
+    # 3. Exact rename hit
     renamed = rename_map.get(sym)
     if renamed and renamed in merged_master:
         return merged_master[renamed]
 
+    # 4. Normalized hit (e.g., M_M -> M&M, BAJAJ_AUTO -> BAJAJ-AUTO, GVT_D -> GVT&D)
     nsym = _norm_sym(sym)
     if nsym in norm_master:
         return norm_master[nsym]
 
+    # 5. Normalized rename hit
     renamed_norm = norm_rename.get(nsym)
     if renamed_norm:
         if renamed_norm in merged_master:
@@ -296,6 +321,55 @@ def _lookup_symbol_entry(raw_sym, merged_master, rename_map, norm_master, norm_r
             return norm_master[_norm_sym(renamed_norm)]
 
     return None
+
+
+def get_screener_symbol(raw_sym, official_lookup=None, rename_map=None):
+    """
+    Converts a TradingView/NSE symbol into a clean Screener.in URL slug:
+      - Strips .RR / .E1 / .E2 / .IV series suffixes (EMBASSY.RR -> EMBASSY, CENTEXTPP.E1 -> CENTEXTPP)
+      - Restores exact official NSE punctuation via nse_stock_master.csv (M_M -> M&M, BAJAJ_AUTO -> BAJAJ-AUTO)
+      - Resolves renamed symbols (ZOMATO -> ETERNAL)
+    """
+    sym = str(raw_sym).replace("🚨", "").split(":")[-1].strip().upper()
+    if not sym:
+        return ""
+
+    stripped = _TV_SERIES_SUFFIX_RE.sub("", sym)
+
+    if rename_map:
+        if stripped in rename_map:
+            stripped = rename_map[stripped]
+        elif _norm_sym(stripped) in rename_map:
+            stripped = rename_map[_norm_sym(stripped)]
+
+    if official_lookup:
+        nsym = _norm_sym(stripped)
+        if nsym in official_lookup:
+            return official_lookup[nsym]
+
+    return stripped
+
+
+def build_screener_url(raw_sym, official_lookup=None, rename_map=None):
+    """Builds a 404-safe Screener.in company URL."""
+    slug = get_screener_symbol(raw_sym, official_lookup=official_lookup, rename_map=rename_map)
+    if not slug:
+        return "https://www.screener.in/"
+    return f"https://www.screener.in/company/{quote(slug, safe='&-')}/"
+
+
+def build_screener_url_series(name_series):
+    """Vectorized helper to generate 404-safe Screener.in URLs for Screener & Watchlist tables."""
+    base_master = load_nse_master_csv()
+    rename_map = load_symbol_changes_csv()
+    official_lookup = {_norm_sym(sym): sym for sym in base_master}
+    norm_rename = dict(rename_map)
+    for old_s, new_s in rename_map.items():
+        norm_rename.setdefault(_norm_sym(old_s), new_s)
+
+    return name_series.apply(
+        lambda x: build_screener_url(x, official_lookup=official_lookup, rename_map=norm_rename)
+    )
 
 
 def _build_taxonomy_parent_maps(merged_master):
@@ -308,7 +382,8 @@ def _build_taxonomy_parent_maps(merged_master):
     ind_to_parent = {}
     sec_to_macro = {}
 
-    for entry in merged_master.values():
+    all_entries = list(merged_master.values()) + [REIT_CLASSIFICATION]
+    for entry in all_entries:
         macro = entry.get("Macro", "Unclassified")
         sec = entry.get("Sector", "Unclassified")
         ind = entry.get("Industry", "Unclassified")
@@ -353,7 +428,7 @@ def get_classification_hierarchy(overrides_dict=None):
     sector_to_basic = {}
     industry_to_basic = {}
 
-    for entry in merged.values():
+    for entry in list(merged.values()) + [REIT_CLASSIFICATION]:
         sec = entry.get("Sector", "Unclassified")
         ind = entry.get("Industry", "Unclassified")
         basic = entry.get("Basic Industry", "Unclassified")
@@ -389,14 +464,14 @@ def get_classification_hierarchy(overrides_dict=None):
 def apply_sector_industry_mapping(df):
     """
     Maps each ticker strictly to its official 4-tier NSE classification (Macro, Sector, Industry, Basic Industry).
-    Handles TradingView underscore normalization (M_M -> M&M, BAJAJ_AUTO -> BAJAJ-AUTO),
+    Auto-classifies .RR REITs locally, handles TradingView underscore normalization (M_M -> M&M, BAJAJ_AUTO -> BAJAJ-AUTO),
     resolves renamed symbols via nse_symbol_changes.csv, and overlays Firestore self-healed IPO entries.
     """
     if df.empty:
         return df
 
     merged_master, rename_map = get_merged_classification_master()
-    norm_master, norm_rename = _build_symbol_lookup_indexes(merged_master, rename_map)
+    norm_master, norm_rename, _ = _build_symbol_lookup_indexes(merged_master, rename_map)
 
     mapped_macros = []
     mapped_sectors = []
@@ -528,12 +603,11 @@ def _extract_screener_market_links(soup):
 def scrape_screener_classification(symbol, parent_maps=None, session=None, code_cache=None):
     """
     Extracts official 4-tier NSE classification from Screener.in Peer Comparison breadcrumbs.
-    Checks standalone /company/{SYM}/ FIRST (all SME and mainboard stocks have standalone pages),
-    and falls back to /consolidated/ only if links aren't found.
+    Checks standalone /company/{SYM}/ FIRST, and falls back to /consolidated/ only if links aren't found.
     Returns (result_dict, status_message, is_definitive_miss).
     """
-    clean_sym = str(symbol).replace("🚨", "").split(":")[-1].strip().upper()
-    encoded_sym = quote(clean_sym, safe="")
+    clean_sym = get_screener_symbol(symbol)
+    encoded_sym = quote(clean_sym, safe="&-")
 
     by_depth = {}
     code_paths = {}
@@ -541,7 +615,6 @@ def scrape_screener_classification(symbol, parent_maps=None, session=None, code_
     saw_404 = False
     last_status = None
 
-    # Standalone first: SMEs like MADHURKNIT only have standalone pages, and classification is identical
     for path in (f"/company/{encoded_sym}/", f"/company/{encoded_sym}/consolidated/"):
         html, status = _fetch_screener_page(f"https://www.screener.in{path}", session=session)
         last_status = status
@@ -572,7 +645,6 @@ def scrape_screener_classification(symbol, parent_maps=None, session=None, code_
     industry = by_depth.get(3, "").strip()
     basic_ind = by_depth.get(4, "").strip()
 
-    # Infer missing parent tiers (Macro / Sector / Industry) from local official nse_stock_master.csv
     if parent_maps:
         ind_key = _norm_label(industry)
         basic_key = _norm_label(basic_ind)
@@ -604,7 +676,6 @@ def scrape_screener_classification(symbol, parent_maps=None, session=None, code_
             if hit:
                 macro = hit[0]
 
-    # Secondary fallback: read Screener's /market/INxx/INxxxx/ heading once per unique code
     if not sector and 2 in code_paths:
         sector = _fetch_market_code_title(code_paths[2], session=session, code_cache=code_cache)
     if not macro and 1 in code_paths:
@@ -659,7 +730,7 @@ def sync_missing_classifications(
     skipped_cooldown = 0
     for s in symbols:
         sym = str(s).replace("🚨", "").split(":")[-1].strip().upper()
-        if not sym or sym in eligible:
+        if not sym or sym in eligible or sym.endswith(".RR"):
             continue
         existing = overrides_dict.get(sym, {})
         if isinstance(existing, dict) and existing.get("Sector") and existing.get("Sector") != "Unclassified":
@@ -718,7 +789,6 @@ def sync_missing_classifications(
         if progress_bar is not None and total_batch > 0:
             progress_bar.progress(idx / total_batch)
 
-        # Incremental Firestore checkpoint so progress is never lost on long runs
         if dirty and (idx % checkpoint_every == 0):
             st.session_state.sector_overrides = overrides_dict
             save_sector_overrides(overrides_dict)
@@ -726,7 +796,6 @@ def sync_missing_classifications(
             if status_log:
                 status_log.write(f"💾 Checkpoint saved to Firestore ({resolved_cnt} resolved so far).")
 
-        # Stop gracefully if Screener.in starts rate-limiting continuously
         if consecutive_transient >= 3:
             paused_for_rate_limit = True
             if status_log:
