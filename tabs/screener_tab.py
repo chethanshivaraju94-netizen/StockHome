@@ -11,6 +11,7 @@ from modules.data import (
     add_clean_ipo_date_col,
     apply_sector_industry_mapping,
     sync_missing_classifications,
+    build_screener_url_series,
     EPS_Q_ALIASES,
     SALES_Q_ALIASES,
 )
@@ -109,7 +110,7 @@ def render_screener_tab():
             df = df[df["type"] == "stock"]
         df = df.drop_duplicates(subset=["name"], keep="first")
 
-        # Apply official 4-tier NSE classification (CSV + Rename Map + Firestore Overrides)
+        # Apply official 4-tier NSE classification (CSV + Rename Map + Firestore Overrides + .RR REITs)
         df = apply_sector_industry_mapping(df)
 
         # Universe totals across all 3 official tiers (before user classification filters)
@@ -343,7 +344,7 @@ def render_screener_tab():
                         "Force retry failed",
                         value=False,
                         key="force_retry_nse_sync_chk",
-                        help="Recheck symbols that previously missed during the 7-day cooldown (e.g., MADHURKNIT).",
+                        help="Recheck symbols that previously missed during the 7-day cooldown.",
                     )
                 with sc_btn:
                     btn_label = (
@@ -646,7 +647,7 @@ def render_screener_tab():
 
             df_display["TV_Symbol"] = df_display["exchange"] + ":" + df_display["name"]
             df_display["TV_Link"] = "https://www.tradingview.com/chart/?symbol=" + df_display["TV_Symbol"]
-            df_display["Screener_Link"] = "https://www.screener.in/company/" + df_display["name"] + "/consolidated/"
+            df_display["Screener_Link"] = build_screener_url_series(df_display["name"])
 
             wl_dot_map = {}
             for wl_name, sym_list in st.session_state.watchlists.items():
