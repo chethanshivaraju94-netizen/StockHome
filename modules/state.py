@@ -13,6 +13,34 @@ BRIEFINGS_FILE = "market_briefings.json"
 TRADEBOOK_FILE = "tradebook.json"
 CATALYSTS_FILE = "catalyst_reports.json"
 SECTOR_OVERRIDES_FILE = "sector_master_overrides.json"
+CHART_SETTINGS_FILE = "chart_settings.json"
+
+DEFAULT_CHART_SETTINGS = {
+    "interval": "1 Day",
+    "date_range": "1Y",
+    "scanner_markers": True,
+    "multi_timeframe": False,
+    "chart_layout": "1 x 1",
+    "price_scale": "Logarithmic",
+    "theme": "Light",
+    "chart_type": "Candles",
+    "ma1_en": True,  "ma1_type": "EMA", "ma1_len": 10,  "ma1_color": "#008000",
+    "ma2_en": True,  "ma2_type": "EMA", "ma2_len": 21,  "ma2_color": "#FFA500",
+    "ma3_en": True,  "ma3_type": "SMA", "ma3_len": 50,  "ma3_color": "#002B80",
+    "ma4_en": True,  "ma4_type": "SMA", "ma4_len": 200, "ma4_color": "#E53935",
+    "rs_benchmark": "Nifty 500 (^CRSLDX)",
+    "show_avwap": False,
+    "show_vol_ma": True,
+    "vol_ma_len": 30,
+    "vol_plot_type": "Columns",
+    "vol_up_color": "#26A69A",
+    "vol_down_color": "#EF5350",
+    "pp_color": "#2563EB",
+    "body_up_color": "#089981",
+    "body_down_color": "#F23645",
+    "wick_up_color": "#089981",
+    "wick_down_color": "#F23645",
+}
 
 GITHUB_TOKEN = st.secrets.get("GITHUB_TOKEN", None)
 GIST_ID = st.secrets.get("GIST_ID", None)
@@ -246,6 +274,18 @@ def save_sector_overrides(overrides_dict):
     save_data_to_db("sector_master_overrides", overrides_dict, SECTOR_OVERRIDES_FILE)
 
 
+def load_chart_settings():
+    saved = load_data_from_db("chart_settings", CHART_SETTINGS_FILE, {})
+    merged = dict(DEFAULT_CHART_SETTINGS)
+    if isinstance(saved, dict):
+        merged.update(saved)
+    return merged
+
+
+def save_chart_settings(settings_dict):
+    save_data_to_db("chart_settings", settings_dict, CHART_SETTINGS_FILE)
+
+
 # ==========================================
 # SESSION STATE INITIALIZATION
 # ==========================================
@@ -267,6 +307,8 @@ def init_session_state():
         st.session_state.catalyst_reports = load_catalyst_reports()
     if "sector_overrides" not in st.session_state:
         st.session_state.sector_overrides = load_sector_overrides()
+    if "chart_settings" not in st.session_state:
+        st.session_state.chart_settings = load_chart_settings()
 
     if "active_scan_summary" not in st.session_state:
         st.session_state.active_scan_summary = {}
