@@ -15,6 +15,10 @@ def get_left_aligned_column_config(col_list):
             )
         elif col in ["S.No.", "S.No._num"]:
             cfg[col] = st.column_config.Column(col, alignment="left", width=75)
+        elif col == "Peer Rank":
+            cfg[col] = st.column_config.NumberColumn(
+                "Peer Rank", alignment="left", format="#%d", width=95
+            )
         elif col in ["TV_Symbol", "Ticker"]:
             cfg[col] = st.column_config.Column(col, alignment="left", width=135)
         elif col == "name":
@@ -249,3 +253,67 @@ def is_circuit_stock_badge(row, bands_map):
         return True
 
     return False
+
+
+def render_fundamentals_html_table(df, header_meta_text=""):
+    """Renders a clean, color-coded institutional fundamentals table matching Quarterly/Annual layout."""
+    if df is None or df.empty:
+        return "<div style='padding:12px; color:#94a3b8;'>No fundamental period data available.</div>"
+
+    def _fmt_cell(col_name, val):
+        if pd.isna(val) or val is None or str(val).strip() == "":
+            return "<span style='color:#64748b;'>•</span>"
+        if col_name == "Period":
+            return f"<span style='font-weight:600; color:#e2e8f0;'>{val}</span>"
+        try:
+            v = float(val)
+        except Exception:
+            return str(val)
+
+        if col_name in ("OPM %", "NPM %"):
+            txt = f"{v:.2f}%"
+            color = "#22c55e" if v >= 10 else ("#e879f9" if v < 5 else "#e2e8f0")
+        else:
+            txt = f"{v:+.0f}%" if abs(v) >= 1 else f"{v:+.1f}%"
+            if v > 0.5:
+                color = "#22c55e"
+            elif v < -0.5:
+                color = "#ec4899"
+            else:
+                color = "#f59e0b"
+        return f"<span style='color:{color}; font-weight:600;'>{txt}</span>"
+
+    cols = list(df.columns)
+    header_bar = (
+        f"<div style='background:#161b26; border:1px solid #2b2f3e; border-bottom:none; "
+        f"padding:8px 14px; font-size:13px; color:#cbd5e1; border-radius:8px 8px 0 0;'>"
+        f"{header_meta_text}</div>"
+        if header_meta_text
+        else ""
+    )
+
+    ths = "".join(
+        f"<th style='padding:8px 12px; text-align:center; font-weight:600; color:#cbd5e1; "
+        f"background:#1e222d; border-bottom:1px solid #2b2f3e; white-space:nowrap;'>{c}</th>"
+        for c in cols
+    )
+
+    body_rows = []
+    for _, row in df.iterrows():
+        tds = "".join(
+            f"<td style='padding:8px 12px; text-align:center; border-bottom:1px solid #262b38; "
+            f"white-space:nowrap;'>{_fmt_cell(c, row[c])}</td>"
+            for c in cols
+        )
+        body_rows.append(f"<tr>{tds}</tr>")
+
+    radius = "0 0 8px 8px" if header_meta_text else "8px"
+    return (
+        f"{header_bar}"
+        f"<div style='overflow-x:auto; border:1px solid #2b2f3e; border-radius:{radius}; background:#0f141e;'>"
+        f"<table style='width:100%; border-collapse:collapse; font-size:13px; "
+        f"font-family:-apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif;'>"
+        f"<thead><tr>{ths}</tr></thead>"
+        f"<tbody>{''.join(body_rows)}</tbody>"
+        f"</table></div>"
+    )
