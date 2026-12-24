@@ -39,6 +39,32 @@ REIT_CLASSIFICATION = {
 
 _TV_SERIES_SUFFIX_RE = re.compile(r"\.(RR|E\d+|IV|SM|ST|BE|BZ|IT|W\d+)$", re.IGNORECASE)
 
+# Exact normalized keys for the 22 official NSE Indices Sectors
+_OFFICIAL_NSE_SECTOR_KEYS = {
+    "automobile and auto components",
+    "capital goods",
+    "chemicals",
+    "construction",
+    "construction materials",
+    "consumer durables",
+    "consumer services",
+    "diversified",
+    "fast moving consumer goods",
+    "financial services",
+    "forest materials",
+    "healthcare",
+    "information technology",
+    "media entertainment and publication",
+    "metals and mining",
+    "oil gas and consumable fuels",
+    "power",
+    "realty",
+    "services",
+    "telecommunication",
+    "textiles",
+    "utilities",
+}
+
 _SECTOR_ALIAS_KEYS = {
     "metals": "metals and mining",
     "metal": "metals and mining",
@@ -256,8 +282,9 @@ def load_symbol_changes_csv():
 @st.cache_data(ttl=86400, show_spinner=False)
 def _get_canonical_taxonomy():
     """
-    Builds cached canonical lookup tables strictly from official nse_stock_master.csv (+ REIT_CLASSIFICATION)
-    so Firestore overrides and Screener.in scrapes always snap to exact official NSE 22 / 59 / 197 labels.
+    Builds cached canonical lookup tables strictly restricted to NSE's 22 official Sectors
+    from nse_stock_master.csv (+ REIT_CLASSIFICATION) so retired/shortened labels like 'Metals'
+    never register as extra sectors.
     """
     base_master = load_nse_master_csv()
 
@@ -278,11 +305,12 @@ def _get_canonical_taxonomy():
             continue
 
         sec_key = _norm_label(sec)
-        if sec_key:
-            sec_to_macro.setdefault(sec_key, (macro, sec))
-            canon_macro, canon_sec = sec_to_macro[sec_key]
-        else:
+        # Only index official 22 NSE Sectors as canonical targets
+        if sec_key not in _OFFICIAL_NSE_SECTOR_KEYS:
             continue
+
+        sec_to_macro.setdefault(sec_key, (macro, sec))
+        canon_macro, canon_sec = sec_to_macro[sec_key]
 
         ind_key = _norm_label(ind)
         if ind_key and ind != "Unclassified":
@@ -311,8 +339,8 @@ def _get_canonical_taxonomy():
 
 def _canonicalize_entry(entry, canon=None):
     """
-    Snaps any classification dict (e.g., from Firestore overrides or Screener.in)
-    to exact official NSE spellings from nse_stock_master.csv so duplicate buckets never appear.
+    Snaps any classification dict (from CSV edge-cases, Firestore overrides, or Screener.in)
+    to exact official NSE spellings so duplicate buckets never appear.
     """
     if canon is None:
         canon = _get_canonical_taxonomy()
@@ -423,13 +451,19 @@ def _canonicalize_entry(entry, canon=None):
 def get_merged_classification_master(overrides_dict=None):
     """
     Combines Layer 1 (nse_stock_master.csv), Layer 2 (nse_symbol_changes.csv),
-    and Layer 3 (Firestore sector_master_overrides canonicalized to official NSE spellings).
+    and Layer 3 (Firestore sector_master_overrides), canonicalizing any non-official
+    labels from either CSV or Firestore into NSE's exact 22 / 59 / 197 taxonomy.
     """
     base_master = load_nse_master_csv()
     rename_map = load_symbol_changes_csv()
     canon = _get_canonical_taxonomy()
 
-    merged = dict(base_master)
+    merged = {}
+    for sym, entry in base_master.items():
+        if _norm_label(entry.get("Sector", "")) in _OFFICIAL_NSE_SECTOR_KEYS:
+            merged[sym] = entry
+        else:
+            merged[sym] = _canonicalize_entry(entry, canon=canon)
 
     if overrides_dict is None:
         overrides_dict = st.session_state.get("sector_overrides")
@@ -791,10 +825,8 @@ def scrape_screener_classification(symbol, canon=None, session=None, code_cache=
         "Basic Industry": by_depth.get(4, "").strip(),
     }
 
-    # First pass: snap directly via official nse_stock_master.csv taxonomy
     snapped = _canonicalize_entry(raw_entry, canon=canon)
 
-    # Secondary fallback if Sector/Macro/Industry still missing: fetch Screener's /market/INxx/... heading
     if snapped["Sector"] == "Unclassified" and 2 in code_paths:
         raw_entry["Sector"] = _fetch_market_code_title(code_paths[2], session=session, code_cache=code_cache)
     if snapped["Macro"] == "Unclassified" and 1 in code_paths:
