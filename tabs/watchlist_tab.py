@@ -3,7 +3,11 @@ import time
 import pandas as pd
 import streamlit as st
 from modules.config import parse_pasted_tickers, parse_table_selection_multi
-from modules.data import fetch_watchlist_enrichMENT, get_nse_circuit_bands
+from modules.data import (
+    fetch_watchlist_enrichMENT,
+    get_nse_circuit_bands,
+    sync_missing_classifications,
+)
 from modules.styling import get_left_aligned_column_config, is_circuit_stock_badge
 from modules.state import save_watchlists
 from modules.ai_analyst import (
@@ -13,6 +17,7 @@ from modules.ai_analyst import (
     show_catalyst_modal,
 )
 
+
 # --- Helper Callbacks for Reordering ---
 def cb_move_top(wl_name, sym):
     lst = st.session_state.watchlists.get(wl_name, [])
@@ -20,6 +25,7 @@ def cb_move_top(wl_name, sym):
         lst.remove(sym)
         lst.insert(0, sym)
         save_watchlists(st.session_state.watchlists)
+
 
 def cb_move_up(wl_name, sym):
     lst = st.session_state.watchlists.get(wl_name, [])
@@ -30,6 +36,7 @@ def cb_move_up(wl_name, sym):
             lst.insert(idx - 1, sym)
             save_watchlists(st.session_state.watchlists)
 
+
 def cb_move_down(wl_name, sym):
     lst = st.session_state.watchlists.get(wl_name, [])
     if sym in lst:
@@ -39,12 +46,14 @@ def cb_move_down(wl_name, sym):
             lst.insert(idx + 1, sym)
             save_watchlists(st.session_state.watchlists)
 
+
 def cb_move_bottom(wl_name, sym):
     lst = st.session_state.watchlists.get(wl_name, [])
     if sym in lst:
         lst.remove(sym)
         lst.append(sym)
         save_watchlists(st.session_state.watchlists)
+
 
 def cb_jump_rank(wl_name, sym, target_rank):
     lst = st.session_state.watchlists.get(wl_name, [])
@@ -53,6 +62,7 @@ def cb_jump_rank(wl_name, sym, target_rank):
         new_idx = max(0, min(len(lst), target_rank - 1))
         lst.insert(new_idx, sym)
         save_watchlists(st.session_state.watchlists)
+
 
 def render_watchlist_tab():
     st.subheader("⭐ Multi-Watchlist Studio (Bypasses TV Free Tier 30-Symbol Cap)")
@@ -106,7 +116,7 @@ def render_watchlist_tab():
     with st.expander("📥 Import / Paste Tickers & Backup Local Text (.TXT) Library", expanded=False):
         ci1, ci2 = st.columns([2, 1])
         with ci1:
-            pasted_text = st.text_area("Paste Tickers from TradingView (Comma, Space, or Newline separated):", placeholder="NSE:RELIANCE, BSE:TCS, ZOMATO, TRENT\nNSE:HAL")
+            pasted_text = st.text_area("Paste Tickers from TradingView (Comma, Space, or Newline separated):", placeholder="NSE:RELIANCE, BSE:TCS, ETERNAL, TRENT\nNSE:HAL")
             if st.button("➕ Import Tickers into Current Watchlist", type="primary"):
                 parsed_symbols = parse_pasted_tickers(pasted_text)
                 current_list = st.session_state.watchlists[active_wl]
@@ -147,11 +157,11 @@ def render_watchlist_tab():
             else:
                 with st.status("Initializing Catalyst Engine...", expanded=True) as status_box:
                     catalyst_report, raw_news_feed = run_gemini_news_catalyst_scan(current_symbols, status_log=status_box)
-                    
+
                     if catalyst_report:
                         st.markdown("---")
                         st.markdown(catalyst_report)
-                        
+
                         if raw_news_feed:
                             with st.expander("🔎 View Raw News Feed (Audit / Verification)"):
                                 st.markdown(raw_news_feed)
@@ -182,7 +192,11 @@ def render_watchlist_tab():
                 merged_df["TV_Symbol"] = merged_df["TV_Symbol_tv"].fillna(merged_df["TV_Symbol"])
         else:
             merged_df = ordered_df.copy()
-            for col_name in ["Close", "Change %", "ADR_pct", "EPS Q YoY %", "Sales Q YoY %", "Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M", "Market Cap (₹ Cr)", "IPO Date", "Sector", "Industry"]:
+            for col_name in [
+                "Close", "Change %", "ADR_pct", "EPS Q YoY %", "Sales Q YoY %",
+                "Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M",
+                "Market Cap (₹ Cr)", "IPO Date", "Sector", "Industry", "Basic Industry",
+            ]:
                 merged_df[col_name] = "N/A"
 
         merged_df["Close"] = merged_df.get("Close", pd.Series()).fillna("N/A")
@@ -198,6 +212,7 @@ def render_watchlist_tab():
         merged_df["IPO Date"] = merged_df.get("IPO Date", pd.Series()).fillna("N/A")
         merged_df["Sector"] = merged_df.get("Sector", pd.Series()).fillna("Unclassified")
         merged_df["Industry"] = merged_df.get("Industry", pd.Series()).fillna("Unclassified")
+        merged_df["Basic Industry"] = merged_df.get("Basic Industry", pd.Series()).fillna("Unclassified")
 
         merged_df["S.No._num"] = range(1, len(merged_df) + 1)
         merged_df["TV_Link"] = "https://www.tradingview.com/chart/?symbol=" + merged_df["TV_Symbol"]
@@ -207,7 +222,7 @@ def render_watchlist_tab():
         wl_dot_map_wl = {}
         for wl_name, sym_list in st.session_state.watchlists.items():
             wl_lower = wl_name.lower()
-            
+
             if "breakout" in wl_lower:
                 dot = "🔵"
             elif "weekly" in wl_lower:
@@ -220,100 +235,120 @@ def render_watchlist_tab():
                 dot = "🔴"
             else:
                 dot = "🟣"
-                
+
             for s in sym_list:
                 bare_s = s.split(":")[-1].strip().upper()
                 if dot not in wl_dot_map_wl.get(bare_s, ""):
                     wl_dot_map_wl[bare_s] = wl_dot_map_wl.get(bare_s, "") + dot
 
-        merged_df["WL_Dots"] = merged_df["name"].str.upper().map(wl_dot_map_wl).fillna("")
-        merged_df["S.No."] = merged_df.apply(lambda r: f"{r['S.No._num']} {r['WL_Dots']}".strip() if r["WL_Dots"] else str(r['S.No._num']), axis=1)
+        merged_df["_clean_name"] = merged_df["name"].astype(str).str.upper()
+        merged_df["WL_Dots"] = merged_df["_clean_name"].map(wl_dot_map_wl).fillna("")
+        merged_df["S.No."] = merged_df.apply(lambda r: f"{r['S.No._num']} {r['WL_Dots']}".strip() if r["WL_Dots"] else str(r["S.No._num"]), axis=1)
 
         nse_bands_map = get_nse_circuit_bands()
         merged_df["_is_circuit_badge"] = merged_df.apply(lambda r: is_circuit_stock_badge(r, nse_bands_map), axis=1)
         merged_df["name"] = merged_df["name"].where(~merged_df["_is_circuit_badge"], merged_df["name"] + " 🚨")
 
         rs_map = st.session_state.get("rs_rating_map", {})
-        merged_df["RS Rating"] = merged_df["name"].str.replace(" 🚨", "").str.upper().map(rs_map).fillna("N/A")
-        
+        merged_df["RS Rating"] = merged_df["_clean_name"].map(rs_map).fillna("N/A")
+
         # Fundamental Mapping
-        merged_df["Fundamental"] = merged_df["name"].str.replace(" 🚨", "").str.upper().map(
+        merged_df["Fundamental"] = merged_df["_clean_name"].map(
             {k: f"{v.get('verdict')} ({v.get('date', '')})" for k, v in st.session_state.fundamental_reports.items()}
         ).fillna("⚪ Not Analyzed")
 
         # Catalyst Mapping
         cat_vault = st.session_state.get("catalyst_reports", {})
-        merged_df["Catalyst"] = merged_df["name"].str.replace(" 🚨", "").str.upper().map(
+        merged_df["Catalyst"] = merged_df["_clean_name"].map(
             {k: f"💎 Available ({v.get('date', '')})" for k, v in cat_vault.items()}
         ).fillna("⚪ No Catalyst")
 
-        wl_cols = ["S.No.", "TV_Symbol", "name", "RS Rating", "Fundamental", "Catalyst", "Close", "Change %", "ADR %", "EPS Q YoY %", "Sales Q YoY %", "Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M", "Market Cap (₹ Cr)", "IPO Date", "Sector", "Industry", "TV_Link", "Screener_Link"]
+        wl_cols = [
+            "S.No.", "TV_Symbol", "name", "RS Rating", "Fundamental", "Catalyst",
+            "Close", "Change %", "ADR %", "EPS Q YoY %", "Sales Q YoY %",
+            "Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M",
+            "Market Cap (₹ Cr)", "IPO Date", "Sector", "Industry", "Basic Industry",
+            "TV_Link", "Screener_Link",
+        ]
 
         wsc = st.session_state.wl_sel_counter
 
+        # Self-healing sync button if any watchlist ticker is Unclassified
+        wl_unmapped = sorted(
+            merged_df.loc[merged_df["Sector"] == "Unclassified", "_clean_name"].unique().tolist()
+        )
+        if wl_unmapped:
+            wc1, wc2 = st.columns([2.6, 1.4])
+            with wc1:
+                st.caption(f"🏛️ **{len(wl_unmapped)} Unclassified** watchlist ticker(s): {', '.join(wl_unmapped[:8])}")
+            with wc2:
+                if st.button(f"🔄 Sync Watchlist Sectors ({len(wl_unmapped)})", key=f"wl_sync_sec_{wsc}", use_container_width=True):
+                    with st.status("🔄 Syncing Watchlist NSE Classifications...", expanded=True) as wl_sync_box:
+                        sync_missing_classifications(wl_unmapped, st.session_state.sector_overrides, max_batch=15, force=False, status_log=wl_sync_box)
+                        wl_sync_box.update(label="✅ Watchlist classifications updated!", state="complete")
+                    time.sleep(0.8)
+                    st.rerun()
+
         # --- 1. RENDER FILTER DROPDOWN DIRECTLY ABOVE TABLE ---
         cross_filter_options = [w for w in wl_names if w != active_wl]
-        
+
         col_inc, col_exc = st.columns(2)
         with col_inc:
             cross_filter_wls = st.multiselect(
-                "🔍 Include ONLY stocks present in:", 
-                options=cross_filter_options, 
-                key=f"wl_filter_inc_{wsc}"
+                "🔍 Include ONLY stocks present in:",
+                options=cross_filter_options,
+                key=f"wl_filter_inc_{wsc}",
             )
         with col_exc:
             exclude_wls = st.multiselect(
-                "🚫 Exclude stocks present in:", 
-                options=["[ALL WATCHLISTS]"] + cross_filter_options, 
-                key=f"wl_filter_exc_{wsc}"
+                "🚫 Exclude stocks present in:",
+                options=["[ALL WATCHLISTS]"] + cross_filter_options,
+                key=f"wl_filter_exc_{wsc}",
             )
 
-        # Include filter logic (applied first so sector/industry dynamic lists update correctly)
         if cross_filter_wls:
             valid_symbols = set()
             for f_wl in cross_filter_wls:
                 valid_symbols.update([s.split(":")[-1].strip().upper() for s in st.session_state.watchlists.get(f_wl, [])])
-            merged_df = merged_df[merged_df["name"].isin(valid_symbols)]
+            merged_df = merged_df[merged_df["_clean_name"].isin(valid_symbols)]
 
-        # Exclude filter logic
         if exclude_wls:
             exclude_symbols = set()
             wls_to_check = cross_filter_options if "[ALL WATCHLISTS]" in exclude_wls else exclude_wls
             for f_wl in wls_to_check:
                 if f_wl in st.session_state.watchlists:
                     exclude_symbols.update([s.split(":")[-1].strip().upper() for s in st.session_state.watchlists[f_wl]])
-            merged_df = merged_df[~merged_df["name"].isin(exclude_symbols)]
+            merged_df = merged_df[~merged_df["_clean_name"].isin(exclude_symbols)]
 
-        # Cascading Sector & Industry Filters
-        col_sec, col_ind = st.columns(2)
+        # 3-Tier Cascading Sector -> Industry -> Basic Industry Filters
+        col_sec, col_ind, col_basic = st.columns(3)
         with col_sec:
             available_sectors = sorted([s for s in merged_df["Sector"].unique() if pd.notna(s)])
-            wl_sector_choice = st.multiselect("🏢 Filter by Sector:", options=available_sectors, key=f"wl_sec_filt_{wsc}")
+            wl_sector_choice = st.multiselect("🛠️ Filter by Sector:", options=available_sectors, key=f"wl_sec_filt_{wsc}")
         with col_ind:
-            if wl_sector_choice:
-                # Limit industries to only those present in the selected sectors
-                filtered_for_ind = merged_df[merged_df["Sector"].isin(wl_sector_choice)]
-                available_industries = sorted([i for i in filtered_for_ind["Industry"].unique() if pd.notna(i)])
-            else:
-                available_industries = sorted([i for i in merged_df["Industry"].unique() if pd.notna(i)])
-                
-            wl_industry_choice = st.multiselect("🏭 Filter by Industry:", options=available_industries, key=f"wl_ind_filt_{wsc}")
+            filtered_for_ind = merged_df[merged_df["Sector"].isin(wl_sector_choice)] if wl_sector_choice else merged_df
+            available_industries = sorted([i for i in filtered_for_ind["Industry"].unique() if pd.notna(i)])
+            wl_industry_choice = st.multiselect("🏢 Filter by Industry:", options=available_industries, key=f"wl_ind_filt_{wsc}")
+        with col_basic:
+            filtered_for_basic = filtered_for_ind[filtered_for_ind["Industry"].isin(wl_industry_choice)] if wl_industry_choice else filtered_for_ind
+            available_basic = sorted([b for b in filtered_for_basic["Basic Industry"].unique() if pd.notna(b)])
+            wl_basic_choice = st.multiselect("🔬 Filter by Basic Industry:", options=available_basic, key=f"wl_basic_filt_{wsc}")
 
-        # --- NEW: PATTERN RECOGNITION ENGINE FOR WATCHLIST ---
+        # --- PATTERN RECOGNITION ENGINE FOR WATCHLIST ---
         st.markdown("---")
         with st.expander("📐 Quantitative Pattern Recognition Engine (Dan Zanger / Minervini)", expanded=False):
             st.markdown("Filter candidates via multi-pivot linear regression, apex convergence, and action trigger timing.")
-            
+
             c_en, c_mode = st.columns([1, 2])
             with c_en:
                 wl_en_patterns = st.checkbox("Enable Pattern Engine", value=False, key=f"wl_pat_en_{wsc}")
             with c_mode:
                 wl_combo_mode = st.selectbox(
-                    "Match Logic:", 
+                    "Match Logic:",
                     options=["Match ANY Selected Pattern / Trigger", "Require Action Trigger INSIDE a Base"],
                     disabled=not wl_en_patterns,
                     label_visibility="collapsed",
-                    key=f"wl_pat_mode_{wsc}"
+                    key=f"wl_pat_mode_{wsc}",
                 )
 
             st.caption("🔹 **Base Structures (The Setup):**")
@@ -356,149 +391,9 @@ def render_watchlist_tab():
         sort_by_wl = st.session_state.get(f"wl_sort_{wsc}", "Original Watchlist Order")
         sort_asc_wl = st.session_state.get(f"wl_asc_{wsc}", False)
 
-        # Sector & Industry Filter Logic
         if wl_sector_choice:
             merged_df = merged_df[merged_df["Sector"].isin(wl_sector_choice)]
         if wl_industry_choice:
             merged_df = merged_df[merged_df["Industry"].isin(wl_industry_choice)]
-
-        # Pattern Recognition Filter Logic
-        if wl_en_patterns and not merged_df.empty and any(wl_pat_config.values()):
-            with st.spinner("📐 Reading cached OHLCV data & Running Geometric Engine..."):
-                from modules.patterns import run_pattern_engine
-                merged_df = run_pattern_engine(merged_df, wl_pat_config, wl_combo_mode)
-                
-            if merged_df.empty:
-                st.warning("No stocks passed the selected geometric pattern filters. Try turning off pattern screening or selecting different patterns.")
-        
-        if wl_en_patterns and "Detected_Pattern" in merged_df.columns:
-            wl_cols.insert(6, "Detected_Pattern")
-
-        if sort_by_wl != "Original Watchlist Order":
-            temp_col = "_temp_sort_col"
-            merged_df[temp_col] = pd.to_numeric(merged_df[sort_by_wl], errors="coerce")
-            merged_df = merged_df.sort_values(by=temp_col, ascending=sort_asc_wl).drop(columns=[temp_col])
-
-        st.markdown(f"### ⭐ Watchlist: **{active_wl}** ({len(merged_df)} Stocks)")
-        st.caption("💡 **Watchlist Color Legend:** 🔵 Post Breakout Monitor | 🟢 Focus List | 🟡 Weekly Focus | 🟠 Scan Bulk | 🔴 Sold Stocks | 🟣 Custom | 🚨 **Circuit Band / Freeze**")
-
-        wl_table_event = st.dataframe(
-            merged_df[wl_cols], use_container_width=True, hide_index=True, height=460,
-            on_select="rerun", selection_mode="multi-row", column_config=get_left_aligned_column_config(wl_cols), key=f"wl_manage_table_{wsc}"
-        )
-
-        sel_symbols = parse_table_selection_multi(wl_table_event, merged_df, "TV_Symbol")
-
-        st.markdown("---")
-        wf_col1, wf_col_cat, wf_col2, wf_col3 = st.columns([1.8, 1.8, 1.0, 1.4])
-        with wf_col1:
-            if len(sel_symbols) == 1:
-                active_sym_wl = sel_symbols[0]
-                clean_wl_sym_name = active_sym_wl.split(":")[-1].strip().upper()
-                if st.button(f"📖 Fundamental ({clean_wl_sym_name})", type="primary", use_container_width=True, key=f"fund_btn_view_wl_{wsc}"):
-                    show_fundamental_modal(active_sym_wl)
-            else:
-                st.button("📖 Select 1 to View", type="secondary", disabled=True, use_container_width=True, key=f"fund_btn_view_wl_dis_{wsc}")
-                
-        with wf_col_cat:
-            if len(sel_symbols) == 1:
-                active_sym_wl = sel_symbols[0]
-                clean_wl_sym_name = active_sym_wl.split(":")[-1].strip().upper()
-                if st.button(f"💎 Catalyst ({clean_wl_sym_name})", type="primary", use_container_width=True, key=f"cat_btn_view_wl_{wsc}"):
-                    show_catalyst_modal(active_sym_wl)
-            else:
-                st.button("💎 Select 1 to View", type="secondary", disabled=True, use_container_width=True, key=f"cat_btn_view_wl_dis_{wsc}")
-
-        with wf_col2: 
-            force_reanalyze_wl = st.checkbox("Force Re-Analyze", value=False, key=f"force_wl_{wsc}", help="If checked, AI will re-fetch Screener PDFs even if a report already exists.")
-        with wf_col3: 
-            run_batch_wl = st.button(f"⚡ Analyze Batch ({len(sel_symbols)})", type="primary", use_container_width=True, disabled=len(sel_symbols) == 0, key=f"fund_btn_run_wl_{wsc}")
-
-        if run_batch_wl and len(sel_symbols) > 0:
-            with st.status("🧠 Minervini Fundamental AI Analyst — Active Queue", expanded=True) as status_box_wl:
-                p_bar = st.progress(0.0)
-                for idx, sym in enumerate(sel_symbols):
-                    clean_sym = sym.split(":")[-1].strip().upper()
-                    if clean_sym in st.session_state.fundamental_reports and not force_reanalyze_wl:
-                        status_box_wl.write(f"⏩ **[{idx + 1}/{len(sel_symbols)}] {clean_sym}:** Report already exists in Database.")
-                    else:
-                        status_box_wl.write(f"⚙️ **[{idx + 1}/{len(sel_symbols)}] {clean_sym}:** Downloading Screener.in PDFs & Running AI...")
-                        run_gemini_fundamental_analysis(clean_sym, st.session_state.fundamental_reports, status_log=status_box_wl)
-                    p_bar.progress((idx + 1) / len(sel_symbols))
-                status_box_wl.update(label="✅ Batch AI Analysis Complete! Updating Table...", state="complete", expanded=True)
-                time.sleep(1.5)
-                st.rerun()
-
-        c_rem, c_clr, c_promo_sel, c_promo_btn = st.columns([1.5, 1.2, 2.0, 1.5])
-        with c_rem:
-            if st.button(f"🗑️ Remove Selected ({len(sel_symbols)})", type="secondary", use_container_width=True, disabled=len(sel_symbols) == 0):
-                for sym in sel_symbols:
-                    if sym in st.session_state.watchlists[active_wl]:
-                        st.session_state.watchlists[active_wl].remove(sym)
-                save_watchlists(st.session_state.watchlists)
-                st.rerun()
-        with c_clr:
-            if st.button("🧹 Clear Selection", type="secondary", use_container_width=True, disabled=len(sel_symbols) == 0, key="clear_wl_sel_btn"):
-                st.session_state.wl_sel_counter += 1
-                st.rerun()
-        with c_promo_sel:
-            promo_target = st.selectbox("Promote Selected To Target Watchlist:", options=([name for name in wl_names if name != active_wl] if len(wl_names) > 1 else wl_names), key="promo_target_select", label_visibility="collapsed")
-        with c_promo_btn:
-            if st.button(f"➡️ Promote Selected ({len(sel_symbols)})", type="primary", use_container_width=True, disabled=len(sel_symbols) == 0):
-                target_list = st.session_state.watchlists[promo_target]
-                cnt = 0
-                for sym in sel_symbols:
-                    if sym not in target_list:
-                        target_list.append(sym)
-                        cnt += 1
-                save_watchlists(st.session_state.watchlists)
-                st.success(f"✅ Promoted {cnt} stocks to **{promo_target}**!")
-                st.rerun()
-
-        st.markdown("---")
-        
-        if len(sel_symbols) > 0:
-            st.subheader(f"📋 Copy Selected Setups to TradingView ({len(sel_symbols)} Stocks)")
-            st.code(", ".join(sel_symbols), language="text")
-
-        sorted_tv_symbols = merged_df["TV_Symbol"].tolist()
-
-        # --- 3. RENDER SORTING ENGINE DIRECTLY UNDER HOT-SWAP HEADER ---
-        st.markdown("#### ⚡ 30-Symbol TradingView Hot-Swap Batches")
-        st.caption("💡 **Free Tier Bypass Workflow:** In TradingView, press **`Ctrl+A`** → **`Backspace`** → **`Ctrl+V`** in your TV watchlist box to hot-swap 30 stocks at a time!")
-
-        sort_cols_wl = [
-            "Original Watchlist Order", "RS Rating", "Sector", "Industry", 
-            "Change %", "ADR %", "Close", "Market Cap (₹ Cr)", 
-            "EPS Q YoY %", "Sales Q YoY %", "Perf % 1W", "Perf % 1M", 
-            "Perf % 3M", "Perf % 6M", "IPO Date", "Fundamental", "Catalyst"
-        ]
-        
-        wl_s1, wl_s2 = st.columns([1.5, 3.5])
-        with wl_s1:
-            st.selectbox("🔀 Sort Watchlist By (Updates Hot-Swap):", options=sort_cols_wl, key=f"wl_sort_{wsc}")
-        with wl_s2:
-            st.write("")
-            st.write("")
-            st.checkbox("Ascending", key=f"wl_asc_{wsc}")
-
-        if sorted_tv_symbols:
-            batch_size = 30
-            batches = [sorted_tv_symbols[i : i + batch_size] for i in range(0, len(sorted_tv_symbols), batch_size)]
-
-            if len(batches) > 1:
-                batch_labels = []
-                for idx, b_list in enumerate(batches):
-                    start_num = idx * batch_size + 1
-                    end_num = idx * batch_size + len(b_list)
-                    batch_labels.append(f"Batch {idx + 1} ({start_num}–{end_num})")
-                selected_wl_batch_label = st.selectbox("Select 30-Symbol Batch to Copy:", options=batch_labels, key=f"wl_batch_select_{active_wl}_{wsc}")
-                selected_wl_idx = batch_labels.index(selected_wl_batch_label)
-                st.code(", ".join(batches[selected_wl_idx]), language="text")
-            else:
-                st.code(", ".join(sorted_tv_symbols), language="text")
-
-            with st.expander("📋 View / Copy All Tickers (Full Unbatched String)", expanded=False):
-                st.code(", ".join(sorted_tv_symbols), language="text")
-        else:
-            st.info("No stocks match the current filter criteria.")
+        if wl_basic_choice:
+            merged_df = merged_df[merged_df["Basic Industry"].isin(wl_basic_choice
