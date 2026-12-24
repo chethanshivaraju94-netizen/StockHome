@@ -21,8 +21,8 @@ from modules.state import save_watchlists
 
 
 def render_screener_tab():
-    # 1. Retrieve Sidebar Filters from Session State
-    exchange_choice = st.session_state.get("f_exchanges", ["NSE"])
+    # 1. Retrieve Sidebar Filters from Session State (NSE Locked)
+    exchange_choice = ["NSE"]
     sector_choice = st.session_state.get("f_sectors", [])
     industry_choice = st.session_state.get("f_industries", [])
     basic_industry_choice = st.session_state.get("f_basic_industries", [])
@@ -82,13 +82,14 @@ def render_screener_tab():
 
     effective_min_mcap = min_mcap_cr if en_mcap else 0
 
-    with st.spinner("⚡ Scanning Indian Equities & Applying Active Filters..."):
+    with st.spinner("⚡ Scanning NSE Equities & Applying Active Filters..."):
         results_df = fetch_screener_data(
             exchange_choice, effective_min_mcap, vol_period_days, ma_cols_to_fetch, max_results
         )
         nse_bands_map = get_nse_circuit_bands()
 
         if not results_df.empty:
+            results_df = results_df[results_df["exchange"] == "NSE"].copy()
             p_3m = pd.to_numeric(results_df.get("Perf.3M"), errors="coerce").fillna(0)
             p_6m = pd.to_numeric(results_df.get("Perf.6M"), errors="coerce").fillna(0)
             p_1y = pd.to_numeric(results_df.get("Perf.Y"), errors="coerce").fillna(0)
@@ -105,7 +106,6 @@ def render_screener_tab():
         st.warning("No stocks matched your criteria. Adjust your sidebar filters or switch to another Preset.")
     else:
         df = results_df.copy()
-        df = df[df["exchange"].isin(exchange_choice)]
         if "type" in df.columns:
             df = df[df["type"] == "stock"]
         df = df.drop_duplicates(subset=["name"], keep="first")
@@ -119,7 +119,7 @@ def render_screener_tab():
         total_basic_counts = df["Basic Industry"].value_counts()
 
         unmapped_nse_universe = sorted(
-            df.loc[(df["exchange"] == "NSE") & (df["Sector"] == "Unclassified"), "name"]
+            df.loc[df["Sector"] == "Unclassified", "name"]
             .astype(str)
             .str.upper()
             .unique()
@@ -307,7 +307,7 @@ def render_screener_tab():
         # =========================================================
         unmapped_in_pass = (
             sorted(
-                df.loc[(df["exchange"] == "NSE") & (df["Sector"] == "Unclassified"), "name"]
+                df.loc[df["Sector"] == "Unclassified", "name"]
                 .astype(str)
                 .str.upper()
                 .unique()
@@ -819,7 +819,7 @@ def render_screener_tab():
             df_display["S.No."] = df_display.apply(lambda r: f"{r['S.No._num']} {r['WL_Dots']}".strip() if r["WL_Dots"] else str(r["S.No._num"]), axis=1)
 
             st.subheader(results_heading)
-            st.caption("💡 **RS Rating:** IBD-Style 1-99 Percentile Score calculated across 4,000+ listed Indian equities before filters.")
+            st.caption("💡 **RS Rating:** IBD-Style 1-99 Percentile Score calculated across the full NSE equity universe before filters.")
 
             table_ev_scan = st.dataframe(
                 df_display[table_columns], use_container_width=True, hide_index=True, on_select="rerun",
