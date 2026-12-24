@@ -12,6 +12,7 @@ import pandas as pd
 import streamlit as st
 import yfinance as yf
 from bs4 import BeautifulSoup
+from modules.config import NSE_INDEX_REGISTRY
 from modules.state import load_sector_overrides, save_sector_overrides
 
 GITHUB_TOKEN = st.secrets.get("GITHUB_TOKEN", None)
@@ -98,11 +99,18 @@ _BASIC_INDUSTRY_ALIAS_KEYS = {
     "industrial equipment": ("industrial products",),
 }
 
+_INDEX_CACHE_TTL_SEC = 21600  # 6 hours
+
 
 def _norm_sym(sym):
     """Normalizes NSE/TV ticker punctuation so M_M matches M&M and BAJAJ_AUTO matches BAJAJ-AUTO."""
     clean = str(sym).replace("🚨", "").split(":")[-1].strip().upper()
     return re.sub(r"[^A-Z0-9]+", "_", clean).strip("_")
+
+
+def normalize_ticker_key(sym):
+    """Public normalized ticker helper for matching NSE constituents against TradingView symbols."""
+    return _norm_sym(sym)
 
 
 def _norm_label(text):
@@ -173,11 +181,220 @@ def fetch_tv_scanner(
     return df
 
 
+# ==========================================
+# LIVE NSE INDEX CONSTITUENT RESOLVER (37 INDICES)
+# ==========================================
+
+@st.cache_resource
+def _get_index_constituent_cache():
+    """Shared in-memory cache that only stores successful non-empty index fetches."""
+    return {}
+
+
+def _fetch_tv_index_constituents(tv_index_sym):
+    """Layer 1: Queries TradingView's native SYML:NSE;<INDEX> symbolset endpoint."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "columns": ["name", "exchange"],
+        "options": {"lang": "en"},
+        "markets": ["india"],
+        "symbols": {"symbolset": [f"SYML:NSE;{tv_index_sym}"]},
+        "range": [0, 2000],
+    }
+
+    for endpoint in (
+        "https://scanner.tradingview.com/india/scan",
+        "https://scanner.tradingview.com/global/scan",
+    ):
+        try:
+            res = requests.post(endpoint, json=payload, headers=headers, timeout=12)
+            if res.status_code != 200:
+                continue
+            rows = res.json().get("data", [])
+            syms = set()
+            for item in rows:
+                vals = item.get("d") or []
+                if len(vals) >= 2:
+                    sym = str(vals[0] or "").strip().upper()
+                    exc = str(vals[1] or "").strip().upper()
+                    if sym and exc == "NSE" and not sym.startswith("DUMMY"):
+                        syms.add(sym)
+            if len(syms) >= 5:
+                return syms
+        except Exception:
+            continue
+    return set()
+
+
+def _download_niftyindices_text(url):
+    """Downloads text from niftyindices.com directly, falling back to public proxy if blocked."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/csv,text/html,application/xhtml+xml,*/*;q=0.8",
+        "Referer": "https://www.niftyindices.com/",
+    }
+    try:
+        r = requests.get(url, headers=headers, timeout=10, allow_redirects=True)
+        if r.status_code == 200 and r.text.strip():
+            return r.text
+        if r.status_code == 404:
+            return None
+    except Exception:
+        pass
+
+    try:
+        proxy_url = f"https://api.allorigins.win/raw?url={quote(url, safe='')}"
+        r = requests.get(proxy_url, timeout=12)
+        if r.status_code == 200 and r.text.strip():
+            return r.text
+    except Exception:
+        pass
+
+    return None
+
+
+def _parse_niftyindices_csv_symbols(csv_text):
+    """Extracts equity symbols from an official niftyindices.com constituent CSV."""
+    if not csv_text or "<html" in csv_text[:400].lower():
+        return set()
+
+    syms = set()
+    try:
+        reader = csv.DictReader(io.StringIO(csv_text.lstrip("\ufeff")))
+        for row in reader:
+            sym = ""
+            for col, val in row.items():
+                if col and col.strip().lower() == "symbol":
+                    sym = str(val or "").strip().upper()
+                    break
+            if sym and not sym.startswith("DUMMY"):
+                syms.add(sym)
+    except Exception:
+        return set()
+    return syms
+
+
+def _fetch_niftyindices_constituents(csv_candidates, page_slug):
+    """
+    Layer 2: Tries direct niftyindices.com/IndexConstituent/*.csv filenames.
+    Layer 3: Auto-discovers the CSV download link from the index's official niftyindices.com page.
+    """
+    for fname in csv_candidates:
+        url = f"https://www.niftyindices.com/IndexConstituent/{fname}"
+        txt = _download_niftyindices_text(url)
+        syms = _parse_niftyindices_csv_symbols(txt)
+        if len(syms) >= 5:
+            return syms
+
+    if page_slug:
+        page_url = f"https://www.niftyindices.com/indices/equity/{page_slug}"
+        html = _download_niftyindices_text(page_url)
+        if html:
+            matches = re.findall(
+                r"(?:https?://(?:www\.)?niftyindices\.com)?(/IndexConstituent/[^\"'\s<>]+\.csv)",
+                html,
+                flags=re.IGNORECASE,
+            )
+            seen = set()
+            for rel_path in matches:
+                if rel_path in seen:
+                    continue
+                seen.add(rel_path)
+                txt = _download_niftyindices_text(f"https://www.niftyindices.com{rel_path}")
+                syms = _parse_niftyindices_csv_symbols(txt)
+                if len(syms) >= 5:
+                    return syms
+
+    return set()
+
+
+def get_nse_index_constituents(index_name):
+    """
+    Returns (normalized_symbol_set, raw_count, source_tag) for any index in NSE_INDEX_REGISTRY.
+    Caches successful fetches for 6 hours; never caches transient empty failures.
+    """
+    meta = NSE_INDEX_REGISTRY.get(index_name)
+    if not meta:
+        return set(), 0, "unknown"
+
+    cache = _get_index_constituent_cache()
+    now = time.time()
+    cached = cache.get(index_name)
+    if cached and (now - cached[0]) < _INDEX_CACHE_TTL_SEC:
+        return set(cached[1]), cached[2], cached[3]
+
+    source_tag = "TV"
+    raw_syms = _fetch_tv_index_constituents(meta["tv"])
+
+    if not raw_syms:
+        source_tag = "NSE CSV"
+        raw_syms = _fetch_niftyindices_constituents(meta.get("csvs", []), meta.get("page", ""))
+
+    if not raw_syms:
+        return set(), 0, "failed"
+
+    # Expand with normalized keys + symbol renames (old <-> new) so matches never drop
+    rename_map = load_symbol_changes_csv()
+    reverse_rename = {}
+    for old_s, new_s in rename_map.items():
+        reverse_rename.setdefault(_norm_sym(new_s), set()).add(_norm_sym(old_s))
+
+    norm_syms = set()
+    for s in raw_syms:
+        ns = _norm_sym(s)
+        if not ns:
+            continue
+        norm_syms.add(ns)
+        if s in rename_map:
+            norm_syms.add(_norm_sym(rename_map[s]))
+        if ns in reverse_rename:
+            norm_syms.update(reverse_rename[ns])
+
+    raw_count = len(raw_syms)
+    cache[index_name] = (now, frozenset(norm_syms), raw_count, source_tag)
+    return norm_syms, raw_count, source_tag
+
+
+def resolve_index_filter_symbols(selected_indices, match_mode="Match ANY (OR)"):
+    """
+    Resolves one or more selected NSE indices into a single allowed normalized symbol set
+    using either Match ANY (OR / union) or Match ALL (AND / intersection).
+    Returns (allowed_norm_syms, index_stats, failed_indices).
+    """
+    valid_sets = []
+    index_stats = []
+    failed_indices = []
+
+    for idx_name in selected_indices:
+        norm_syms, raw_count, source_tag = get_nse_index_constituents(idx_name)
+        if norm_syms:
+            valid_sets.append(norm_syms)
+            index_stats.append((idx_name, raw_count, source_tag))
+        else:
+            failed_indices.append(idx_name)
+
+    if not valid_sets:
+        return set(), index_stats, failed_indices
+
+    is_and = str(match_mode).startswith("Match ALL")
+    if is_and:
+        if failed_indices:
+            return set(), index_stats, failed_indices
+        allowed = set.intersection(*valid_sets)
+    else:
+        allowed = set.union(*valid_sets)
+
+    return allowed, index_stats, failed_indices
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def get_nse_rs_rating_map():
     """
     Calculates stable, full-universe IBD-style 1-99 RS Ratings across ALL active NSE equities
-    (independent of sidebar Market Cap or liquidity filters).
+    (independent of sidebar Market Cap, Index, or liquidity filters).
     De-overlaps TradingView's cumulative Perf.3M / Perf.6M / Perf.Y into non-overlapping
     quarterly legs (40% Q4 [0-3M], 20% Q3 [3-6M], 40% Q1+Q2 [6-12M per-quarter geometric rate])
     and proportionally weights young IPOs (>= 3M history) without fillna(0) distortion.
@@ -212,7 +429,6 @@ def get_nse_rs_rating_map():
     vol_s = pd.to_numeric(df_all["volume"], errors="coerce").fillna(0)
     avg30_s = pd.to_numeric(df_all["average_volume_30d_calc"], errors="coerce").fillna(0)
 
-    # Exclude dead / non-trading shells from the percentile pool
     df_all = df_all[(close_s > 0) & ((vol_s > 0) | (avg30_s > 0))].copy()
     if df_all.empty:
         return {}
@@ -221,17 +437,14 @@ def get_nse_rs_rating_map():
     p6 = pd.to_numeric(df_all["Perf.6M"], errors="coerce")
     p12 = pd.to_numeric(df_all["Perf.Y"], errors="coerce")
 
-    # Convert % returns into positive growth factors while preserving NaNs
     f3 = (1.0 + p3 / 100.0).where(p3.notna()).clip(lower=0.001)
     f6 = (1.0 + p6 / 100.0).where(p6.notna()).clip(lower=0.001)
     f12 = (1.0 + p12 / 100.0).where(p12.notna()).clip(lower=0.001)
 
-    # Non-overlapping quarterly return legs
     r_q4 = f3 - 1.0                     # 0-3M (40% weight)
     r_q3 = (f6 / f3) - 1.0              # 3-6M (20% weight)
     r_q12 = (f12 / f6).pow(0.5) - 1.0   # 6-12M per-quarter geometric rate (40% total weight)
 
-    # Proportional weighting across available windows (avoids fillna(0) bias for young IPOs)
     w_q4 = r_q4.notna().astype(float) * 0.40
     w_q3 = r_q3.notna().astype(float) * 0.20
     w_q12 = r_q12.notna().astype(float) * 0.40
@@ -243,7 +456,6 @@ def get_nse_rs_rating_map():
         + r_q12.fillna(0.0) * w_q12
     )
 
-    # Require at least 3 months of trading history (r_q4 present)
     raw_score = (weighted_sum / total_w.where(total_w > 0)).where(r_q4.notna())
 
     rs_pct = raw_score.rank(pct=True, na_option="keep")
@@ -396,8 +608,7 @@ def load_symbol_changes_csv():
 def _get_canonical_taxonomy():
     """
     Builds cached canonical lookup tables strictly restricted to NSE's official taxonomy
-    from nse_stock_master.csv (+ REIT_CLASSIFICATION), excluding retired/shortened labels
-    (e.g., 'Metals' Sector, 'Chemicals' Industry, 'Chemicals - Speciality', 'Copper & Copper Products', 'Industrial Equipments').
+    from nse_stock_master.csv (+ REIT_CLASSIFICATION), excluding retired/shortened labels.
     """
     base_master = load_nse_master_csv()
 
@@ -475,19 +686,16 @@ def _canonicalize_entry(entry, canon=None):
     ind_key = _resolve_alias_key(_norm_label(ind), _INDUSTRY_ALIAS_KEYS, canon["ind_to_parent"])
     basic_key = _resolve_alias_key(_norm_label(basic), _BASIC_INDUSTRY_ALIAS_KEYS, canon["basic_to_full"])
 
-    # 1. Exact normalized (Industry, Basic Industry) match -> snap all 4 official tiers
     if ind_key and basic_key:
         hit = canon["pair_to_full"].get((ind_key, basic_key))
         if hit:
             return {"Macro": hit[0], "Sector": hit[1], "Industry": hit[2], "Basic Industry": hit[3]}
 
-    # 2. Exact normalized Basic Industry match -> snap all 4 official tiers
     if basic_key:
         hit = canon["basic_to_full"].get(basic_key)
         if hit:
             return {"Macro": hit[0], "Sector": hit[1], "Industry": hit[2], "Basic Industry": hit[3]}
 
-    # 3. Exact normalized Industry match -> snap Macro/Sector/Industry, then fuzzy-snap Basic Industry within Industry
     if ind_key:
         hit = canon["ind_to_parent"].get(ind_key)
         if hit:
@@ -503,7 +711,6 @@ def _canonicalize_entry(entry, canon=None):
                         c_basic = child_basics[close[0]]
             return {"Macro": c_macro, "Sector": c_sec, "Industry": c_ind, "Basic Industry": c_basic}
 
-    # 4. Exact/aliased/fuzzy Sector match -> snap Macro/Sector, then fuzzy-snap Industry & Basic Industry within Sector
     c_macro, c_sec = macro, sec
     if sec_key:
         hit = canon["sec_to_macro"].get(sec_key)
@@ -534,7 +741,6 @@ def _canonicalize_entry(entry, canon=None):
             if close_b:
                 c_basic = child_basics[close_b[0]]
 
-    # 5. High-confidence global fuzzy fallback for spelling/plural drift
     if basic_key and (not c_sec or c_sec not in canon["sec_to_ind_map"]):
         close_global_b = difflib.get_close_matches(basic_key, list(canon["basic_to_full"].keys()), n=1, cutoff=0.90)
         if close_global_b:
@@ -630,25 +836,20 @@ def _lookup_symbol_entry(raw_sym, merged_master, rename_map, norm_master, norm_r
     if not sym:
         return None
 
-    # 1. Local auto-classification for NSE REIT series (.RR)
     if sym.endswith(".RR"):
         return REIT_CLASSIFICATION
 
-    # 2. Direct exact hit
     if sym in merged_master:
         return merged_master[sym]
 
-    # 3. Exact rename hit
     renamed = rename_map.get(sym)
     if renamed and renamed in merged_master:
         return merged_master[renamed]
 
-    # 4. Normalized hit (e.g., M_M -> M&M, BAJAJ_AUTO -> BAJAJ-AUTO, GVT_D -> GVT&D)
     nsym = _norm_sym(sym)
     if nsym in norm_master:
         return norm_master[nsym]
 
-    # 5. Normalized rename hit
     renamed_norm = norm_rename.get(nsym)
     if renamed_norm:
         if renamed_norm in merged_master:
@@ -1184,7 +1385,7 @@ def fetch_screener_data(exchanges, min_mcap, vol_period_days, ma_columns_to_fetc
          "average_volume_60d_calc", "average_volume_90d_calc", "relative_volume_10d_calc",
          "ADR", "price_52_week_high", "price_52_week_low", "High.1M",
          "High.3M", "High.6M", "High.All", "exchange", "type",
-         "industry", "sector", "index", "ipo_offer_date", "offer_date", "recent_ipo_date",
+         "industry", "sector", "ipo_offer_date", "offer_date", "recent_ipo_date",
          "ipo_date", "listing_date", "Perf.W", "Perf.1M", "Perf.3M", "Perf.6M", "Perf.YTD", "Perf.Y"]
         + EPS_Q_ALIASES + SALES_Q_ALIASES
     )
@@ -1226,7 +1427,7 @@ def fetch_watchlist_enrichMENT(symbol_list):
 
     select_cols = (
         ["name", "close", "change", "ADR", "market_cap_basic", "exchange", "industry", "sector",
-         "index", "ipo_offer_date", "offer_date", "recent_ipo_date", "ipo_date", "listing_date",
+         "ipo_offer_date", "offer_date", "recent_ipo_date", "ipo_date", "listing_date",
          "Perf.W", "Perf.1M", "Perf.3M", "Perf.6M", "Perf.YTD", "Perf.Y"]
         + EPS_Q_ALIASES + SALES_Q_ALIASES
     )
