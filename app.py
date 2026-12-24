@@ -55,7 +55,7 @@ with col_load:
     if st.sidebar.button("⚡ Load", use_container_width=True, type="primary"):
         if selected_preset_name in st.session_state.filter_presets:
             p = st.session_state.filter_presets[selected_preset_name]
-            st.session_state["f_exchanges"] = p.get("exchanges", ["NSE"])
+            st.session_state["f_exchanges"] = ["NSE"]
             st.session_state["f_sectors"] = p.get("sectors", [])
             st.session_state["f_industries"] = p.get("industries", [])
             st.session_state["f_basic_industries"] = p.get("basic_industries", [])
@@ -118,7 +118,7 @@ with col_load:
 
 def _build_current_preset_payload():
     return {
-        "exchanges": st.session_state.get("f_exchanges", ["NSE"]),
+        "exchanges": ["NSE"],
         "sectors": st.session_state.get("f_sectors", []),
         "industries": st.session_state.get("f_industries", []),
         "basic_industries": st.session_state.get("f_basic_industries", []),
@@ -249,16 +249,12 @@ with c_nh2:
     )
 
 # ----------------------------------------------------
-# 1. EXCHANGE & UNIVERSE
+# 1. EXCHANGE & UNIVERSE (NSE LOCKED)
 # ----------------------------------------------------
 st.sidebar.markdown("---")
 st.sidebar.header("1. Exchange & Universe")
-st.sidebar.multiselect(
-    "Select Exchanges:",
-    options=["NSE", "BSE"],
-    default=st.session_state.get("f_exchanges", ["NSE"]),
-    key="f_exchanges",
-)
+st.session_state["f_exchanges"] = ["NSE"]
+st.sidebar.caption("🏛️ **Active Exchange:** NSE (Locked)")
 
 # ----------------------------------------------------
 # 1B. OFFICIAL NSE 3-TIER FILTERS & INDICES (DYNAMIC)
@@ -323,8 +319,11 @@ st.sidebar.multiselect(
     key="f_basic_industries",
 )
 
+if "f_indices" in st.session_state:
+    st.session_state["f_indices"] = [x for x in st.session_state["f_indices"] if x in EXHAUSTIVE_INDICES]
+
 st.sidebar.multiselect(
-    "Index Membership (45+ Available):",
+    f"NSE Index Membership ({len(EXHAUSTIVE_INDICES)} Available):",
     options=EXHAUSTIVE_INDICES,
     default=st.session_state.get("f_indices", []),
     key="f_indices",
