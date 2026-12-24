@@ -6,6 +6,7 @@ import streamlit as st
 from modules.config import parse_table_selection_multi
 from modules.data import (
     fetch_screener_data,
+    get_nse_rs_rating_map,
     get_nse_circuit_bands,
     coalesce_columns,
     add_clean_ipo_date_col,
@@ -83,6 +84,9 @@ def render_screener_tab():
     effective_min_mcap = min_mcap_cr if en_mcap else 0
 
     with st.spinner("⚡ Scanning NSE Equities & Applying Active Filters..."):
+        rs_map = get_nse_rs_rating_map()
+        st.session_state.rs_rating_map = rs_map
+
         results_df = fetch_screener_data(
             exchange_choice, effective_min_mcap, vol_period_days, ma_cols_to_fetch, max_results
         )
@@ -90,16 +94,8 @@ def render_screener_tab():
 
         if not results_df.empty:
             results_df = results_df[results_df["exchange"] == "NSE"].copy()
-            p_3m = pd.to_numeric(results_df.get("Perf.3M"), errors="coerce").fillna(0)
-            p_6m = pd.to_numeric(results_df.get("Perf.6M"), errors="coerce").fillna(0)
-            p_1y = pd.to_numeric(results_df.get("Perf.Y"), errors="coerce").fillna(0)
-
-            results_df["_ibd_raw_score"] = (2 * p_3m) + p_6m + p_1y
-            rs_pct = results_df["_ibd_raw_score"].rank(pct=True, na_option="keep")
-            results_df["RS Rating"] = ((rs_pct * 98 + 1).round().fillna(1).astype(int))
-
-            st.session_state.rs_rating_map = dict(
-                zip(results_df["name"].str.upper(), results_df["RS Rating"])
+            results_df["RS Rating"] = (
+                results_df["name"].astype(str).str.upper().map(rs_map).astype("Int64")
             )
 
     if results_df.empty:
@@ -165,7 +161,7 @@ def render_screener_tab():
                 df = df[df["Sales Q YoY %"] >= min_sales_q]
 
         if en_rs_rating and "RS Rating" in df.columns:
-            df = df[df["RS Rating"] >= min_rs_rating]
+            df = df[pd.to_numeric(df["RS Rating"], errors="coerce") >= min_rs_rating]
 
         df = add_clean_ipo_date_col(df)
 
@@ -819,7 +815,7 @@ def render_screener_tab():
             df_display["S.No."] = df_display.apply(lambda r: f"{r['S.No._num']} {r['WL_Dots']}".strip() if r["WL_Dots"] else str(r["S.No._num"]), axis=1)
 
             st.subheader(results_heading)
-            st.caption("💡 **RS Rating:** IBD-Style 1-99 Percentile Score calculated across the full NSE equity universe before filters.")
+            st.caption("💡 **RS Rating:** Full-NSE 1–99 Percentile (de-overlapped IBD 40/20/20/20 quarterly weighting across all active NSE stocks, independent of sidebar filters).")
 
             table_ev_scan = st.dataframe(
                 df_display[table_columns], use_container_width=True, hide_index=True, on_select="rerun",
