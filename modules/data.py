@@ -336,7 +336,6 @@ def get_nse_index_constituents(index_name):
     if not raw_syms:
         return set(), 0, "failed"
 
-    # Expand with normalized keys + symbol renames (old <-> new) so matches never drop
     rename_map = load_symbol_changes_csv()
     reverse_rename = {}
     for old_s, new_s in rename_map.items():
@@ -1587,29 +1586,21 @@ def _flatten_yf_df(df):
     out = out[keep].dropna(subset=["Close"])
     if out.index.tz is not None:
         out.index = out.index.tz_localize(None)
+    out = out[~out.index.duplicated(keep="last")].sort_index()
     return out
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def fetch_stock_chart_data(symbol, period="2y", interval="1d", benchmark_ticker="^CRSLDX"):
+def fetch_stock_chart_data(symbol, period="5y", interval="1d", benchmark_ticker="^CRSLDX"):
     """
-    Fetches OHLCV for the stock + benchmark + earnings dates via Yahoo Finance.
-    Always pulls enough lead-in history so 200 SMA & 52W RS Highs compute cleanly.
+    Fetches multi-year OHLCV (5Y Daily / 10Y Weekly) for the stock + benchmark + earnings dates
+    so TradingView Lightweight Charts allows seamless historical drag-panning & zooming.
     """
     official_sym = resolve_official_nse_symbol(symbol)
     yf_sym = f"{official_sym}.NS"
 
-    fetch_period_map = {
-        "3M": "2y",
-        "6M": "2y",
-        "1Y": "2y",
-        "2Y": "3y",
-        "3Y": "5y",
-        "5Y": "10y",
-    }
-    dl_period = fetch_period_map.get(period, "2y")
-    if interval == "1wk" and dl_period in ("2y", "3y"):
-        dl_period = "5y"
+    # Always pull full multi-year buffer for smooth horizontal panning
+    dl_period = "10y" if interval == "1wk" else ("10y" if period == "5Y" else "5y")
 
     df_stock = pd.DataFrame()
     for candidate in dict.fromkeys([yf_sym, f"{_norm_sym(symbol)}.NS"]):
@@ -1633,7 +1624,7 @@ def fetch_stock_chart_data(symbol, period="2y", interval="1d", benchmark_ticker=
     earnings_dates = []
     try:
         tk = yf.Ticker(yf_sym)
-        ed = tk.get_earnings_dates(limit=12)
+        ed = tk.get_earnings_dates(limit=16)
         if ed is not None and not ed.empty:
             idx = ed.index
             if idx.tz is not None:
@@ -1702,6 +1693,37 @@ def _fmt_period_short(p_str):
     return str(p_str).strip()
 
 
+def _format_share_count(shares):
+    if not shares or pd.isna(shares) or shares <= 0:
+        return "N/A"
+    shares = float(shares)
+    if shares >= 1e7:
+        return f"{shares / 1e7:.2f} Cr sh"
+    if shares >= 1e6:
+        return f"{shares / 1e6:.2f}M sh"
+    return f"{shares:,.0f} sh"
+
+
+def _parse_numeric_str(text):
+    if not text:
+        return None
+    m = re.search(r"-?\d[\d,]*(?:\.\d+)?", str(text))
+    if not m:
+        return None
+    try:
+        return float(m.group(0).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _clean_screener_prose(text):
+    """Strips Screener footnote brackets like [1], [2] and normalizes whitespace."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"\[\s*\d+\s*\]", "", str(text))
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def _extract_yf_bs_yoy_map(bs_df, lag):
     """Computes Inventory YoY% and Receivables YoY% keyed by 'Mon-YY' from a yfinance balance sheet."""
     inv_map, rec_map = {}, {}
@@ -1732,43 +1754,147 @@ def _extract_yf_bs_yoy_map(bs_df, lag):
     return inv_map, rec_map
 
 
+def _parse_screener_growth_matrix(soup):
+    """Parses Screener.in's 4 Compounded Growth / ROE ranges tables into a compact DataFrame."""
+    tables = soup.select("table.ranges-table")
+    if not tables:
+        return pd.DataFrame()
+
+    rows = []
+    for tbl in tables:
+        th = tbl.find("th")
+        if not th:
+            continue
+        title = th.get_text(" ", strip=True)
+        entry = {"Metric": title}
+        for tr in tbl.find_all("tr")[1:]:
+            tds = tr.find_all("td")
+            if len(tds) >= 2:
+                k = tds[0].get_text(" ", strip=True).rstrip(":")
+                v = tds[1].get_text(" ", strip=True)
+                if "10" in k:
+                    entry["10Y"] = v
+                elif "5" in k:
+                    entry["5Y"] = v
+                elif "3" in k:
+                    entry["3Y"] = v
+                else:
+                    entry["TTM / 1Y"] = v
+        if len(entry) > 1:
+            rows.append(entry)
+
+    if not rows:
+        return pd.DataFrame()
+    df_m = pd.DataFrame(rows)
+    cols = [c for c in ["Metric", "10Y", "5Y", "3Y", "TTM / 1Y"] if c in df_m.columns]
+    return df_m[cols].fillna("—")
+
+
+def _parse_screener_documents(soup):
+    """Extracts direct clickable Annual Report and Concall (PPT / Transcript) links from Screener #documents."""
+    docs = {"annual_reports": [], "concalls": []}
+    doc_sec = soup.find(id="documents")
+    if not doc_sec:
+        return docs
+
+    def _abs_url(href):
+        if not href:
+            return ""
+        href = href.strip()
+        if href.startswith("/"):
+            return f"https://www.screener.in{href}"
+        return href
+
+    # Annual Reports
+    ar_container = doc_sec.select_one(".annual-reports")
+    if ar_container:
+        for a in ar_container.find_all("a", href=True)[:4]:
+            label = re.sub(r"\s+", " ", a.get_text(" ", strip=True))
+            url = _abs_url(a["href"])
+            if label and url.startswith("http"):
+                docs["annual_reports"].append((label, url))
+
+    # Concalls (Transcripts & PPTs)
+    cc_container = doc_sec.select_one(".concalls")
+    if cc_container:
+        for li in cc_container.find_all("li")[:5]:
+            date_el = li.find("div", class_="nowrap")
+            period_txt = date_el.get_text(" ", strip=True) if date_el else ""
+            links = []
+            for a in li.find_all("a", href=True):
+                ltxt = a.get_text(" ", strip=True)
+                lurl = _abs_url(a["href"])
+                if ltxt.lower() in ("transcript", "ppt", "notes", "rec") and lurl.startswith("http"):
+                    links.append((ltxt, lurl))
+            if period_txt and links:
+                docs["concalls"].append((period_txt, links))
+
+    return docs
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_stock_company_and_fundamentals(symbol):
     """
-    Combines Screener.in (Quarterly P&L, Annual P&L, Ratios, Shareholding, About)
-    with Yahoo Finance (Business Summary, Free Float, Inventory/Receivables YoY%).
+    Combines TradingView (reliable Free Float), Screener.in (Quarterly & Annual P&L with exact
+    2-decimal EBIT Margin %, Key Ratios, Shareholding, About, Key Points, Pros & Cons, Compounded
+    Growth Matrix, Annual Reports & Concalls), and Yahoo Finance (Business Summary & Balance Sheet YoY%).
     """
     official_sym = resolve_official_nse_symbol(symbol)
     yf_sym = f"{official_sym}.NS"
+    tv_ticker = _to_tv_nse_ticker(official_sym)
 
     result = {
         "company_name": official_sym,
         "about": "",
+        "key_points": [],
+        "pros": [],
+        "cons": [],
         "website": "",
         "free_float_str": "N/A",
+        "opm_basis": "OPM %",
         "ratios": {},
+        "growth_matrix_df": pd.DataFrame(),
+        "documents": {"annual_reports": [], "concalls": []},
         "quarterly_df": pd.DataFrame(),
         "annual_df": pd.DataFrame(),
         "shareholding_df": pd.DataFrame(),
     }
 
-    # 1. Yahoo Finance info + balance sheets (Company Info, Free Float, Inv/Rec YoY%)
+    # 1. TradingView quick metadata (Free Float & Official Name — reliable on Cloud)
+    try:
+        df_tv_meta = fetch_tv_scanner(
+            columns=["description", "float_shares_outstanding", "total_shares_outstanding_fundamental"],
+            tickers=[tv_ticker],
+            limit=5,
+            market="india",
+        )
+        if not df_tv_meta.empty:
+            row_tv = df_tv_meta.iloc[0]
+            desc = str(row_tv.get("description") or "").strip()
+            if desc:
+                result["company_name"] = desc
+            fl_tv = pd.to_numeric(row_tv.get("float_shares_outstanding"), errors="coerce")
+            if pd.notna(fl_tv) and fl_tv > 0:
+                result["free_float_str"] = _format_share_count(fl_tv)
+    except Exception:
+        pass
+
+    # 2. Yahoo Finance info + balance sheets (Long Business Summary, Inv/Rec YoY%, Free Float backup)
     inv_q_map, rec_q_map, inv_a_map, rec_a_map = {}, {}, {}, {}
     try:
         tk = yf.Ticker(yf_sym)
         info = tk.info or {}
-        result["company_name"] = info.get("longName") or info.get("shortName") or official_sym
-        result["about"] = (info.get("longBusinessSummary") or "").strip()
+        if result["company_name"] == official_sym:
+            result["company_name"] = info.get("longName") or info.get("shortName") or official_sym
+        yf_summary = (info.get("longBusinessSummary") or "").strip()
+        if yf_summary:
+            result["about"] = yf_summary
         result["website"] = info.get("website") or ""
 
-        float_sh = info.get("floatShares")
-        if float_sh and float_sh > 0:
-            if float_sh >= 1e9:
-                result["free_float_str"] = f"{float_sh / 1e9:.2f}B"
-            elif float_sh >= 1e7:
-                result["free_float_str"] = f"{float_sh / 1e7:.2f} Cr"
-            else:
-                result["free_float_str"] = f"{float_sh / 1e6:.2f}M"
+        if result["free_float_str"] == "N/A":
+            float_sh = info.get("floatShares")
+            if float_sh and float_sh > 0:
+                result["free_float_str"] = _format_share_count(float_sh)
 
         try:
             inv_a_map, rec_a_map = _extract_yf_bs_yoy_map(tk.balance_sheet, lag=1)
@@ -1781,7 +1907,7 @@ def fetch_stock_company_and_fundamentals(symbol):
     except Exception:
         pass
 
-    # 2. Screener.in HTML (Consolidated first for full group numbers, standalone fallback)
+    # 3. Screener.in HTML (Consolidated first, standalone fallback)
     session = _make_screener_session()
     encoded_sym = quote(official_sym, safe="&-")
     soup = None
@@ -1794,11 +1920,44 @@ def fetch_stock_company_and_fundamentals(symbol):
                 break
 
     if soup:
-        if not result["about"]:
-            about_div = soup.select_one(".company-profile .about p") or soup.select_one(".about p")
-            if about_div:
-                result["about"] = about_div.get_text(" ", strip=True)
+        # Company About & Key Points (Commentary)
+        about_div = soup.select_one(".company-profile .about p") or soup.select_one(".about p")
+        sc_about = _clean_screener_prose(about_div.get_text(" ", strip=True)) if about_div else ""
+        if not result["about"] and sc_about:
+            result["about"] = sc_about
 
+        comm_div = soup.select_one(".company-profile .commentary")
+        if comm_div:
+            raw_pts = []
+            for el in comm_div.find_all(["p", "li"]):
+                pt = _clean_screener_prose(el.get_text(" ", strip=True))
+                if pt and len(pt) > 15 and pt not in raw_pts:
+                    raw_pts.append(pt)
+            if not raw_pts:
+                pt = _clean_screener_prose(comm_div.get_text(" ", strip=True))
+                if pt:
+                    raw_pts.append(pt)
+            result["key_points"] = raw_pts[:6]
+
+        # Official Company Website fallback from Screener links
+        if not result["website"]:
+            for a in soup.select(".company-links a[href]"):
+                href = a.get("href", "").strip()
+                if href.startswith("http") and "bseindia" not in href and "nseindia" not in href:
+                    result["website"] = href
+                    break
+
+        # Pros & Cons
+        result["pros"] = [_clean_screener_prose(li.get_text(" ", strip=True)) for li in soup.select("#analysis .pros li")]
+        result["cons"] = [_clean_screener_prose(li.get_text(" ", strip=True)) for li in soup.select("#analysis .cons li")]
+
+        # Compounded Growth & ROE Matrix
+        result["growth_matrix_df"] = _parse_screener_growth_matrix(soup)
+
+        # Annual Reports & Concalls
+        result["documents"] = _parse_screener_documents(soup)
+
+        # Top Ratios
         top_ratios = soup.find(id="top-ratios")
         if top_ratios:
             for li in top_ratios.find_all("li"):
@@ -1812,8 +1971,11 @@ def fetch_stock_company_and_fundamentals(symbol):
 
         # Quarterly Fundamentals Table (last 6 quarters)
         q_periods, q_rows = _parse_screener_data_table(soup.find(id="quarters"))
+        used_ebit = False
         if q_periods:
             sales_q = _pick_row(q_rows, ["sales", "revenue"])
+            op_q = _pick_row(q_rows, ["operating profit"])
+            dep_q = _pick_row(q_rows, ["depreciation"])
             opm_q = _pick_row(q_rows, ["opm %", "financing margin %"])
             np_q = _pick_row(q_rows, ["net profit"])
             eps_q = _pick_row(q_rows, ["eps in rs"])
@@ -1830,7 +1992,15 @@ def fetch_stock_company_and_fundamentals(symbol):
                 e_prev_y = eps_q[i - 4] if i >= 4 and (i - 4) < len(eps_q) else None
                 e_prev_q = eps_q[i - 1] if i >= 1 and (i - 1) < len(eps_q) else None
 
-                opm_val = opm_q[i] if i < len(opm_q) else None
+                op_val = op_q[i] if i < len(op_q) else None
+                dep_val = dep_q[i] if i < len(dep_q) else None
+                # Exact 2-decimal EBIT margin when Operating Profit & Depreciation are present
+                if op_val is not None and dep_val is not None and s_curr and s_curr != 0:
+                    opm_val = round(((op_val - dep_val) / s_curr) * 100.0, 2)
+                    used_ebit = True
+                else:
+                    opm_val = opm_q[i] if i < len(opm_q) else None
+
                 np_val = np_q[i] if i < len(np_q) else None
                 npm_val = round((np_val / s_curr) * 100.0, 2) if (np_val is not None and s_curr and s_curr != 0) else None
 
@@ -1847,10 +2017,15 @@ def fetch_stock_company_and_fundamentals(symbol):
                 })
             result["quarterly_df"] = pd.DataFrame(q_records)
 
+        if used_ebit:
+            result["opm_basis"] = "EBIT %"
+
         # Annual Fundamentals Table (last 5 fiscal years)
         a_periods, a_rows = _parse_screener_data_table(soup.find(id="profit-loss"))
         if a_periods:
             sales_a = _pick_row(a_rows, ["sales", "revenue"])
+            op_a = _pick_row(a_rows, ["operating profit"])
+            dep_a = _pick_row(a_rows, ["depreciation"])
             opm_a = _pick_row(a_rows, ["opm %", "financing margin %"])
             np_a = _pick_row(a_rows, ["net profit"])
             eps_a = _pick_row(a_rows, ["eps in rs"])
@@ -1865,7 +2040,13 @@ def fetch_stock_company_and_fundamentals(symbol):
                 e_curr = eps_a[i] if i < len(eps_a) else None
                 e_prev = eps_a[i - 1] if i >= 1 and (i - 1) < len(eps_a) else None
 
-                opm_val = opm_a[i] if i < len(opm_a) else None
+                op_val = op_a[i] if i < len(op_a) else None
+                dep_val = dep_a[i] if i < len(dep_a) else None
+                if op_val is not None and dep_val is not None and s_curr and s_curr != 0:
+                    opm_val = round(((op_val - dep_val) / s_curr) * 100.0, 2)
+                else:
+                    opm_val = opm_a[i] if i < len(opm_a) else None
+
                 np_val = np_a[i] if i < len(np_a) else None
                 npm_val = round((np_val / s_curr) * 100.0, 2) if (np_val is not None and s_curr and s_curr != 0) else None
 
@@ -1881,6 +2062,7 @@ def fetch_stock_company_and_fundamentals(symbol):
             result["annual_df"] = pd.DataFrame(a_records)
 
         # Institutional Shareholding Pattern (last 4 quarters)
+        latest_promoter_pct = None
         sh_periods, sh_rows = _parse_screener_data_table(soup.find(id="shareholding"))
         if sh_periods and sh_rows:
             last_p = sh_periods[-4:]
@@ -1893,6 +2075,8 @@ def fetch_stock_company_and_fundamentals(symbol):
             ]:
                 vals = _pick_row(sh_rows, [label_key])
                 if vals:
+                    if label_key == "promoters" and vals[-1] is not None:
+                        latest_promoter_pct = vals[-1]
                     row_d = {"Holder": disp_name}
                     for p_lbl, v in zip(last_p, vals[-len(last_p):]):
                         row_d[_fmt_period_short(p_lbl)] = f"{v:.2f}%" if v is not None else "—"
@@ -1900,13 +2084,23 @@ def fetch_stock_company_and_fundamentals(symbol):
             if sh_data:
                 result["shareholding_df"] = pd.DataFrame(sh_data)
 
+        # Guaranteed Free Float fallback via Screener Market Cap / Price × (1 - Promoter%)
+        if result["free_float_str"] == "N/A":
+            mcap_cr = _parse_numeric_str(result["ratios"].get("Market Cap"))
+            curr_p = _parse_numeric_str(result["ratios"].get("Current Price"))
+            if mcap_cr and curr_p and curr_p > 0:
+                total_shares = (mcap_cr * 1e7) / curr_p
+                non_prom_frac = max(0.05, 1.0 - (latest_promoter_pct / 100.0)) if latest_promoter_pct is not None else 1.0
+                result["free_float_str"] = _format_share_count(total_shares * non_prom_frac)
+
     return result
 
 
-def fetch_peer_group_table(symbol, peer_level="Basic Industry", vol_period_days=60):
+def fetch_peer_group_table(symbol, peer_level="Basic Industry", vol_period_days=60, rank_by="Composite"):
     """
     Fetches full Screener-equivalent live metrics for every NSE stock in the same
-    Basic Industry / Industry / Sector, computes Peer Rank by RS Rating,
+    Basic Industry / Industry / Sector, computes Composite Peer Score (1-99) and Peer Rank
+    based on `rank_by` ('Composite', 'RS Rating', 'EPS Growth', 'Market Cap'),
     and pins the searched stock to Row 1.
     Returns (peer_df, target_classification_dict, group_name, target_rank, total_peers).
     """
@@ -1991,10 +2185,50 @@ def fetch_peer_group_table(symbol, peer_level="Basic Industry", vol_period_days=
     ]:
         df[disp_c] = pd.to_numeric(df[tv_c], errors="coerce").round(2) if tv_c in df.columns else None
 
-    # Rank peer group by RS Rating desc, tie-broken by Market Cap desc
+    # Composite Peer Strength Score (1-99): RS 45% + EPS 15% + Sales 15% + 1M/3M Momentum 15% + Market Cap 10%
+    rs_p = pd.to_numeric(df["RS Rating"], errors="coerce").rank(pct=True)
+    eps_p = pd.to_numeric(df["EPS Q YoY %"], errors="coerce").rank(pct=True)
+    sales_p = pd.to_numeric(df["Sales Q YoY %"], errors="coerce").rank(pct=True)
+    mom_raw = pd.concat([
+        pd.to_numeric(df["Perf % 1M"], errors="coerce"),
+        pd.to_numeric(df["Perf % 3M"], errors="coerce"),
+    ], axis=1).mean(axis=1)
+    mom_p = mom_raw.rank(pct=True)
+    mcap_p = pd.to_numeric(df["Market Cap (₹ Cr)"], errors="coerce").rank(pct=True)
+
+    comp_pairs = [
+        (rs_p, 0.45),
+        (eps_p, 0.15),
+        (sales_p, 0.15),
+        (mom_p, 0.15),
+        (mcap_p, 0.10),
+    ]
+    w_sum = pd.Series(0.0, index=df.index)
+    v_sum = pd.Series(0.0, index=df.index)
+    for ser, w in comp_pairs:
+        valid = ser.notna()
+        v_sum = v_sum + ser.fillna(0.0) * w
+        w_sum = w_sum + valid.astype(float) * w
+
+    comp_raw = (v_sum / w_sum.where(w_sum > 0)).fillna(0.0)
+    df["Peer Score"] = ((comp_raw.rank(pct=True) * 98.0) + 1.0).round().clip(1, 99).astype("Int64")
+
+    # Sort peer group by chosen ranking lens
+    df["_comp_sort"] = df["Peer Score"].fillna(-1).astype(float)
     df["_rs_sort"] = df["RS Rating"].fillna(-1).astype(float)
+    df["_eps_sort"] = pd.to_numeric(df["EPS Q YoY %"], errors="coerce").fillna(-1e9)
     df["_mcap_sort"] = df["Market Cap (₹ Cr)"].fillna(-1).astype(float)
-    df = df.sort_values(by=["_rs_sort", "_mcap_sort"], ascending=[False, False]).reset_index(drop=True)
+
+    if rank_by == "RS Rating":
+        sort_cols = ["_rs_sort", "_comp_sort", "_mcap_sort"]
+    elif rank_by == "EPS Growth":
+        sort_cols = ["_eps_sort", "_rs_sort", "_mcap_sort"]
+    elif rank_by == "Market Cap":
+        sort_cols = ["_mcap_sort", "_rs_sort"]
+    else:
+        sort_cols = ["_comp_sort", "_rs_sort", "_mcap_sort"]
+
+    df = df.sort_values(by=sort_cols, ascending=[False] * len(sort_cols)).reset_index(drop=True)
     df["Peer Rank"] = range(1, len(df) + 1)
 
     target_norm = _norm_sym(symbol)
@@ -2002,7 +2236,7 @@ def fetch_peer_group_table(symbol, peer_level="Basic Industry", vol_period_days=
     target_rank = int(target_match.iloc[0]["Peer Rank"]) if not target_match.empty else None
     total_peers = len(df)
 
-    # Pin searched stock to Row 1 while preserving true Peer Rank
+    # Pin searched stock to Row 1 while preserving its true Peer Rank
     df["_is_target"] = df["_norm_name"] == target_norm
     df = df.sort_values(by=["_is_target", "Peer Rank"], ascending=[False, True]).reset_index(drop=True)
 
