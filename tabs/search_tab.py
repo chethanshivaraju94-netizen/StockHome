@@ -112,17 +112,14 @@ def _render_lightweight_chart(
     cfg,
     rs_rating=None,
     interval_override=None,
-    height=570,
+    height=590,
     chart_uid="main",
 ):
     """
     Renders a native interactive TradingView Lightweight Charts v5.2.0 widget with:
-      - Smooth drag-panning, mouse-wheel zoom, pinch-zoom & dynamic auto-scaling Y-axis
-      - Full multi-year history loaded with client-side range buttons (3M, 6M, 1Y, 2Y, All, Fit)
-      - Candles / authentic HLC Bars (openVisible=false) / OHLC Bars / Line
-      - 4 configurable MAs, Anchored VWAP (from Swing High), RS Line + 52W RS New High dots
-      - Volume pane with Pocket Pivot highlights + 30D Vol MA + Earnings 'E' markers
-      - Live crosshair OHLCV / MA / Volume HUD
+      - Per-pane price scales (Logarithmic/Linear on Pane 0 Price ONLY; strict Linear on RS & Volume panes)
+      - Proper v5 setStretchFactor pane proportions (Price / RS / Volume)
+      - 5 configurable MAs (EMA 10, EMA 21, SMA 50, SMA 200, SMA 150), AVWAP, RS New High dots, Pocket Pivots, Earnings
     """
     if df_full is None or df_full.empty:
         st.warning("Chart OHLCV data is currently unavailable on Yahoo Finance for this symbol.")
@@ -138,9 +135,9 @@ def _render_lightweight_chart(
         st.warning("Chart OHLCV data is empty for this symbol.")
         return
 
-    # 1. Moving Averages on full history
+    # 1. Moving Averages on full history (5 configurable slots)
     ma_configs = []
-    for i in range(1, 5):
+    for i in range(1, 6):
         if cfg.get(f"ma{i}_en", False):
             m_len = max(2, int(cfg.get(f"ma{i}_len", 50)))
             m_type = cfg.get(f"ma{i}_type", "SMA")
@@ -174,12 +171,12 @@ def _render_lightweight_chart(
         and not df_bench.empty
     )
     if show_rs:
-        bench_c = df_bench["Close"].reindex(df.index).ffill()
+        bench_c = df_bench["Close"].reindex(df.index, method="ffill").bfill()
         df["_rs_line"] = (df["Close"] / bench_c) * 100.0
         rs_lb = 52 if is_weekly else 252
         df["_rs_new_hi"] = df["_rs_line"] >= df["_rs_line"].rolling(rs_lb, min_periods=20).max()
 
-    # 4. Initial visible window bar count (based on Date Range setting)
+    # 4. Initial visible window bar count
     bars_per_range = (
         {"3M": 13, "6M": 26, "1Y": 52, "2Y": 104, "3Y": 156, "5Y": 260}
         if is_weekly
@@ -500,6 +497,7 @@ def _render_lightweight_chart(
             const grid = P.isLight ? "#F1F5F9" : "#1E222D";
             const border = P.isLight ? "#CBD5E1" : "#2B2F3E";
 
+            // Keep top-level default rightPriceScale strictly Normal (Linear) so Volume & RS never inherit Log mode
             const chart = LightweightCharts.createChart(container, {{
               width: container.clientWidth || 900,
               height: P.height - 2,
@@ -508,6 +506,11 @@ def _render_lightweight_chart(
                 textColor: fg,
                 fontSize: 11,
                 attributionLogo: true,
+                panes: {{
+                  separatorColor: border,
+                  separatorHoverColor: "#2563EB",
+                  enableResize: true,
+                }},
               }},
               grid: {{
                 vertLines: {{ color: grid }},
@@ -518,9 +521,8 @@ def _render_lightweight_chart(
               }},
               rightPriceScale: {{
                 borderColor: border,
-                mode: P.isLog ? LightweightCharts.PriceScaleMode.Logarithmic : LightweightCharts.PriceScaleMode.Normal,
+                mode: LightweightCharts.PriceScaleMode.Normal,
                 autoScale: true,
-                scaleMargins: {{ top: 0.12, bottom: 0.08 }},
               }},
               timeScale: {{
                 borderColor: border,
@@ -591,7 +593,7 @@ def _render_lightweight_chart(
               }} catch (e) {{}}
             }}
 
-            // Moving Averages on Pane 0
+            // Moving Averages on Pane 0 (up to 5 MAs)
             for (const m of P.maSeries) {{
               if (!m.data || m.data.length === 0) continue;
               const s = chart.addSeries(LightweightCharts.LineSeries, {{
@@ -619,12 +621,13 @@ def _render_lightweight_chart(
 
             // Pane 1 (optional): Relative Strength Line + 52W RS New High Dots
             let volPaneIdx = 1;
+            let rsSeries = null;
             if (P.showRS && P.rsData.length > 0) {{
-              const rsSeries = chart.addSeries(LightweightCharts.LineSeries, {{
+              rsSeries = chart.addSeries(LightweightCharts.LineSeries, {{
                 color: "#2563EB",
                 lineWidth: 1.8,
                 priceLineVisible: false,
-                lastValueVisible: false,
+                lastValueVisible: true,
               }}, 1);
               rsSeries.setData(P.rsData);
 
@@ -652,6 +655,7 @@ def _render_lightweight_chart(
               volSeries.setData(P.volData.map(d => ({{ time: d.time, value: d.value }})));
             }} else {{
               volSeries = chart.addSeries(LightweightCharts.HistogramSeries, {{
+                base: 0,
                 priceFormat: {{ type: "volume" }},
                 priceLineVisible: false,
               }}, volPaneIdx);
@@ -670,17 +674,37 @@ def _render_lightweight_chart(
               vmaSeries.setData(P.volMaData);
             }}
 
-            // Proportionally size panes (Price / RS / Volume)
+            // Apply independent per-pane PriceScaleMode (Logarithmic ONLY on Pane 0; Linear on RS & Volume)
+            try {{
+              chart.priceScale("right", 0).applyOptions({{
+                mode: P.isLog ? LightweightCharts.PriceScaleMode.Logarithmic : LightweightCharts.PriceScaleMode.Normal,
+                autoScale: true,
+                scaleMargins: {{ top: 0.12, bottom: 0.08 }},
+              }});
+              if (P.showRS && rsSeries) {{
+                chart.priceScale("right", 1).applyOptions({{
+                  mode: LightweightCharts.PriceScaleMode.Normal,
+                  autoScale: true,
+                  scaleMargins: {{ top: 0.14, bottom: 0.14 }},
+                }});
+              }}
+              chart.priceScale("right", volPaneIdx).applyOptions({{
+                mode: LightweightCharts.PriceScaleMode.Normal,
+                autoScale: true,
+                scaleMargins: {{ top: 0.14, bottom: 0.0 }},
+              }});
+            }} catch (e) {{}}
+
+            // Proportionally size panes using LWC v5 setStretchFactor
             try {{
               const panes = chart.panes();
-              const totalH = P.height - 28;
               if (P.showRS && panes.length >= 3) {{
-                panes[0].setHeight(Math.round(totalH * 0.60));
-                panes[1].setHeight(Math.round(totalH * 0.19));
-                panes[2].setHeight(Math.round(totalH * 0.21));
+                panes[0].setStretchFactor(0.60);
+                panes[1].setStretchFactor(0.20);
+                panes[2].setStretchFactor(0.20);
               }} else if (!P.showRS && panes.length >= 2) {{
-                panes[0].setHeight(Math.round(totalH * 0.76));
-                panes[1].setHeight(Math.round(totalH * 0.24));
+                panes[0].setStretchFactor(0.76);
+                panes[1].setStretchFactor(0.24);
               }}
             }} catch (e) {{}}
 
@@ -775,9 +799,9 @@ def _show_chart_settings_dialog():
         date_range = st.selectbox("Initial Date Range:", ranges, index=ranges.index(cfg.get("date_range", "1Y")))
         multi_tf = st.checkbox("Multi Timeframe Charts (1 × 2 Daily + Weekly)", value=bool(cfg.get("multi_timeframe", False)))
 
-    st.markdown("##### Moving Averages")
+    st.markdown("##### Moving Averages (5 Slots)")
     ma_updates = {}
-    for i in range(1, 5):
+    for i in range(1, 6):
         mc1, mc2, mc3, mc4 = st.columns([0.55, 1.1, 1.1, 0.75])
         with mc1:
             ma_updates[f"ma{i}_en"] = st.checkbox(f"MA{i}", value=bool(cfg.get(f"ma{i}_en", True)), key=f"cs_ma{i}_en")
@@ -785,9 +809,11 @@ def _show_chart_settings_dialog():
             curr_t = cfg.get(f"ma{i}_type", "SMA")
             ma_updates[f"ma{i}_type"] = st.selectbox("Type", ["EMA", "SMA"], index=0 if curr_t == "EMA" else 1, key=f"cs_ma{i}_type", label_visibility="collapsed")
         with mc3:
-            ma_updates[f"ma{i}_len"] = st.number_input("Len", min_value=2, max_value=400, value=int(cfg.get(f"ma{i}_len", 50)), step=1, key=f"cs_ma{i}_len", label_visibility="collapsed")
+            default_len = 150 if i == 5 else 50
+            ma_updates[f"ma{i}_len"] = st.number_input("Len", min_value=2, max_value=400, value=int(cfg.get(f"ma{i}_len", default_len)), step=1, key=f"cs_ma{i}_len", label_visibility="collapsed")
         with mc4:
-            ma_updates[f"ma{i}_color"] = st.color_picker("Color", value=cfg.get(f"ma{i}_color", "#2563EB"), key=f"cs_ma{i}_color", label_visibility="collapsed")
+            default_col = "#8E24AA" if i == 5 else "#2563EB"
+            ma_updates[f"ma{i}_color"] = st.color_picker("Color", value=cfg.get(f"ma{i}_color", default_col), key=f"cs_ma{i}_color", label_visibility="collapsed")
 
     st.markdown("##### Scale, Style & Custom Indicators")
     s1, s2 = st.columns(2)
@@ -990,12 +1016,12 @@ def render_search_tab():
         with ch_l:
             _render_lightweight_chart(
                 official_sym, df_daily, df_bench_d, earnings_dates, cfg,
-                rs_rating=stock_rs, interval_override="1 Day", height=540, chart_uid=f"{uid_base}_d"
+                rs_rating=stock_rs, interval_override="1 Day", height=560, chart_uid=f"{uid_base}_d"
             )
         with ch_r:
             _render_lightweight_chart(
                 official_sym, df_weekly, df_bench_w, earnings_dates, cfg,
-                rs_rating=stock_rs, interval_override="1 Week", height=540, chart_uid=f"{uid_base}_w"
+                rs_rating=stock_rs, interval_override="1 Week", height=560, chart_uid=f"{uid_base}_w"
             )
     else:
         if cfg.get("interval", "1 Day") == "1 Week":
@@ -1007,10 +1033,10 @@ def render_search_tab():
 
         _render_lightweight_chart(
             official_sym, df_plot, df_b_plot, earnings_dates, cfg,
-            rs_rating=stock_rs, height=580, chart_uid=f"{uid_base}_m"
+            rs_rating=stock_rs, height=600, chart_uid=f"{uid_base}_m"
         )
 
-    st.caption("🖱️ **Chart Controls:** Drag to pan across multi-year history · Scroll wheel to zoom · Drag price axis to scale · Click **3M / 6M / 1Y / 2Y / All / Reset** to snap timeframe.")
+    st.caption("🖱️ **Chart Controls:** Drag to pan across multi-year history · Scroll wheel to zoom · Drag pane borders to resize · Click **3M / 6M / 1Y / 2Y / All / Reset** to snap timeframe.")
     st.markdown("---")
 
     # ==========================================
@@ -1051,7 +1077,6 @@ def render_search_tab():
             else:
                 st.info("Shareholding trend table unavailable on Screener.in for this ticker.")
 
-        # Key Ratios Strip
         ratios = fund_data.get("ratios", {})
         if ratios:
             st.write("")
@@ -1229,7 +1254,6 @@ def render_search_tab():
             f"{'🖱️ Click any peer row to open it immediately above.' if peer_click_mode.startswith('🖱️') else '☑️ Check rows to bulk-add to Watchlist or copy to TradingView.'}"
         )
 
-        # Enrich with Watchlist dots, Circuit badges & Fundamental verdicts
         df_p = peer_df.copy()
         wl_dot_map = {}
         for wl_name, sym_list in st.session_state.watchlists.items():
@@ -1296,7 +1320,6 @@ def render_search_tab():
 
         sel_peers = parse_table_selection_multi(peer_event, df_p, "TV_Symbol")
 
-        # 1-Click Same-Tab Navigation
         if is_one_click and len(sel_peers) == 1:
             clicked_sym = resolve_official_nse_symbol(sel_peers[0])
             if normalize_ticker_key(clicked_sym) != normalize_ticker_key(official_sym):
@@ -1304,7 +1327,6 @@ def render_search_tab():
                 st.session_state._research_scroll_top = True
                 st.rerun()
 
-        # Multi-Select Bulk Watchlist / TradingView Copy Bar (shown in Multi-Select mode)
         if not is_one_click:
             pa1, pa2, pa3 = st.columns([1.6, 1.4, 2.2])
             with pa1:
