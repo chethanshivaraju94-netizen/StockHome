@@ -8,6 +8,8 @@ from modules.data import (
     fetch_screener_data,
     get_nse_rs_rating_map,
     get_nse_circuit_bands,
+    resolve_index_filter_symbols,
+    normalize_ticker_key,
     coalesce_columns,
     add_clean_ipo_date_col,
     apply_sector_industry_mapping,
@@ -28,6 +30,7 @@ def render_screener_tab():
     industry_choice = st.session_state.get("f_industries", [])
     basic_industry_choice = st.session_state.get("f_basic_industries", [])
     index_choice = st.session_state.get("f_indices", [])
+    index_match_mode = st.session_state.get("f_index_match_mode", "Match ANY (OR)")
     en_mcap = st.session_state.get("f_en_mcap", True)
     min_mcap_cr = st.session_state.get("f_min_mcap", 1000)
     vol_period_days = st.session_state.get("f_vol_period", 60)
@@ -92,6 +95,14 @@ def render_screener_tab():
         )
         nse_bands_map = get_nse_circuit_bands()
 
+        allowed_index_syms = None
+        index_stats = []
+        failed_indices = []
+        if index_choice:
+            allowed_index_syms, index_stats, failed_indices = resolve_index_filter_symbols(
+                index_choice, index_match_mode
+            )
+
         if not results_df.empty:
             results_df = results_df[results_df["exchange"] == "NSE"].copy()
             results_df["RS Rating"] = (
@@ -129,21 +140,22 @@ def render_screener_tab():
         if basic_industry_choice:
             df = df[df["Basic Industry"].isin(basic_industry_choice)]
 
-        if "index" in df.columns:
-            df["Index"] = df["index"].fillna("N/A")
-        else:
-            df["Index"] = "N/A"
-
+        # Apply live NSE Index constituent filter (Match ANY / Match ALL)
         if index_choice:
-            def matches_index(val):
-                if pd.isna(val) or val == "N/A" or not val:
-                    return False
-                val_str = str(val).upper()
-                for idx_name in index_choice:
-                    if idx_name.upper() in val_str:
-                        return True
-                return False
-            df = df[df["Index"].apply(matches_index)]
+            if failed_indices:
+                st.warning(
+                    f"⚠️ Could not fetch constituents for: **{', '.join(failed_indices)}** "
+                    "(TradingView & niftyindices.com unavailable right now)."
+                )
+            if index_stats:
+                joiner = " ∩ " if index_match_mode.startswith("Match ALL") else " ∪ "
+                summary_str = joiner.join(
+                    f"**{name}** ({cnt} · {src})" for name, cnt, src in index_stats
+                )
+                st.caption(f"🏛️ **Active Index Filter ({index_match_mode}):** {summary_str}")
+
+            norm_series = df["name"].apply(normalize_ticker_key)
+            df = df[norm_series.isin(allowed_index_syms)]
 
         df["EPS Q YoY %"] = coalesce_columns(df, EPS_Q_ALIASES).round(2)
         df["Sales Q YoY %"] = coalesce_columns(df, SALES_Q_ALIASES).round(2)
