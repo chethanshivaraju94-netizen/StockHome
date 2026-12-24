@@ -12,6 +12,7 @@ REPORTS_FILE = "fundamental_reports.json"
 BRIEFINGS_FILE = "market_briefings.json"
 TRADEBOOK_FILE = "tradebook.json"
 CATALYSTS_FILE = "catalyst_reports.json"
+SECTOR_OVERRIDES_FILE = "sector_master_overrides.json"
 
 GITHUB_TOKEN = st.secrets.get("GITHUB_TOKEN", None)
 GIST_ID = st.secrets.get("GIST_ID", None)
@@ -24,13 +25,13 @@ def get_db():
             firebase_secrets = dict(st.secrets["firebase"])
             if "private_key" in firebase_secrets and isinstance(firebase_secrets["private_key"], str):
                 firebase_secrets["private_key"] = firebase_secrets["private_key"].replace("\\n", "\n")
-                
+
             creds = service_account.Credentials.from_service_account_info(firebase_secrets)
-            
+
             return firestore.Client(
-                credentials=creds, 
+                credentials=creds,
                 project=firebase_secrets.get("project_id"),
-                database="(default)"
+                database="(default)",
             )
         except Exception as e:
             st.warning(f"Firestore connection failed: {e}")
@@ -59,7 +60,7 @@ def fetch_from_gist(filename):
 
 def load_data_from_db(doc_name, filename, default_data):
     db = get_db()
-    
+
     if db:
         try:
             doc_ref = db.collection("stockhome_data").document(doc_name)
@@ -116,7 +117,7 @@ def save_data_to_db(doc_name, data_dict, filename):
 
 def load_watchlists():
     default_wl = {
-        "Post Breakout Monitor": ["NSE:ZOMATO", "NSE:CDSL", "NSE:TITAGARH"],
+        "Post Breakout Monitor": ["NSE:ETERNAL", "NSE:CDSL", "NSE:TITAGARH"],
         "Focus List": ["NSE:JINDWORLD", "NSE:TRENT", "NSE:HAL", "NSE:RECLTD"],
         "Weekly Focus": ["NSE:BHEL", "NSE:ABB", "NSE:SIEMENS", "NSE:CGPOWER"],
         "Scan Bulk": [],
@@ -139,9 +140,10 @@ def load_filter_presets():
     ]
     default_presets = {
         "🏆 CAN SLIM & Growth Breakout": {
-            "exchanges": ["NSE", "BSE"],
+            "exchanges": ["NSE"],
             "sectors": [],
             "industries": [],
+            "basic_industries": [],
             "indices": [],
             "min_mcap_cr": 1000,
             "vol_period_days": 60,
@@ -235,6 +237,14 @@ def save_catalyst_reports(catalysts_dict):
     save_data_to_db("catalyst_reports", catalysts_dict, CATALYSTS_FILE)
 
 
+def load_sector_overrides():
+    return load_data_from_db("sector_master_overrides", SECTOR_OVERRIDES_FILE, {})
+
+
+def save_sector_overrides(overrides_dict):
+    save_data_to_db("sector_master_overrides", overrides_dict, SECTOR_OVERRIDES_FILE)
+
+
 # ==========================================
 # SESSION STATE INITIALIZATION
 # ==========================================
@@ -254,7 +264,9 @@ def init_session_state():
         st.session_state.tradebook = load_tradebook()
     if "catalyst_reports" not in st.session_state:
         st.session_state.catalyst_reports = load_catalyst_reports()
-    
+    if "sector_overrides" not in st.session_state:
+        st.session_state.sector_overrides = load_sector_overrides()
+
     if "active_scan_summary" not in st.session_state:
         st.session_state.active_scan_summary = {}
     if "rs_rating_map" not in st.session_state:
