@@ -1,6 +1,7 @@
 import csv
 import io
 import os
+import random
 import re
 import time
 from datetime import datetime, timedelta
@@ -227,7 +228,6 @@ def get_merged_classification_master(overrides_dict=None):
     """
     Combines Layer 1 (nse_stock_master.csv), Layer 2 (nse_symbol_changes.csv),
     and Layer 3 (Firestore sector_master_overrides).
-    Also builds normalized lookup indexes so M_M -> M&M and BAJAJ_AUTO -> BAJAJ-AUTO match automatically.
     """
     base_master = load_nse_master_csv()
     rename_map = load_symbol_changes_csv()
@@ -277,21 +277,17 @@ def _lookup_symbol_entry(raw_sym, merged_master, rename_map, norm_master, norm_r
     if not sym:
         return None
 
-    # 1. Direct exact hit
     if sym in merged_master:
         return merged_master[sym]
 
-    # 2. Exact rename hit
     renamed = rename_map.get(sym)
     if renamed and renamed in merged_master:
         return merged_master[renamed]
 
-    # 3. Normalized hit (e.g., M_M -> M&M, BAJAJ_AUTO -> BAJAJ-AUTO, GVT_D -> GVT&D)
     nsym = _norm_sym(sym)
     if nsym in norm_master:
         return norm_master[nsym]
 
-    # 4. Normalized rename hit (e.g., MCDOWELL_N -> UNITDSPR)
     renamed_norm = norm_rename.get(nsym)
     if renamed_norm:
         if renamed_norm in merged_master:
@@ -445,7 +441,7 @@ def _make_screener_session():
 
 
 def _fetch_screener_page(url, session=None):
-    """Fetches a public Screener.in HTML page cleanly (no stale login cookie), with 429 retry + proxy fallback."""
+    """Fetches a public Screener.in HTML page with Retry-After backoff on 429 and proxy fallback."""
     sess = session or _make_screener_session()
     last_status = None
 
@@ -458,14 +454,18 @@ def _fetch_screener_page(url, session=None):
             if r.status_code == 404:
                 return None, 404
             if r.status_code == 429 and attempt == 0:
-                time.sleep(2.5)
+                retry_hdr = r.headers.get("Retry-After")
+                try:
+                    wait_s = min(max(float(retry_hdr), 2.0), 12.0)
+                except (TypeError, ValueError):
+                    wait_s = 4.0
+                time.sleep(wait_s + random.uniform(0.3, 1.0))
                 continue
             break
         except requests.RequestException:
             last_status = "network_error"
             break
 
-    # Fallback via public proxy only on non-404 failures
     if last_status != 404:
         try:
             proxy_url = f"https://api.allorigins.win/raw?url={quote(url, safe='')}"
@@ -498,33 +498,9 @@ def _fetch_market_code_title(market_path, session=None, code_cache=None):
     return title_text
 
 
-def scrape_screener_classification(symbol, parent_maps=None, session=None, code_cache=None):
-    """
-    Extracts official 4-tier NSE classification from Screener.in Peer Comparison breadcrumbs.
-    Handles both full 4-link breadcrumbs and Screener's compact 2-link breadcrumbs (Industry > Basic Industry),
-    inferring parent Macro & Sector cleanly from nse_stock_master.csv or Screener's /market/INxx/ code path.
-    Returns (result_dict, status_message, is_definitive_miss).
-    """
-    clean_sym = str(symbol).replace("🚨", "").split(":")[-1].strip().upper()
-    encoded_sym = quote(clean_sym, safe="")
-
-    html = None
-    last_status = None
-    for path in (f"/company/{encoded_sym}/consolidated/", f"/company/{encoded_sym}/"):
-        html, status = _fetch_screener_page(f"https://www.screener.in{path}", session=session)
-        last_status = status
-        if status == 200 and html:
-            break
-
-    if not html:
-        if last_status == 404:
-            return None, "Not found on Screener.in (404)", True
-        return None, f"Temporary fetch error ({last_status}) — will retry next sync", False
-
-    soup = BeautifulSoup(html, "html.parser")
-    peers_section = soup.find(id="peers")
-
-    def extract_links(container):
+def _extract_screener_market_links(soup):
+    """Extracts /market/IN... classification links from Screener #peers (or full page fallback)."""
+    def _scan(container):
         found = {}
         codes = {}
         if not container:
@@ -543,12 +519,53 @@ def scrape_screener_classification(symbol, parent_maps=None, session=None, code_
                     codes.setdefault(d, "/market/" + "/".join(segments[:d]) + "/")
         return found, codes
 
-    by_depth, code_paths = extract_links(peers_section)
+    by_depth, code_paths = _scan(soup.find(id="peers"))
     if not by_depth:
-        by_depth, code_paths = extract_links(soup)
+        by_depth, code_paths = _scan(soup)
+    return by_depth, code_paths
+
+
+def scrape_screener_classification(symbol, parent_maps=None, session=None, code_cache=None):
+    """
+    Extracts official 4-tier NSE classification from Screener.in Peer Comparison breadcrumbs.
+    Checks standalone /company/{SYM}/ FIRST (all SME and mainboard stocks have standalone pages),
+    and falls back to /consolidated/ only if links aren't found.
+    Returns (result_dict, status_message, is_definitive_miss).
+    """
+    clean_sym = str(symbol).replace("🚨", "").split(":")[-1].strip().upper()
+    encoded_sym = quote(clean_sym, safe="")
+
+    by_depth = {}
+    code_paths = {}
+    saw_valid_company_page = False
+    saw_404 = False
+    last_status = None
+
+    # Standalone first: SMEs like MADHURKNIT only have standalone pages, and classification is identical
+    for path in (f"/company/{encoded_sym}/", f"/company/{encoded_sym}/consolidated/"):
+        html, status = _fetch_screener_page(f"https://www.screener.in{path}", session=session)
+        last_status = status
+        if status == 404:
+            saw_404 = True
+            continue
+        if status != 200 or not html:
+            continue
+
+        soup = BeautifulSoup(html, "html.parser")
+        if soup.find(id="peers") or soup.find(id="top-ratios") or soup.find(id="company-info"):
+            saw_valid_company_page = True
+
+        found_depth, found_codes = _extract_screener_market_links(soup)
+        if found_depth:
+            by_depth, code_paths = found_depth, found_codes
+            break
 
     if not by_depth:
-        return None, "No NSE classification links on Screener page", True
+        if saw_valid_company_page:
+            return None, "No NSE classification links on Screener page", True
+        if saw_404 and last_status == 404:
+            return None, "Not found on Screener.in (404)", True
+        return None, f"Temporary/rate-limit response ({last_status}) — will retry", False
 
     macro = by_depth.get(1, "").strip()
     sector = by_depth.get(2, "").strip()
@@ -587,7 +604,7 @@ def scrape_screener_classification(symbol, parent_maps=None, session=None, code_
             if hit:
                 macro = hit[0]
 
-    # Secondary fallback: if Sector/Macro still missing, read Screener's /market/INxx/INxxxx/ heading once
+    # Secondary fallback: read Screener's /market/INxx/INxxxx/ heading once per unique code
     if not sector and 2 in code_paths:
         sector = _fetch_market_code_title(code_paths[2], session=session, code_cache=code_cache)
     if not macro and 1 in code_paths:
@@ -595,7 +612,6 @@ def scrape_screener_classification(symbol, parent_maps=None, session=None, code_
     if not industry and 3 in code_paths:
         industry = _fetch_market_code_title(code_paths[3], session=session, code_cache=code_cache)
 
-    # Final graceful fallback if Screener only exposed Industry without Sector
     if not sector and industry:
         sector = industry
 
@@ -612,11 +628,19 @@ def scrape_screener_classification(symbol, parent_maps=None, session=None, code_
     }, "ok", False
 
 
-def sync_missing_classifications(symbols, overrides_dict=None, max_batch=15, force=False, status_log=None):
+def sync_missing_classifications(
+    symbols,
+    overrides_dict=None,
+    max_batch=50,
+    force=False,
+    status_log=None,
+    progress_bar=None,
+    checkpoint_every=15,
+):
     """
-    Self-healing updater for newly listed / unmapped NSE tickers.
-    Fetches up to `max_batch` symbols from Screener.in and persists them permanently to Firestore.
-    Only applies a 7-day cooldown on definitive misses (not on HTTP 429 or transient network errors).
+    Self-healing updater for newly listed / SME / unmapped NSE tickers.
+    Set max_batch=None (or <=0) to sync ALL eligible symbols in one click.
+    Checkpoints progress to Firestore every `checkpoint_every` stocks and pauses cleanly on sustained rate-limits.
     """
     if overrides_dict is None:
         overrides_dict = st.session_state.get("sector_overrides", {})
@@ -650,15 +674,19 @@ def sync_missing_classifications(symbols, overrides_dict=None, max_batch=15, for
                 pass
         eligible.append(sym)
 
-    batch = eligible[:max_batch]
+    batch = eligible if (max_batch is None or max_batch <= 0) else eligible[:max_batch]
+    total_batch = len(batch)
     resolved_cnt = 0
     missed_cnt = 0
     transient_cnt = 0
-    changed = False
+    consecutive_transient = 0
+    paused_for_rate_limit = False
+    dirty = False
 
     for idx, sym in enumerate(batch, 1):
         if status_log:
-            status_log.write(f"🔎 [{idx}/{len(batch)}] Looking up **{sym}** on Screener.in...")
+            status_log.write(f"🔎 [{idx}/{total_batch}] Looking up **{sym}** on Screener.in...")
+
         result, msg, is_definitive = scrape_screener_classification(
             sym,
             parent_maps=parent_maps,
@@ -668,7 +696,8 @@ def sync_missing_classifications(symbols, overrides_dict=None, max_batch=15, for
         if result:
             overrides_dict[sym] = result
             resolved_cnt += 1
-            changed = True
+            consecutive_transient = 0
+            dirty = True
             if status_log:
                 status_log.write(
                     f"  ✅ **{sym}** → {result['Sector']} › {result['Industry']} › {result['Basic Industry']}"
@@ -676,28 +705,53 @@ def sync_missing_classifications(symbols, overrides_dict=None, max_batch=15, for
         elif is_definitive:
             overrides_dict[sym] = {"not_found_on": today_str}
             missed_cnt += 1
-            changed = True
+            consecutive_transient = 0
+            dirty = True
             if status_log:
                 status_log.write(f"  ⚪ **{sym}** — {msg} (recheck in 7d)")
         else:
             transient_cnt += 1
+            consecutive_transient += 1
             if status_log:
                 status_log.write(f"  ⚠️ **{sym}** — {msg}")
 
-        if idx < len(batch):
-            time.sleep(0.8)
+        if progress_bar is not None and total_batch > 0:
+            progress_bar.progress(idx / total_batch)
 
-    if changed:
+        # Incremental Firestore checkpoint so progress is never lost on long runs
+        if dirty and (idx % checkpoint_every == 0):
+            st.session_state.sector_overrides = overrides_dict
+            save_sector_overrides(overrides_dict)
+            dirty = False
+            if status_log:
+                status_log.write(f"💾 Checkpoint saved to Firestore ({resolved_cnt} resolved so far).")
+
+        # Stop gracefully if Screener.in starts rate-limiting continuously
+        if consecutive_transient >= 3:
+            paused_for_rate_limit = True
+            if status_log:
+                status_log.warning(
+                    "⚠️ Screener.in rate-limiting detected (3 consecutive temporary errors). "
+                    "Paused safely with all progress saved — wait 1–2 minutes and click Sync again."
+                )
+            break
+
+        if idx < total_batch:
+            time.sleep(random.uniform(0.7, 1.2))
+
+    if dirty:
         st.session_state.sector_overrides = overrides_dict
         save_sector_overrides(overrides_dict)
 
+    processed = resolved_cnt + missed_cnt + transient_cnt
     return {
-        "attempted": len(batch),
+        "attempted": processed,
         "resolved": resolved_cnt,
         "missed": missed_cnt,
         "transient": transient_cnt,
-        "remaining": max(0, len(eligible) - len(batch)),
+        "remaining": max(0, len(eligible) - processed),
         "skipped_cooldown": skipped_cooldown,
+        "paused_for_rate_limit": paused_for_rate_limit,
     }
 
 
