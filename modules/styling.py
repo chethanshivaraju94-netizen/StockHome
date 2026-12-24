@@ -19,6 +19,10 @@ def get_left_aligned_column_config(col_list):
             cfg[col] = st.column_config.NumberColumn(
                 "Peer Rank", alignment="left", format="#%d", width=95
             )
+        elif col == "Peer Score":
+            cfg[col] = st.column_config.NumberColumn(
+                "Peer Score", alignment="left", format="%d", width=95
+            )
         elif col in ["TV_Symbol", "Ticker"]:
             cfg[col] = st.column_config.Column(col, alignment="left", width=135)
         elif col == "name":
