@@ -8,6 +8,7 @@ from modules.data import (
     get_nse_circuit_bands,
     apply_sector_industry_mapping,
     sync_missing_classifications,
+    build_screener_url_series,
 )
 from modules.styling import get_left_aligned_column_config, is_circuit_stock_badge
 from modules.state import save_watchlists
@@ -264,7 +265,7 @@ def render_watchlist_tab():
 
         merged_df["S.No._num"] = range(1, len(merged_df) + 1)
         merged_df["TV_Link"] = "https://www.tradingview.com/chart/?symbol=" + merged_df["TV_Symbol"]
-        merged_df["Screener_Link"] = "https://www.screener.in/company/" + merged_df["name"] + "/consolidated/"
+        merged_df["Screener_Link"] = build_screener_url_series(merged_df["name"])
 
         # --- DEDUPLICATED WL DOT LOGIC ---
         wl_dot_map_wl = {}
