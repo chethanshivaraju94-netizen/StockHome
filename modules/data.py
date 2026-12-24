@@ -173,6 +173,93 @@ def fetch_tv_scanner(
     return df
 
 
+@st.cache_data(ttl=900, show_spinner=False)
+def get_nse_rs_rating_map():
+    """
+    Calculates stable, full-universe IBD-style 1-99 RS Ratings across ALL active NSE equities
+    (independent of sidebar Market Cap or liquidity filters).
+    De-overlaps TradingView's cumulative Perf.3M / Perf.6M / Perf.Y into non-overlapping
+    quarterly legs (40% Q4 [0-3M], 20% Q3 [3-6M], 40% Q1+Q2 [6-12M per-quarter geometric rate])
+    and proportionally weights young IPOs (>= 3M history) without fillna(0) distortion.
+    """
+    try:
+        df_all = fetch_tv_scanner(
+            columns=[
+                "name", "type", "exchange", "close", "volume",
+                "average_volume_30d_calc", "Perf.3M", "Perf.6M", "Perf.Y",
+            ],
+            filters=[
+                {"left": "exchange", "operation": "equal", "right": "NSE"},
+                {"left": "type", "operation": "equal", "right": "stock"},
+            ],
+            sort_by="market_cap_basic",
+            sort_order="desc",
+            limit=5000,
+            market="india",
+        )
+    except Exception:
+        return {}
+
+    if df_all.empty:
+        return {}
+
+    df_all = df_all[df_all["exchange"] == "NSE"].copy()
+    if "type" in df_all.columns:
+        df_all = df_all[df_all["type"] == "stock"]
+    df_all = df_all.drop_duplicates(subset=["name"], keep="first")
+
+    close_s = pd.to_numeric(df_all["close"], errors="coerce")
+    vol_s = pd.to_numeric(df_all["volume"], errors="coerce").fillna(0)
+    avg30_s = pd.to_numeric(df_all["average_volume_30d_calc"], errors="coerce").fillna(0)
+
+    # Exclude dead / non-trading shells from the percentile pool
+    df_all = df_all[(close_s > 0) & ((vol_s > 0) | (avg30_s > 0))].copy()
+    if df_all.empty:
+        return {}
+
+    p3 = pd.to_numeric(df_all["Perf.3M"], errors="coerce")
+    p6 = pd.to_numeric(df_all["Perf.6M"], errors="coerce")
+    p12 = pd.to_numeric(df_all["Perf.Y"], errors="coerce")
+
+    # Convert % returns into positive growth factors while preserving NaNs
+    f3 = (1.0 + p3 / 100.0).where(p3.notna()).clip(lower=0.001)
+    f6 = (1.0 + p6 / 100.0).where(p6.notna()).clip(lower=0.001)
+    f12 = (1.0 + p12 / 100.0).where(p12.notna()).clip(lower=0.001)
+
+    # Non-overlapping quarterly return legs
+    r_q4 = f3 - 1.0                     # 0-3M (40% weight)
+    r_q3 = (f6 / f3) - 1.0              # 3-6M (20% weight)
+    r_q12 = (f12 / f6).pow(0.5) - 1.0   # 6-12M per-quarter geometric rate (40% total weight)
+
+    # Proportional weighting across available windows (avoids fillna(0) bias for young IPOs)
+    w_q4 = r_q4.notna().astype(float) * 0.40
+    w_q3 = r_q3.notna().astype(float) * 0.20
+    w_q12 = r_q12.notna().astype(float) * 0.40
+
+    total_w = w_q4 + w_q3 + w_q12
+    weighted_sum = (
+        r_q4.fillna(0.0) * w_q4
+        + r_q3.fillna(0.0) * w_q3
+        + r_q12.fillna(0.0) * w_q12
+    )
+
+    # Require at least 3 months of trading history (r_q4 present)
+    raw_score = (weighted_sum / total_w.where(total_w > 0)).where(r_q4.notna())
+
+    rs_pct = raw_score.rank(pct=True, na_option="keep")
+    rs_int = ((rs_pct * 98.0) + 1.0).round().clip(lower=1, upper=99)
+
+    rs_map = {}
+    for sym_raw, score in zip(df_all["name"], rs_int):
+        if pd.notna(score):
+            sym = str(sym_raw).strip().upper()
+            val = int(score)
+            rs_map[sym] = val
+            rs_map.setdefault(_norm_sym(sym), val)
+
+    return rs_map
+
+
 def coalesce_columns(df, col_list):
     res = pd.Series(index=df.index, dtype="float64")
     for c in col_list:
@@ -310,7 +397,7 @@ def _get_canonical_taxonomy():
     """
     Builds cached canonical lookup tables strictly restricted to NSE's official taxonomy
     from nse_stock_master.csv (+ REIT_CLASSIFICATION), excluding retired/shortened labels
-    (e.g., 'Metals' Sector, 'Chemicals' Industry, 'Chemicals - Speciality' Basic Industry).
+    (e.g., 'Metals' Sector, 'Chemicals' Industry, 'Chemicals - Speciality', 'Copper & Copper Products', 'Industrial Equipments').
     """
     base_master = load_nse_master_csv()
 
@@ -331,7 +418,6 @@ def _get_canonical_taxonomy():
             continue
 
         sec_key = _norm_label(sec)
-        # Only index official 22 NSE Sectors as canonical targets
         if sec_key not in _OFFICIAL_NSE_SECTOR_KEYS:
             continue
 
