@@ -29,8 +29,8 @@ nse_hierarchy = get_classification_hierarchy(st.session_state.get("sector_overri
 
 st.title("🏡 StockHome")
 st.markdown(
-    "Professional **CAN SLIM Screener**, **Sector & Industry Analytics**, "
-    "**Stock Research Studio**, **Multi-Watchlist Bridge**, and **Tradebook Risk Journal**."
+    "Professional **Screener**, **Sector & Industry Analysis**, "
+    "**Stock Research & Peers**, **Watchlists**, and **Tradebook**."
 )
 
 # ==========================================
@@ -452,15 +452,14 @@ st.sidebar.header("6. Display Settings")
 st.sidebar.slider("Max Results to Fetch:", min_value=1000, max_value=5000, value=st.session_state.get("f_max_res", 4000), step=250, key="f_max_res")
 
 # ==========================================
-# RENDER MAIN TABS
+# RENDER MAIN TABS (5 TABS)
 # ==========================================
-tab_screener, tab_industry, tab_search, tab_watchlists, tab_tradebook, tab_market_health = st.tabs([
-    "🔎 CAN SLIM Screener & Rotation",
-    "🔥 Sector & Industry Analytics",
+tab_screener, tab_industry, tab_search, tab_watchlists, tab_tradebook = st.tabs([
+    "🔎 Screener",
+    "🔥 Sector & Industry Analysis",
     "🔍 Stock Research & Peers",
-    "⭐ Multi-Watchlist Studio & TV Free-Tier Bridge",
-    "📓 Tradebook & Portfolio Journal",
-    "🏥 Market Health & Sector Rotation",
+    "⭐ Watchlists",
+    "📓 Tradebook",
 ])
 
 from tabs.screener_tab import render_screener_tab
@@ -468,7 +467,6 @@ from tabs.industry_analytics_tab import render_industry_analytics_tab
 from tabs.search_tab import render_search_tab
 from tabs.watchlist_tab import render_watchlist_tab
 from tabs.tradebook_tab import render_tradebook_tab
-from tabs.market_health_tab import render_market_health_tab
 
 with tab_screener:
     render_screener_tab()
@@ -485,10 +483,7 @@ with tab_watchlists:
 with tab_tradebook:
     render_tradebook_tab()
 
-with tab_market_health:
-    render_market_health_tab()
-
-# Auto-switch directly to Stock Research & Peers when triggered from Sector & Industry Analytics
+# Auto-switch directly to Stock Research & Peers when triggered from another tab
 if st.session_state.pop("_switch_to_research_tab", False):
     components.html(
         """
