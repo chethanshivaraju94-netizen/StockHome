@@ -16,6 +16,7 @@ from modules.styling import (
     get_left_aligned_column_config,
     is_circuit_stock_badge,
 )
+from modules.chart_grid import render_chart_grid_view
 from tabs.search_tab import _render_lightweight_chart
 
 
@@ -77,7 +78,6 @@ def _compute_group_metrics(
         n_50s = int(g["Above_50SMA"].sum())
         n_200s = int(g["Above_200SMA"].sum())
 
-        # Pick #1 RS leader inside group
         g_sorted = g.assign(
             _rs_s=rs_vals.fillna(-1),
             _mc_s=g["Market Cap (₹ Cr)"].fillna(-1),
@@ -117,8 +117,6 @@ def _compute_group_metrics(
         return pd.DataFrame()
 
     res = pd.DataFrame(records)
-
-    # Rotation Jump: 6M Rank minus 1M Rank (positive = accelerating into leadership)
     r6 = res["6M %"].rank(ascending=False, method="min")
     r1 = res["1M %"].rank(ascending=False, method="min")
     res["6M→1M Jump"] = (r6 - r1).round().astype("Int64")
@@ -135,8 +133,8 @@ def _build_horizontal_bar_chart(
     highlight_label=None,
     height=None,
 ):
-    """Builds a crisp ChartsMaze-style horizontal bar chart clickable via Streamlit on_select."""
-    df_plot = df_top.iloc[::-1].copy()
+    """Builds a clickable ChartsMaze-style horizontal bar chart and returns (fig, ordered_plot_labels)."""
+    df_plot = df_top.iloc[::-1].reset_index(drop=True).copy()
     vals = df_plot[metric_col].fillna(0.0).tolist()
     labels = df_plot[label_col].tolist()
 
@@ -155,7 +153,7 @@ def _build_horizontal_bar_chart(
     ]
 
     custom_hover = [
-        f"<b>{lbl}</b><br>{metric_col}: {t}<br>Stocks: {int(n)} | Median RS: {rs}<br>Leader: {ldr}"
+        f"<b>{lbl}</b><br>{metric_col}: {t}<br>Stocks: {int(n)} | Median RS: {rs}<br>Leader: {ldr}<br><i>Click bar to open in Group Deep Dive</i>"
         for lbl, t, n, rs, ldr in zip(
             labels,
             txt_labels,
@@ -170,6 +168,7 @@ def _build_horizontal_bar_chart(
             x=vals,
             y=labels,
             orientation="h",
+            customdata=labels,
             marker=dict(color=colors, line=dict(width=0)),
             text=txt_labels,
             textposition="inside",
@@ -202,20 +201,29 @@ def _build_horizontal_bar_chart(
         ),
         clickmode="event+select",
     )
-    return fig
+    return fig, labels
 
 
-def _extract_clicked_bar_label(event, valid_labels):
-    """Extracts the clicked y-axis category name from a Plotly horizontal bar selection event."""
+def _extract_clicked_bar_label(event, ordered_plot_labels):
+    """Reliably extracts the clicked bar label via y, customdata, label, or point_index."""
     if not event or not isinstance(event, dict):
         return None
     pts = event.get("selection", {}).get("points", [])
     if not pts:
         return None
+
+    valid_set = set(ordered_plot_labels)
     for p in pts:
-        cand = p.get("y") or p.get("label")
-        if cand in valid_labels:
-            return cand
+        for field in ("y", "customdata", "label"):
+            val = p.get(field)
+            if isinstance(val, list) and val:
+                val = val[0]
+            if val in valid_set:
+                return val
+        for idx_field in ("point_index", "pointNumber", "pointIndex"):
+            idx_val = p.get(idx_field)
+            if isinstance(idx_val, int) and 0 <= idx_val < len(ordered_plot_labels):
+                return ordered_plot_labels[idx_val]
     return None
 
 
@@ -269,7 +277,7 @@ def _enrich_constituent_display(df_sub):
 
 
 def _render_group_deep_dive(df_filtered, group_col, selected_group, key_prefix):
-    """Renders the on-the-fly Equal-Weighted Synthetic Chart + Constituent Stocks table for a selected group."""
+    """Renders the on-the-fly Equal-Weighted Synthetic Chart + Constituent Stocks (Table / Chart View)."""
     if not selected_group:
         return
 
@@ -301,7 +309,6 @@ def _render_group_deep_dive(df_filtered, group_col, selected_group, key_prefix):
             label_visibility="collapsed",
         )
 
-    # Top-line group telemetry strip
     med_rs = pd.to_numeric(df_grp["RS Rating"], errors="coerce").median()
     pct_50 = round(float(df_grp["Above_50SMA"].mean() * 100.0), 1)
     pct_200 = round(float(df_grp["Above_200SMA"].mean() * 100.0), 1)
@@ -317,9 +324,10 @@ def _render_group_deep_dive(df_filtered, group_col, selected_group, key_prefix):
     t5.metric("Median 1W %", f"{med_1w:+.1f}%" if pd.notna(med_1w) else "N/A")
     t6.metric("Median 1M %", f"{med_1m:+.1f}%" if pd.notna(med_1m) else "N/A")
 
-    # Equal-Weighted Synthetic Index Chart (Top 15 liquid constituents by Turnover & Market Cap)
+    # Equal-Weighted Synthetic Index Chart (Top 15 liquid constituents by 30D Turnover & Market Cap)
+    turnover_col = "30D Close×AvgVol (₹ Cr)" if "30D Close×AvgVol (₹ Cr)" in df_grp.columns else "60D Close×AvgVol (₹ Cr)"
     df_liq_top = df_grp.sort_values(
-        by=["60D Close×AvgVol (₹ Cr)", "Market Cap (₹ Cr)"],
+        by=[turnover_col, "Market Cap (₹ Cr)"],
         ascending=[False, False],
         na_position="last",
     ).head(15)
@@ -340,7 +348,6 @@ def _render_group_deep_dive(df_filtered, group_col, selected_group, key_prefix):
         )
 
     if not df_synth.empty:
-        # Scale ₹ Cr turnover to raw rupees so Lightweight Charts HUD formats as 'XX.XX Cr'
         df_synth_plot = df_synth.copy()
         df_synth_plot["Volume"] = df_synth_plot["Volume"].fillna(0.0) * 1e7
         uid = f"{key_prefix}_{normalize_ticker_key(selected_group).lower()[:24]}"
@@ -362,94 +369,120 @@ def _render_group_deep_dive(df_filtered, group_col, selected_group, key_prefix):
     else:
         st.warning("Could not fetch enough Yahoo Finance history to render the synthetic chart for this group.")
 
-    # Constituent Stocks Table (sorted strictly by full-NSE RS Rating)
-    st.markdown(f"#### 📋 Constituent Stocks in **{selected_group}** (Sorted by RS Rating)")
+    # Constituent Stocks Header + Table / Chart View Switch
+    ch1, ch2 = st.columns([2.6, 1.2])
+    with ch1:
+        st.markdown(f"#### 📋 Constituent Stocks in **{selected_group}** (Sorted by RS Rating)")
+    with ch2:
+        const_view = st.radio(
+            "Constituent Display Mode",
+            options=["📋 Table View", "📈 Chart View"],
+            horizontal=True,
+            key=f"{key_prefix}_const_view_mode",
+            label_visibility="collapsed",
+        )
+
     df_disp = _enrich_constituent_display(df_grp)
 
-    table_cols = [
-        "TV_Symbol", "name", "RS Rating", "Fundamental", "Close", "Change %",
-        "ADR %", "% Off 52WH", "EPS Q YoY %", "Sales Q YoY %",
-        "Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M",
-        "60D Close×AvgVol (₹ Cr)", "Rel Vol", "Market Cap (₹ Cr)", "IPO Date",
-        "Basic Industry", "TV_Link", "Screener_Link",
-    ]
-    table_cols = [c for c in table_cols if c in df_disp.columns]
+    if const_view == "📈 Chart View":
+        render_chart_grid_view(
+            df_disp,
+            key_prefix=f"{key_prefix}_cg_{normalize_ticker_key(selected_group)[:18]}",
+            symbol_col="TV_Symbol",
+            fallback_symbol_col="name",
+            rs_col="RS Rating",
+            chg_col="Change %",
+            close_col="Close",
+            subtitle_col="Basic Industry",
+            default_per_page=8,
+            default_cols=2,
+            show_watchlist_add=True,
+        )
+    else:
+        table_cols = [
+            "TV_Symbol", "name", "RS Rating", "Fundamental", "Close", "Change %",
+            "ADR %", "% Off 52WH", "EPS Q YoY %", "Sales Q YoY %",
+            "Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M",
+            turnover_col, "Rel Vol", "Market Cap (₹ Cr)", "IPO Date",
+            "Basic Industry", "TV_Link", "Screener_Link",
+        ]
+        table_cols = [c for c in table_cols if c in df_disp.columns]
 
-    ev_const = st.dataframe(
-        df_disp[table_cols],
-        use_container_width=True,
-        hide_index=True,
-        height=390,
-        on_select="rerun",
-        selection_mode="multi-row",
-        column_config=get_left_aligned_column_config(table_cols),
-        key=f"{key_prefix}_const_tbl_{normalize_ticker_key(selected_group)}",
-    )
+        ev_const = st.dataframe(
+            df_disp[table_cols],
+            use_container_width=True,
+            hide_index=True,
+            height=390,
+            on_select="rerun",
+            selection_mode="multi-row",
+            column_config=get_left_aligned_column_config(table_cols),
+            key=f"{key_prefix}_const_tbl_{normalize_ticker_key(selected_group)}",
+        )
 
-    sel_syms = parse_table_selection_multi(ev_const, df_disp, "TV_Symbol")
-    wl_names = list(st.session_state.watchlists.keys())
+        sel_syms = parse_table_selection_multi(ev_const, df_disp, "TV_Symbol")
+        wl_names = list(st.session_state.watchlists.keys())
 
-    a1, a2, a3, a4 = st.columns([1.4, 1.3, 1.3, 1.8])
-    with a1:
-        if len(sel_syms) == 1:
-            jump_sym = resolve_official_nse_symbol(sel_syms[0])
-            if st.button(f"🔍 Research {jump_sym}", type="primary", use_container_width=True, key=f"{key_prefix}_jump_btn"):
-                st.session_state._pending_research_sym = jump_sym
-                st.session_state._switch_to_research_tab = True
-                st.rerun()
-        else:
-            st.button("🔍 Select 1 Stock to Research", disabled=True, use_container_width=True, key=f"{key_prefix}_jump_dis")
-    with a2:
-        wl_target = st.selectbox("Target Watchlist", options=wl_names, key=f"{key_prefix}_wl_sel", label_visibility="collapsed")
-    with a3:
-        if st.button(f"➕ Add Selected ({len(sel_syms)})", type="primary", disabled=(len(sel_syms) == 0), use_container_width=True, key=f"{key_prefix}_wl_add"):
-            added = 0
-            for s in sel_syms:
-                if s not in st.session_state.watchlists[wl_target]:
-                    st.session_state.watchlists[wl_target].append(s)
-                    added += 1
-            save_watchlists(st.session_state.watchlists)
-            st.success(f"Added {added} stock(s) to **{wl_target}**!")
-    with a4:
-        if sel_syms:
-            st.code(", ".join(sel_syms), language="text")
-        else:
-            all_tv = df_disp["TV_Symbol"].tolist()
-            with st.expander(f"📋 Copy All {len(all_tv)} Tickers to TradingView", expanded=False):
-                st.code(", ".join(all_tv), language="text")
+        a1, a2, a3, a4 = st.columns([1.4, 1.3, 1.3, 1.8])
+        with a1:
+            if len(sel_syms) == 1:
+                jump_sym = resolve_official_nse_symbol(sel_syms[0])
+                if st.button(f"🔍 Research {jump_sym}", type="primary", use_container_width=True, key=f"{key_prefix}_jump_btn"):
+                    st.session_state._pending_research_sym = jump_sym
+                    st.session_state._switch_to_research_tab = True
+                    st.rerun()
+            else:
+                st.button("🔍 Select 1 Stock to Research", disabled=True, use_container_width=True, key=f"{key_prefix}_jump_dis")
+        with a2:
+            wl_target = st.selectbox("Target Watchlist", options=wl_names, key=f"{key_prefix}_wl_sel", label_visibility="collapsed")
+        with a3:
+            if st.button(f"➕ Add Selected ({len(sel_syms)})", type="primary", disabled=(len(sel_syms) == 0), use_container_width=True, key=f"{key_prefix}_wl_add"):
+                added = 0
+                for s in sel_syms:
+                    if s not in st.session_state.watchlists[wl_target]:
+                        st.session_state.watchlists[wl_target].append(s)
+                        added += 1
+                save_watchlists(st.session_state.watchlists)
+                st.success(f"Added {added} stock(s) to **{wl_target}**!")
+        with a4:
+            if sel_syms:
+                st.code(", ".join(sel_syms), language="text")
+            else:
+                all_tv = df_disp["TV_Symbol"].tolist()
+                with st.expander(f"📋 Copy All {len(all_tv)} Tickers to TradingView", expanded=False):
+                    st.code(", ".join(all_tv), language="text")
 
 
 def render_industry_analytics_tab():
-    st.subheader("🔥 Sector & Industry Analytics (Breadth, Relative Strength & Rotation)")
+    st.subheader("🔥 Sector & Industry Analysis (Breadth, Relative Strength & Rotation)")
 
     overrides_sig = len(st.session_state.get("sector_overrides", {}))
-    with st.spinner("⚡ Loading full NSE universe for Sector & Industry Analytics..."):
+    with st.spinner("⚡ Loading full NSE universe for Sector & Industry Analysis..."):
         df_raw = get_full_nse_analytics_universe(overrides_sig=overrides_sig)
 
     if df_raw.empty:
         st.warning("Unable to load NSE universe from TradingView right now. Please refresh in a moment.")
         return
 
-    # 1. Global Regime & Liquidity Guardrails
+    # 1. Global Regime & Liquidity Guardrails (Defaults: MCap 1000 Cr, 30D Turnover 5.0 Cr)
     g1, g2, g3, g4, g5 = st.columns([1.15, 1.15, 1.1, 1.15, 1.0])
     with g1:
         min_stock_mcap = st.number_input(
             "Min Stock MCap (₹ Cr):",
             min_value=0,
             max_value=100000,
-            value=500,
+            value=1000,
             step=100,
-            key="ia_min_stock_mcap",
+            key="ia_min_stock_mcap_v2",
             help="Filters out illiquid micro-caps BEFORE computing group percentages. Set to 0 to include all NSE stocks.",
         )
     with g2:
         min_turnover = st.number_input(
-            "Min 60D Turnover (₹ Cr):",
+            "Min 30D Turnover (₹ Cr):",
             min_value=0.0,
             max_value=500.0,
-            value=1.0,
+            value=5.0,
             step=0.5,
-            key="ia_min_turnover",
+            key="ia_min_turnover_30d",
         )
     with g3:
         min_stocks_ind = st.number_input(
@@ -483,10 +516,11 @@ def render_industry_analytics_tab():
     if min_stock_mcap > 0:
         df_filt = df_filt[df_filt["Market Cap (₹ Cr)"] >= min_stock_mcap]
     if min_turnover > 0:
-        df_filt = df_filt[df_filt["60D Close×AvgVol (₹ Cr)"].fillna(0.0) >= min_turnover]
+        t30_col = "30D Close×AvgVol (₹ Cr)" if "30D Close×AvgVol (₹ Cr)" in df_filt.columns else "60D Close×AvgVol (₹ Cr)"
+        df_filt = df_filt[df_filt[t30_col].fillna(0.0) >= min_turnover]
 
     if df_filt.empty:
-        st.warning("No stocks meet your Min Stock MCap / Turnover thresholds. Lower those thresholds above.")
+        st.warning("No stocks meet your Min Stock MCap / 30D Turnover thresholds. Lower those thresholds above.")
         return
 
     st.caption(
@@ -495,10 +529,9 @@ def render_industry_analytics_tab():
         f"**{df_filt['Basic Industry'].nunique()}** Basic Industries."
     )
 
-    # 2. Two Integrated Sub-Views
     sub_ind, sub_sec = st.tabs([
         "🏭 Industry Graphical View & Rotation Leaderboard",
-        "📊 Sector Analytics & Sub-Industry Contribution",
+        "📊 Sector Analysis & Sub-Industry Contribution",
     ])
 
     # ==========================================================
@@ -556,7 +589,6 @@ def render_industry_analytics_tab():
         if grp_ind_df.empty:
             st.warning(f"No {ind_level} groups pass Min Stocks ≥ {int(min_stocks_ind)} and Group MCap ≥ ₹{int(min_group_mcap)} Cr.")
         else:
-            # Determine primary metric column & title
             is_signed = False
             if ind_lens == "Near 52W High":
                 metric_col = "Near 52WH %"
@@ -579,11 +611,21 @@ def render_industry_analytics_tab():
                 key="ia_ind_view_mode",
             )
 
-            valid_group_names = grp_ind_df[ind_level].tolist()
-            sel_ind_key = f"ia_selected_{normalize_ticker_key(ind_level)}"
-            if st.session_state.get(sel_ind_key) not in valid_group_names:
-                top_default = grp_ind_df.sort_values(by=[metric_col, "Median RS"], ascending=[False, False]).iloc[0][ind_level]
-                st.session_state[sel_ind_key] = top_default
+            sorted_all_names = grp_ind_df.sort_values(
+                by=[metric_col, "Median RS", "Stocks"],
+                ascending=[False, False, False],
+            )[ind_level].tolist()
+
+            norm_lvl = normalize_ticker_key(ind_level)
+            sel_ind_key = f"ia_selected_{norm_lvl}"
+            picker_key = f"ia_ind_picker_{norm_lvl}"
+            last_bar_key = f"ia_last_bar_click_{norm_lvl}"
+            last_tbl_key = f"ia_last_tbl_click_{norm_lvl}"
+
+            if st.session_state.get(sel_ind_key) not in sorted_all_names:
+                st.session_state[sel_ind_key] = sorted_all_names[0]
+            if st.session_state.get(picker_key) not in sorted_all_names:
+                st.session_state[picker_key] = st.session_state[sel_ind_key]
 
             if view_mode.startswith("📊"):
                 df_bar = grp_ind_df.sort_values(
@@ -591,7 +633,7 @@ def render_industry_analytics_tab():
                     ascending=[False, False, False],
                 ).head(int(top_n))
 
-                fig_ind = _build_horizontal_bar_chart(
+                fig_ind, ordered_bar_labels = _build_horizontal_bar_chart(
                     df_bar,
                     label_col=ind_level,
                     metric_col=metric_col,
@@ -604,11 +646,17 @@ def render_industry_analytics_tab():
                     use_container_width=True,
                     on_select="rerun",
                     selection_mode="points",
-                    key=f"ia_ind_bar_{ind_level}_{ind_lens}_{metric_col}",
+                    key=f"ia_ind_bar_{norm_lvl}_{ind_lens}_{metric_col}",
                 )
-                clicked_grp = _extract_clicked_bar_label(bar_ev, df_bar[ind_level].tolist())
-                if clicked_grp and clicked_grp != st.session_state.get(sel_ind_key):
-                    st.session_state[sel_ind_key] = clicked_grp
+                clicked_grp = _extract_clicked_bar_label(bar_ev, ordered_bar_labels)
+                if clicked_grp:
+                    if clicked_grp != st.session_state.get(last_bar_key):
+                        st.session_state[last_bar_key] = clicked_grp
+                        st.session_state[sel_ind_key] = clicked_grp
+                        st.session_state[picker_key] = clicked_grp
+                        st.rerun()
+                else:
+                    st.session_state[last_bar_key] = None
 
             else:
                 preset_choice = st.radio(
@@ -656,32 +704,31 @@ def render_industry_analytics_tab():
                         on_select="rerun",
                         selection_mode="single-row",
                         column_config=get_left_aligned_column_config(disp_cols),
-                        key=f"ia_ind_tbl_{ind_level}_{preset_choice}",
+                        key=f"ia_ind_tbl_{norm_lvl}_{preset_choice}",
                     )
                     sel_rows = parse_table_selection_multi(tbl_ev, df_tbl, ind_level)
-                    if sel_rows and sel_rows[0] != st.session_state.get(sel_ind_key):
-                        st.session_state[sel_ind_key] = sel_rows[0]
-
-            # Explicit Group Selector (always synced with bar/table click)
-            sorted_all_names = grp_ind_df.sort_values(by=[metric_col, "Median RS"], ascending=[False, False])[ind_level].tolist()
-            curr_sel = st.session_state.get(sel_ind_key, sorted_all_names[0])
-            if curr_sel not in sorted_all_names:
-                curr_sel = sorted_all_names[0]
+                    if sel_rows:
+                        if sel_rows[0] != st.session_state.get(last_tbl_key):
+                            st.session_state[last_tbl_key] = sel_rows[0]
+                            st.session_state[sel_ind_key] = sel_rows[0]
+                            st.session_state[picker_key] = sel_rows[0]
+                            st.rerun()
+                    else:
+                        st.session_state[last_tbl_key] = None
 
             sel_col, _ = st.columns([2.2, 2.8])
             with sel_col:
                 chosen_group = st.selectbox(
-                    f"Active {ind_level} for Equal-Weighted Chart & Stocks (or click any bar/row above):",
+                    f"Active {ind_level} for Group Deep Dive (or click any bar/row above):",
                     options=sorted_all_names,
-                    index=sorted_all_names.index(curr_sel),
-                    key=f"ia_ind_picker_{ind_level}",
+                    key=picker_key,
                 )
                 st.session_state[sel_ind_key] = chosen_group
 
-            _render_group_deep_dive(df_filt, ind_level, chosen_group, key_prefix=f"ia_ind_{normalize_ticker_key(ind_level)}")
+            _render_group_deep_dive(df_filt, ind_level, chosen_group, key_prefix=f"ia_ind_{norm_lvl}")
 
     # ==========================================================
-    # SUB-TAB B: SECTOR ANALYTICS & SUB-INDUSTRY CONTRIBUTION
+    # SUB-TAB B: SECTOR ANALYSIS & SUB-INDUSTRY CONTRIBUTION
     # ==========================================================
     with sub_sec:
         sc1, sc2 = st.columns([2.2, 1.3])
@@ -751,11 +798,13 @@ def render_industry_analytics_tab():
             sec_names = grp_sec_df["Sector"].tolist()
             if st.session_state.get("ia_selected_sector") not in sec_names:
                 st.session_state.ia_selected_sector = sec_names[0]
+            if st.session_state.get("ia_sec_picker") not in sec_names:
+                st.session_state.ia_sec_picker = st.session_state.ia_selected_sector
 
             col_s_left, col_s_right = st.columns([1.25, 1.0])
 
             with col_s_left:
-                fig_sec = _build_horizontal_bar_chart(
+                fig_sec, ordered_sec_labels = _build_horizontal_bar_chart(
                     grp_sec_df,
                     label_col="Sector",
                     metric_col=sec_metric_col,
@@ -771,15 +820,20 @@ def render_industry_analytics_tab():
                     selection_mode="points",
                     key=f"ia_sec_bar_{sec_lens}_{sec_metric_col}",
                 )
-                clicked_sec = _extract_clicked_bar_label(sec_ev, sec_names)
-                if clicked_sec and clicked_sec != st.session_state.ia_selected_sector:
-                    st.session_state.ia_selected_sector = clicked_sec
+                clicked_sec = _extract_clicked_bar_label(sec_ev, ordered_sec_labels)
+                if clicked_sec:
+                    if clicked_sec != st.session_state.get("ia_last_sec_bar_click"):
+                        st.session_state.ia_last_sec_bar_click = clicked_sec
+                        st.session_state.ia_selected_sector = clicked_sec
+                        st.session_state.ia_sec_picker = clicked_sec
+                        st.rerun()
+                else:
+                    st.session_state.ia_last_sec_bar_click = None
 
             with col_s_right:
                 chosen_sector = st.selectbox(
                     "Inspect Sector (or click any bar on the left):",
                     options=sec_names,
-                    index=sec_names.index(st.session_state.ia_selected_sector),
                     key="ia_sec_picker",
                 )
                 st.session_state.ia_selected_sector = chosen_sector
@@ -787,7 +841,6 @@ def render_industry_analytics_tab():
                 df_sec_stocks = df_filt[df_filt["Sector"] == chosen_sector].copy()
                 total_sec_n = max(len(df_sec_stocks), 1)
 
-                # Determine passing mask for Contribution % (matches ChartsMaze Sector Analytics)
                 if sec_lens == "Near 52W High":
                     pass_mask = df_sec_stocks["Pct_Below_52WH"].notna() & (df_sec_stocks["Pct_Below_52WH"] <= sec_52w_cut)
                 elif sec_lens == "Relative Strength":
@@ -844,7 +897,6 @@ def render_industry_analytics_tab():
                     if sel_bi:
                         selected_bi_in_sec = sel_bi[0]
 
-                # Leading Stocks preview right below (filtered to clicked Basic Industry if selected, else whole Sector)
                 scope_lbl = selected_bi_in_sec or chosen_sector
                 df_lead = (
                     df_sec_stocks[df_sec_stocks["Basic Industry"] == selected_bi_in_sec]
@@ -878,7 +930,6 @@ def render_industry_analytics_tab():
                         st.session_state._switch_to_research_tab = True
                         st.rerun()
 
-            # Deep Dive Synthetic Chart + Full Constituent Table for clicked Basic Industry (or whole Sector)
             dive_col = "Basic Industry" if selected_bi_in_sec else "Sector"
             dive_target = selected_bi_in_sec or chosen_sector
             _render_group_deep_dive(df_filt, dive_col, dive_target, key_prefix=f"ia_sec_{normalize_ticker_key(dive_target)}")
