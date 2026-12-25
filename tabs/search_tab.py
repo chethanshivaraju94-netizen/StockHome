@@ -25,7 +25,7 @@ from modules.state import (
 )
 from modules.styling import (
     get_left_aligned_column_config,
-    is_circuit_stock_badge,
+    get_circuit_badge_series,
     render_fundamentals_html_table,
 )
 from modules.chart_grid import render_chart_grid_view
@@ -34,6 +34,17 @@ from modules.ai_analyst import (
     run_gemini_fundamental_analysis,
     show_catalyst_modal,
 )
+
+
+_fragment = getattr(st, "fragment", lambda fn: fn)
+
+
+def _rerun_app():
+    """Triggers a full-app rerun even when called from inside a @st.fragment."""
+    try:
+        st.rerun(scope="app")
+    except TypeError:
+        st.rerun()
 
 
 def _compute_stage2_telemetry(df_daily, rs_rating):
@@ -98,13 +109,6 @@ def _compute_stage2_telemetry(df_daily, rs_rating):
     }
 
 
-def _safe_num(val):
-    if val is None or pd.isna(val):
-        return None
-    f = float(val)
-    return round(f, 4) if math.isfinite(f) else None
-
-
 def _render_lightweight_chart(
     symbol,
     df_full,
@@ -117,10 +121,9 @@ def _render_lightweight_chart(
     chart_uid="main",
 ):
     """
-    Renders a native interactive TradingView Lightweight Charts v5.2.0 widget with:
-      - Per-pane price scales (Logarithmic/Linear on Pane 0 Price ONLY; strict Linear on RS & Volume panes)
-      - Proper v5 setStretchFactor pane proportions (Price / RS / Volume)
-      - 5 configurable MAs (EMA 10, EMA 21, SMA 50, SMA 200, SMA 150), AVWAP, RS New High dots, Pocket Pivots, Earnings
+    Renders a native interactive TradingView Lightweight Charts v5.2.0 widget with
+    vectorized NumPy/zip serialization, per-pane price scales, 5 MAs, AVWAP, RS New High dots,
+    Pocket Pivots, and Earnings markers.
     """
     if df_full is None or df_full.empty:
         st.warning("Chart OHLCV data is currently unavailable on Yahoo Finance for this symbol.")
@@ -130,7 +133,10 @@ def _render_lightweight_chart(
     is_weekly = interval_lbl == "1 Week"
 
     df = df_full.copy()
-    df = df[~df.index.duplicated(keep="last")].sort_index()
+    if df.index.has_duplicates:
+        df = df[~df.index.duplicated(keep="last")]
+    if not df.index.is_monotonic_increasing:
+        df = df.sort_index()
     df = df.dropna(subset=["Open", "High", "Low", "Close"])
     if df.empty:
         st.warning("Chart OHLCV data is empty for this symbol.")
@@ -154,16 +160,18 @@ def _render_lightweight_chart(
             })
 
     # 2. Volume MA + Pocket Pivot scanner markers
+    vol_s = df["Volume"].fillna(0.0) if "Volume" in df.columns else pd.Series(0.0, index=df.index)
     vol_ma_len = max(5, int(cfg.get("vol_ma_len", 30)))
-    df["_vol_ma"] = df["Volume"].fillna(0.0).rolling(vol_ma_len, min_periods=5).mean()
+    df["_vol_ma"] = vol_s.rolling(vol_ma_len, min_periods=5).mean()
 
     prev_c = df["Close"].shift(1)
+    df["_prev_c"] = prev_c
     is_down = df["Close"] < prev_c
-    down_vol = df["Volume"].fillna(0.0).where(is_down, 0.0)
+    down_vol = vol_s.where(is_down, 0.0)
     max_down_vol_10 = down_vol.shift(1).rolling(10, min_periods=3).max()
     bar_range = (df["High"] - df["Low"]).replace(0, np.nan)
     close_pos = (df["Close"] - df["Low"]) / bar_range
-    df["_is_pp"] = (df["Close"] > prev_c) & (df["Volume"] > max_down_vol_10) & (close_pos >= 0.50)
+    df["_is_pp"] = (df["Close"] > prev_c) & (vol_s > max_down_vol_10) & (close_pos >= 0.50)
 
     # 3. Relative Strength Line vs Benchmark + 52W RS New High dots
     show_rs = (
@@ -193,78 +201,90 @@ def _render_lightweight_chart(
         hi_dt = win_slice["High"].idxmax()
         anchor_pos = int(df.index.get_loc(hi_dt))
         tp = (df["High"] + df["Low"] + df["Close"]) / 3.0
-        vol_s = df["Volume"].iloc[anchor_pos:].fillna(0.0)
-        cum_pv = (tp.iloc[anchor_pos:] * vol_s).cumsum()
-        cum_v = vol_s.cumsum().replace(0, np.nan)
+        vol_slice = vol_s.iloc[anchor_pos:]
+        cum_pv = (tp.iloc[anchor_pos:] * vol_slice).cumsum()
+        cum_v = vol_slice.cumsum().replace(0, np.nan)
         avwap_s = cum_pv / cum_v
-        for dt_idx, val in avwap_s.items():
-            nv = _safe_num(val)
-            if nv is not None:
-                avwap_data.append({"time": dt_idx.strftime("%Y-%m-%d"), "value": nv})
+        av_times = avwap_s.index.strftime("%Y-%m-%d").tolist()
+        av_vals = np.round(avwap_s.to_numpy(dtype=np.float64), 4).tolist()
+        avwap_data = [
+            {"time": t_s, "value": v}
+            for t_s, v in zip(av_times, av_vals)
+            if math.isfinite(v)
+        ]
 
-    # 6. Serialize OHLC, MAs, Volume, RS, and HUD lookup table
-    candles = []
-    line_close = []
-    vol_data = []
-    vol_ma_data = []
-    rs_data = []
-    rs_markers = []
-    ma_series_payload = [{"label": m["label"], "color": m["color"], "data": []} for m in ma_configs]
-    hud_map = {}
+    # 6. Fast vectorized array extraction (replaces df.iterrows)
+    times = df.index.strftime("%Y-%m-%d").tolist()
+    opens = np.round(df["Open"].to_numpy(dtype=np.float64), 4)
+    highs = np.round(df["High"].to_numpy(dtype=np.float64), 4)
+    lows = np.round(df["Low"].to_numpy(dtype=np.float64), 4)
+    closes = np.round(df["Close"].to_numpy(dtype=np.float64), 4)
+    vols = np.round(vol_s.to_numpy(dtype=np.float64), 2)
+    prev_cs = df["_prev_c"].to_numpy(dtype=np.float64)
+    is_pps = df["_is_pp"].fillna(False).to_numpy(dtype=bool)
+    vol_mas = np.round(df["_vol_ma"].to_numpy(dtype=np.float64), 2)
 
+    valid_mask = np.isfinite(opens) & np.isfinite(highs) & np.isfinite(lows) & np.isfinite(closes)
+    if not valid_mask.any():
+        st.warning("Chart OHLCV data is empty for this symbol.")
+        return
+
+    chart_type = cfg.get("chart_type", "Candles")
+    is_line_chart = chart_type == "Line"
     show_markers = bool(cfg.get("scanner_markers", True))
+    show_vol_ma = bool(cfg.get("show_vol_ma", True))
     vol_up_c = cfg.get("vol_up_color", "#26A69A")
     vol_dn_c = cfg.get("vol_down_color", "#EF5350")
     pp_c = cfg.get("pp_color", "#2563EB")
 
-    prev_close_val = None
-    all_dt_list = []
+    # Pre-extract MA arrays once
+    ma_arrays = [
+        (m["label"], m["color"], np.round(df[m["key"]].to_numpy(dtype=np.float64), 4).tolist())
+        for m in ma_configs
+    ]
+    ma_series_payload = [{"label": lbl, "color": col, "data": []} for lbl, col, _ in ma_arrays]
 
-    for dt_idx, row in df.iterrows():
-        t_str = dt_idx.strftime("%Y-%m-%d")
-        all_dt_list.append((pd.Timestamp(dt_idx).normalize(), t_str))
+    candles = []
+    line_close = []
+    vol_data = []
+    hud_map = {}
 
-        o = _safe_num(row["Open"])
-        h = _safe_num(row["High"])
-        l = _safe_num(row["Low"])
-        c = _safe_num(row["Close"])
-        v = _safe_num(row["Volume"]) or 0.0
-        if None in (o, h, l, c):
+    opens_l = opens.tolist()
+    highs_l = highs.tolist()
+    lows_l = lows.tolist()
+    closes_l = closes.tolist()
+    vols_l = vols.tolist()
+    prev_cs_l = prev_cs.tolist()
+    is_pps_l = is_pps.tolist()
+    valid_l = valid_mask.tolist()
+
+    for idx_b, (t_str, o, h, l, c, v, pc, pp, ok) in enumerate(zip(
+        times, opens_l, highs_l, lows_l, closes_l, vols_l, prev_cs_l, is_pps_l, valid_l
+    )):
+        if not ok:
             continue
 
-        candles.append({"time": t_str, "open": o, "high": h, "low": l, "close": c})
-        line_close.append({"time": t_str, "value": c})
+        if is_line_chart:
+            line_close.append({"time": t_str, "value": c})
+        else:
+            candles.append({"time": t_str, "open": o, "high": h, "low": l, "close": c})
 
-        is_up = (c >= prev_close_val) if prev_close_val is not None else (c >= o)
-        is_pp = bool(row.get("_is_pp", False)) if show_markers else False
+        has_pc = math.isfinite(pc) and pc > 0.0
+        is_up = (c >= pc) if has_pc else (c >= o)
+        is_pp = bool(pp) if show_markers else False
         v_col = pp_c if is_pp else (vol_up_c if is_up else vol_dn_c)
-        vol_data.append({"time": t_str, "value": v, "color": v_col})
-
-        vma = _safe_num(row.get("_vol_ma"))
-        if vma is not None:
-            vol_ma_data.append({"time": t_str, "value": vma})
+        v_clean = v if math.isfinite(v) else 0.0
+        vol_data.append({"time": t_str, "value": v_clean, "color": v_col})
 
         ma_vals_for_hud = {}
-        for m_idx, m_cfg in enumerate(ma_configs):
-            mv = _safe_num(row.get(m_cfg["key"]))
-            if mv is not None:
+        for m_idx, (m_lbl, _, m_arr) in enumerate(ma_arrays):
+            mv = m_arr[idx_b]
+            if math.isfinite(mv):
                 ma_series_payload[m_idx]["data"].append({"time": t_str, "value": mv})
-                ma_vals_for_hud[m_cfg["label"]] = round(mv, 2)
+                ma_vals_for_hud[m_lbl] = round(mv, 2)
 
-        rs_val = _safe_num(row.get("_rs_line")) if show_rs else None
-        if rs_val is not None:
-            rs_data.append({"time": t_str, "value": rs_val})
-            if show_markers and bool(row.get("_rs_new_hi", False)):
-                rs_markers.append({
-                    "time": t_str,
-                    "position": "inBar",
-                    "color": "#7C3AED",
-                    "shape": "circle",
-                    "size": 0.4,
-                })
-
-        chg_abs = (c - prev_close_val) if prev_close_val is not None else (c - o)
-        chg_pct = (chg_abs / prev_close_val * 100.0) if (prev_close_val and prev_close_val > 0) else 0.0
+        chg_abs = (c - pc) if has_pc else (c - o)
+        chg_pct = (chg_abs / pc * 100.0) if has_pc else 0.0
         hud_map[t_str] = {
             "o": round(o, 2),
             "h": round(h, 2),
@@ -272,51 +292,83 @@ def _render_lightweight_chart(
             "c": round(c, 2),
             "chg": round(chg_abs, 2),
             "chgp": round(chg_pct, 2),
-            "v": int(v),
+            "v": int(v_clean),
             "pp": is_pp,
             "mas": ma_vals_for_hud,
         }
-        prev_close_val = c
 
-    # 7. Earnings markers (snapped to nearest trading bar, sorted strictly ascending)
+    vol_ma_data = (
+        [
+            {"time": t_str, "value": vma}
+            for t_str, vma, ok in zip(times, vol_mas.tolist(), valid_l)
+            if ok and math.isfinite(vma)
+        ]
+        if show_vol_ma
+        else []
+    )
+
+    rs_data = []
+    rs_markers = []
+    if show_rs and "_rs_line" in df.columns:
+        rs_arr = np.round(df["_rs_line"].to_numpy(dtype=np.float64), 4).tolist()
+        rs_hi_arr = df["_rs_new_hi"].fillna(False).to_numpy(dtype=bool).tolist()
+        for t_str, rv, rhi, ok in zip(times, rs_arr, rs_hi_arr, valid_l):
+            if ok and math.isfinite(rv):
+                rs_data.append({"time": t_str, "value": rv})
+                if show_markers and rhi:
+                    rs_markers.append({
+                        "time": t_str,
+                        "position": "inBar",
+                        "color": "#7C3AED",
+                        "shape": "circle",
+                        "size": 0.4,
+                    })
+
+    # 7. Earnings markers (binary-search snapped to nearest trading bar, sorted ascending)
     earnings_markers = []
-    if show_markers and earnings_dates and all_dt_list:
+    if show_markers and earnings_dates and len(times) > 0:
+        bar_ts_ns = df.index.normalize().asi8
+        max_days = 7 if is_weekly else 3
+        max_ns = max_days * 86_400_000_000_000
         seen_e = set()
         for ed in sorted(set(earnings_dates)):
-            best_t = None
-            best_diff = 999
-            for bar_dt, t_str in all_dt_list:
-                diff = abs((bar_dt - ed).days)
-                if diff < best_diff:
-                    best_diff = diff
-                    best_t = t_str
-            if best_t and best_diff <= (7 if is_weekly else 3) and best_t not in seen_e:
-                seen_e.add(best_t)
-                earnings_markers.append({
-                    "time": best_t,
-                    "position": "belowBar",
-                    "color": "#4F46E5",
-                    "shape": "square",
-                    "text": "E",
-                    "size": 1,
-                })
+            ed_ns = pd.Timestamp(ed).normalize().value
+            pos = int(np.searchsorted(bar_ts_ns, ed_ns))
+            best_i = None
+            best_diff = max_ns + 1
+            for cand_i in (pos - 1, pos):
+                if 0 <= cand_i < len(bar_ts_ns) and valid_l[cand_i]:
+                    diff = abs(int(bar_ts_ns[cand_i]) - ed_ns)
+                    if diff < best_diff:
+                        best_diff = diff
+                        best_i = cand_i
+            if best_i is not None and best_diff <= max_ns:
+                t_hit = times[best_i]
+                if t_hit not in seen_e:
+                    seen_e.add(t_hit)
+                    earnings_markers.append({
+                        "time": t_hit,
+                        "position": "belowBar",
+                        "color": "#4F46E5",
+                        "shape": "square",
+                        "text": "E",
+                        "size": 1,
+                    })
         earnings_markers.sort(key=lambda x: x["time"])
-
-    rs_markers.sort(key=lambda x: x["time"])
 
     is_light = cfg.get("theme", "Light") == "Light"
     payload = {
         "symbol": symbol,
         "tf": "1W" if is_weekly else "1D",
         "isWeekly": is_weekly,
-        "chartType": cfg.get("chart_type", "Candles"),
+        "chartType": chart_type,
         "isLog": cfg.get("price_scale", "Logarithmic") == "Logarithmic",
         "isLight": is_light,
         "showRS": show_rs and len(rs_data) > 0,
         "rsBench": cfg.get("rs_benchmark", "").split(" (")[0],
         "rsRating": int(rs_rating) if (rs_rating is not None and pd.notna(rs_rating)) else None,
         "volPlotType": cfg.get("vol_plot_type", "Columns"),
-        "showVolMA": bool(cfg.get("show_vol_ma", True)),
+        "showVolMA": show_vol_ma,
         "bodyUp": cfg.get("body_up_color", "#089981"),
         "bodyDn": cfg.get("body_down_color", "#F23645"),
         "wickUp": cfg.get("wick_up_color", "#089981"),
@@ -337,7 +389,7 @@ def _render_lightweight_chart(
         "height": height,
     }
 
-    payload_json = json.dumps(payload)
+    payload_json = json.dumps(payload, separators=(",", ":"))
     bg = "#FFFFFF" if is_light else "#0E1117"
     fg = "#1E293B" if is_light else "#E2E8F0"
     sub_fg = "#475569" if is_light else "#94A3B8"
@@ -715,8 +767,9 @@ def _render_lightweight_chart(
               badge.style.display = "inline-block";
             }}
 
+            const baseData = P.chartType === "Line" ? P.lineClose : P.candles;
             function setVisibleBars(count) {{
-              const n = P.candles.length;
+              const n = baseData.length;
               if (n === 0) return;
               if (count >= n) {{
                 chart.timeScale().fitContent();
@@ -740,7 +793,7 @@ def _render_lightweight_chart(
               }});
             }});
 
-            const lastTime = P.candles.length > 0 ? P.candles[P.candles.length - 1].time : null;
+            const lastTime = baseData.length > 0 ? baseData[baseData.length - 1].time : null;
             if (lastTime) updateHud(lastTime);
 
             chart.subscribeCrosshairMove(param => {{
@@ -871,6 +924,89 @@ def _show_chart_settings_dialog():
             st.rerun()
 
 
+@_fragment
+def _render_peer_table_fragment(
+    df_p,
+    official_sym,
+    peer_level,
+    vol_period_days,
+    leader_txt,
+    med_rs,
+    above_50,
+    pct_above_50,
+    wl_names,
+):
+    """Isolated @st.fragment for Peer Group Table interactions without re-rendering the main chart."""
+    gh_l, gh_r = st.columns([3.4, 1.35])
+    with gh_r:
+        peer_click_mode = st.radio(
+            "Click Mode:",
+            options=["🖱️ 1-Click Open", "☑️ Multi-Select"],
+            horizontal=True,
+            key="research_peer_click_mode",
+            label_visibility="collapsed",
+        )
+    with gh_l:
+        st.caption(
+            f"📊 **Group Health:** #1 RS Leader: **{leader_txt}** &nbsp;|&nbsp; "
+            f"Median RS: **{med_rs}** &nbsp;|&nbsp; "
+            f"Peers > 50 SMA: **{above_50}/{len(df_p)} ({pct_above_50}%)** &nbsp;|&nbsp; "
+            f"{'🖱️ Click any row to open it above.' if peer_click_mode.startswith('🖱️') else '☑️ Check rows to bulk-add to Watchlist or copy to TV.'}"
+        )
+
+    vol_display_label = f"{vol_period_days}D Close×AvgVol (₹ Cr)"
+    peer_cols = [
+        "TV_Symbol", "name", "RS Rating", "Fundamental",
+        "Close", "Change %", "ADR %", "EPS Q YoY %", "Sales Q YoY %",
+        "Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M",
+        vol_display_label, "Rel Vol", "Market Cap (₹ Cr)", "IPO Date",
+        "Sector", "Industry", "Basic Industry", "TV_Link", "Screener_Link",
+    ]
+    peer_cols = [c for c in peer_cols if c in df_p.columns]
+
+    is_one_click = peer_click_mode.startswith("🖱️")
+    sel_mode = "single-row" if is_one_click else "multi-row"
+
+    peer_event = st.dataframe(
+        df_p[peer_cols],
+        use_container_width=True,
+        hide_index=True,
+        height=430,
+        on_select="rerun",
+        selection_mode=sel_mode,
+        column_config=get_left_aligned_column_config(peer_cols),
+        key=f"research_peer_tbl_{official_sym}_{peer_level}_{sel_mode}",
+    )
+
+    sel_peers = parse_table_selection_multi(peer_event, df_p, "TV_Symbol")
+
+    if is_one_click and len(sel_peers) == 1:
+        clicked_sym = resolve_official_nse_symbol(sel_peers[0])
+        if normalize_ticker_key(clicked_sym) != normalize_ticker_key(official_sym):
+            st.session_state._pending_research_sym = clicked_sym
+            st.session_state._research_scroll_top = True
+            _rerun_app()
+
+    if not is_one_click:
+        pa1, pa2, pa3 = st.columns([1.6, 1.4, 2.2])
+        with pa1:
+            peer_wl_target = st.selectbox("Target Watchlist:", options=wl_names, key="peer_wl_target_sel", label_visibility="collapsed")
+        with pa2:
+            if st.button(f"➕ Add Selected ({len(sel_peers)})", type="primary", disabled=(len(sel_peers) == 0), use_container_width=True, key="peer_add_wl_btn"):
+                added = 0
+                for ps in sel_peers:
+                    if ps not in st.session_state.watchlists[peer_wl_target]:
+                        st.session_state.watchlists[peer_wl_target].append(ps)
+                        added += 1
+                save_watchlists(st.session_state.watchlists)
+                st.success(f"Added {added} peer(s) to **{peer_wl_target}**!")
+        with pa3:
+            if sel_peers:
+                st.code(", ".join(sel_peers), language="text")
+            else:
+                st.caption("☑️ Check one or more peer rows above to add to Watchlist or copy to TradingView.")
+
+
 def render_search_tab():
     # Scroll smoothly back to top after 1-click peer navigation
     if st.session_state.pop("_research_scroll_top", False):
@@ -950,16 +1086,21 @@ def render_search_tab():
         if st.button("⚙️ Chart Settings", type="primary", use_container_width=True, key="research_chart_cfg_btn"):
             _show_chart_settings_dialog()
 
-    # Load core research datasets
+    # Load core research datasets (with conditional earnings fetch)
     cfg = st.session_state.chart_settings
     bench_ticker = BENCHMARK_TICKER_MAP.get(cfg.get("rs_benchmark", "Nifty 500 (^CRSLDX)"), "^CRSLDX")
     vol_period_days = st.session_state.get("f_vol_period", 60)
+    want_earnings = bool(cfg.get("scanner_markers", True))
 
     peer_level = st.session_state.get("research_peer_level", "Basic Industry")
 
     with st.spinner(f"📡 Loading live chart, fundamentals & peer group for {official_sym}..."):
         df_daily, df_bench_d, earnings_dates = fetch_stock_chart_data(
-            official_sym, period=cfg.get("date_range", "1Y"), interval="1d", benchmark_ticker=bench_ticker
+            official_sym,
+            period=cfg.get("date_range", "1Y"),
+            interval="1d",
+            benchmark_ticker=bench_ticker,
+            include_earnings=want_earnings,
         )
         fund_data = fetch_stock_company_and_fundamentals(official_sym)
         peer_df, target_class, group_name, total_peers = fetch_peer_group_table(
@@ -1004,7 +1145,11 @@ def render_search_tab():
     uid_base = normalize_ticker_key(official_sym).lower()
     if cfg.get("multi_timeframe", False):
         df_weekly, df_bench_w, _ = fetch_stock_chart_data(
-            official_sym, period=cfg.get("date_range", "1Y"), interval="1wk", benchmark_ticker=bench_ticker
+            official_sym,
+            period=cfg.get("date_range", "1Y"),
+            interval="1wk",
+            benchmark_ticker=bench_ticker,
+            include_earnings=False,
         )
         ch_l, ch_r = st.columns(2)
         with ch_l:
@@ -1020,7 +1165,11 @@ def render_search_tab():
     else:
         if cfg.get("interval", "1 Day") == "1 Week":
             df_plot, df_b_plot, _ = fetch_stock_chart_data(
-                official_sym, period=cfg.get("date_range", "1Y"), interval="1wk", benchmark_ticker=bench_ticker
+                official_sym,
+                period=cfg.get("date_range", "1Y"),
+                interval="1wk",
+                benchmark_ticker=bench_ticker,
+                include_earnings=False,
             )
         else:
             df_plot, df_b_plot = df_daily, df_bench_d
@@ -1241,6 +1390,9 @@ def render_search_tab():
         leader_txt = f"{leader_row['name']} (RS {leader_rs})" if leader_row is not None else "N/A"
 
         df_p = peer_df.copy()
+        if "_norm_name" not in df_p.columns:
+            df_p["_norm_name"] = df_p["name"].apply(normalize_ticker_key)
+
         wl_dot_map = {}
         for wl_name, sym_list in st.session_state.watchlists.items():
             wl_lower = wl_name.lower()
@@ -1257,7 +1409,8 @@ def render_search_tab():
                     wl_dot_map[bare_s] = wl_dot_map.get(bare_s, "") + dot
 
         nse_bands_map = get_nse_circuit_bands()
-        df_p["_is_circuit"] = df_p.apply(lambda r: is_circuit_stock_badge(r, nse_bands_map), axis=1)
+        is_circuit = get_circuit_badge_series(df_p, nse_bands_map)
+        df_p["_is_circuit"] = is_circuit
 
         def _fmt_verdict(v_str):
             if v_str == "PASS 🟢": return "🟢 PASS"
@@ -1271,14 +1424,15 @@ def render_search_tab():
         }
         df_p["Fundamental"] = df_p["_norm_name"].map(fund_badge_map).fillna("⚪ Not Analyzed")
 
-        df_p["name"] = df_p.apply(
-            lambda r: (
-                f"{'⭐ ' if r['_is_target'] else ''}{r['name']}"
-                f"{' 🚨' if r['_is_circuit'] else ''}"
-                f"{(' ' + wl_dot_map.get(r['_norm_name'], '')) if wl_dot_map.get(r['_norm_name'], '') else ''}"
-            ).strip(),
-            axis=1,
-        )
+        df_p["name"] = [
+            f"{'⭐ ' if is_t else ''}{nm}{' 🚨' if circ else ''}{(' ' + wl_dot_map[nn]) if nn in wl_dot_map else ''}".strip()
+            for is_t, nm, nn, circ in zip(
+                df_p["_is_target"].tolist(),
+                df_p["name"].tolist(),
+                df_p["_norm_name"].tolist(),
+                is_circuit.tolist(),
+            )
+        ]
 
         if peer_view_mode == "📈 Chart View":
             st.caption(
@@ -1301,71 +1455,14 @@ def render_search_tab():
                 show_watchlist_add=True,
             )
         else:
-            gh_l, gh_r = st.columns([3.4, 1.35])
-            with gh_r:
-                peer_click_mode = st.radio(
-                    "Click Mode:",
-                    options=["🖱️ 1-Click Open", "☑️ Multi-Select"],
-                    horizontal=True,
-                    key="research_peer_click_mode",
-                    label_visibility="collapsed",
-                )
-            with gh_l:
-                st.caption(
-                    f"📊 **Group Health:** #1 RS Leader: **{leader_txt}** &nbsp;|&nbsp; "
-                    f"Median RS: **{med_rs}** &nbsp;|&nbsp; "
-                    f"Peers > 50 SMA: **{above_50}/{len(peer_df)} ({pct_above_50}%)** &nbsp;|&nbsp; "
-                    f"{'🖱️ Click any row to open it above.' if peer_click_mode.startswith('🖱️') else '☑️ Check rows to bulk-add to Watchlist or copy to TV.'}"
-                )
-
-            vol_display_label = f"{vol_period_days}D Close×AvgVol (₹ Cr)"
-            peer_cols = [
-                "TV_Symbol", "name", "RS Rating", "Fundamental",
-                "Close", "Change %", "ADR %", "EPS Q YoY %", "Sales Q YoY %",
-                "Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M",
-                vol_display_label, "Rel Vol", "Market Cap (₹ Cr)", "IPO Date",
-                "Sector", "Industry", "Basic Industry", "TV_Link", "Screener_Link",
-            ]
-            peer_cols = [c for c in peer_cols if c in df_p.columns]
-
-            is_one_click = peer_click_mode.startswith("🖱️")
-            sel_mode = "single-row" if is_one_click else "multi-row"
-
-            peer_event = st.dataframe(
-                df_p[peer_cols],
-                use_container_width=True,
-                hide_index=True,
-                height=430,
-                on_select="rerun",
-                selection_mode=sel_mode,
-                column_config=get_left_aligned_column_config(peer_cols),
-                key=f"research_peer_tbl_{official_sym}_{peer_level}_{sel_mode}",
+            _render_peer_table_fragment(
+                df_p,
+                official_sym,
+                peer_level,
+                vol_period_days,
+                leader_txt,
+                med_rs,
+                above_50,
+                pct_above_50,
+                wl_names,
             )
-
-            sel_peers = parse_table_selection_multi(peer_event, df_p, "TV_Symbol")
-
-            if is_one_click and len(sel_peers) == 1:
-                clicked_sym = resolve_official_nse_symbol(sel_peers[0])
-                if normalize_ticker_key(clicked_sym) != normalize_ticker_key(official_sym):
-                    st.session_state._pending_research_sym = clicked_sym
-                    st.session_state._research_scroll_top = True
-                    st.rerun()
-
-            if not is_one_click:
-                pa1, pa2, pa3 = st.columns([1.6, 1.4, 2.2])
-                with pa1:
-                    peer_wl_target = st.selectbox("Target Watchlist:", options=wl_names, key="peer_wl_target_sel", label_visibility="collapsed")
-                with pa2:
-                    if st.button(f"➕ Add Selected ({len(sel_peers)})", type="primary", disabled=(len(sel_peers) == 0), use_container_width=True, key="peer_add_wl_btn"):
-                        added = 0
-                        for ps in sel_peers:
-                            if ps not in st.session_state.watchlists[peer_wl_target]:
-                                st.session_state.watchlists[peer_wl_target].append(ps)
-                                added += 1
-                        save_watchlists(st.session_state.watchlists)
-                        st.success(f"Added {added} peer(s) to **{peer_wl_target}**!")
-                with pa3:
-                    if sel_peers:
-                        st.code(", ".join(sel_peers), language="text")
-                    else:
-                        st.caption("☑️ Check one or more peer rows above to add to Watchlist or copy to TradingView.")
