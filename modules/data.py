@@ -8,6 +8,7 @@ import re
 import time
 from datetime import datetime, timedelta
 from urllib.parse import quote
+import numpy as np
 import requests
 import pandas as pd
 import streamlit as st
@@ -1599,7 +1600,6 @@ def _fetch_midsmallcap400_df(dl_period="5y", interval="1d"):
       2. Official niftyindices.com historical closes API
       3. Guaranteed 66/34 Midcap 150 + Smallcap 250 ETF composite (MID150BEES.NS + HDFCSML250.NS)
     """
-    # Layer 1: Direct Yahoo Finance index tickers
     for cand in ("NIFTYMIDSML400.NS", "^NIFTYMIDSML400", "NIFTY_MIDSML_400.NS"):
         try:
             raw = yf.download(cand, period=dl_period, interval=interval, progress=False, auto_adjust=True)
@@ -1609,7 +1609,6 @@ def _fetch_midsmallcap400_df(dl_period="5y", interval="1d"):
         except Exception:
             continue
 
-    # Layer 2: Official niftyindices.com historical API
     try:
         years_back = 10 if dl_period == "10y" else 5
         end_dt = datetime.now()
@@ -1649,14 +1648,12 @@ def _fetch_midsmallcap400_df(dl_period="5y", interval="1d"):
     except Exception:
         pass
 
-    # Layer 3: Guaranteed 66/34 Midcap 150 + Smallcap 250 ETF composite via Yahoo Finance
     try:
         df_mid = _flatten_yf_df(yf.download("MID150BEES.NS", period=dl_period, interval=interval, progress=False, auto_adjust=True))
         df_sml = _flatten_yf_df(yf.download("HDFCSML250.NS", period=dl_period, interval=interval, progress=False, auto_adjust=True))
         if not df_mid.empty and not df_sml.empty:
             mid_ret = df_mid["Close"].pct_change().fillna(0.0)
             sml_ret = df_sml["Close"].pct_change().reindex(mid_ret.index)
-            # Blend 66% Midcap 150 + 34% Smallcap 250 where both exist; fallback to Midcap 150 before ETF launch
             blended_ret = mid_ret.where(sml_ret.isna(), 0.66 * mid_ret + 0.34 * sml_ret)
             comp_close = 100.0 * (1.0 + blended_ret).cumprod()
             return pd.DataFrame({"Close": comp_close})
@@ -1938,7 +1935,6 @@ def fetch_stock_company_and_fundamentals(symbol):
         "shareholding_df": pd.DataFrame(),
     }
 
-    # 1. TradingView quick metadata (Free Float & Official Name — reliable on Cloud)
     try:
         df_tv_meta = fetch_tv_scanner(
             columns=["description", "float_shares_outstanding", "total_shares_outstanding_fundamental"],
@@ -1957,7 +1953,6 @@ def fetch_stock_company_and_fundamentals(symbol):
     except Exception:
         pass
 
-    # 2. Yahoo Finance info + balance sheets (Long Business Summary, Inv/Rec YoY%, Free Float backup)
     inv_q_map, rec_q_map, inv_a_map, rec_a_map = {}, {}, {}, {}
     try:
         tk = yf.Ticker(yf_sym)
@@ -1985,7 +1980,6 @@ def fetch_stock_company_and_fundamentals(symbol):
     except Exception:
         pass
 
-    # 3. Screener.in HTML (Consolidated first, standalone fallback)
     session = _make_screener_session()
     encoded_sym = quote(official_sym, safe="&-")
     soup = None
@@ -2153,7 +2147,6 @@ def fetch_stock_company_and_fundamentals(symbol):
             if sh_data:
                 result["shareholding_df"] = pd.DataFrame(sh_data)
 
-        # Guaranteed Free Float fallback via Screener Market Cap / Price × (1 - Promoter%)
         if result["free_float_str"] == "N/A":
             mcap_cr = _parse_numeric_str(result["ratios"].get("Market Cap"))
             curr_p = _parse_numeric_str(result["ratios"].get("Current Price"))
@@ -2165,13 +2158,12 @@ def fetch_stock_company_and_fundamentals(symbol):
     return result
 
 
-def fetch_peer_group_table(symbol, peer_level="Basic Industry", vol_period_days=60, rank_by="Composite"):
+def fetch_peer_group_table(symbol, peer_level="Basic Industry", vol_period_days=60):
     """
     Fetches full Screener-equivalent live metrics for every NSE stock in the same
-    Basic Industry / Industry / Sector, computes Composite Peer Score (1-99) and Peer Rank
-    based on `rank_by` ('Composite', 'RS Rating', 'EPS Growth', 'Market Cap'),
-    and pins the searched stock to Row 1.
-    Returns (peer_df, target_classification_dict, group_name, target_rank, total_peers).
+    Basic Industry / Industry / Sector, sorted strictly by full-NSE RS Rating desc
+    (with searched stock pinned to Row 1).
+    Returns (peer_df, target_classification_dict, group_name, total_peers).
     """
     merged_master, rename_map = get_merged_classification_master()
     norm_master, norm_rename, _ = _build_symbol_lookup_indexes(merged_master, rename_map)
@@ -2216,10 +2208,10 @@ def fetch_peer_group_table(symbol, peer_level="Basic Industry", vol_period_days=
             market="india",
         )
     except Exception:
-        return pd.DataFrame(), target_entry, group_name, None, 0
+        return pd.DataFrame(), target_entry, group_name, 0
 
     if df.empty:
-        return pd.DataFrame(), target_entry, group_name, None, 0
+        return pd.DataFrame(), target_entry, group_name, 0
 
     df = df[df["exchange"] == "NSE"].drop_duplicates(subset=["name"], keep="first").copy()
     df = apply_sector_industry_mapping(df)
@@ -2254,61 +2246,240 @@ def fetch_peer_group_table(symbol, peer_level="Basic Industry", vol_period_days=
     ]:
         df[disp_c] = pd.to_numeric(df[tv_c], errors="coerce").round(2) if tv_c in df.columns else None
 
-    # Composite Peer Strength Score (1-99): RS 45% + EPS 15% + Sales 15% + 1M/3M Momentum 15% + Market Cap 10%
-    rs_p = pd.to_numeric(df["RS Rating"], errors="coerce").rank(pct=True)
-    eps_p = pd.to_numeric(df["EPS Q YoY %"], errors="coerce").rank(pct=True)
-    sales_p = pd.to_numeric(df["Sales Q YoY %"], errors="coerce").rank(pct=True)
-    mom_raw = pd.concat([
-        pd.to_numeric(df["Perf % 1M"], errors="coerce"),
-        pd.to_numeric(df["Perf % 3M"], errors="coerce"),
-    ], axis=1).mean(axis=1)
-    mom_p = mom_raw.rank(pct=True)
-    mcap_p = pd.to_numeric(df["Market Cap (₹ Cr)"], errors="coerce").rank(pct=True)
-
-    comp_pairs = [
-        (rs_p, 0.45),
-        (eps_p, 0.15),
-        (sales_p, 0.15),
-        (mom_p, 0.15),
-        (mcap_p, 0.10),
-    ]
-    w_sum = pd.Series(0.0, index=df.index)
-    v_sum = pd.Series(0.0, index=df.index)
-    for ser, w in comp_pairs:
-        valid = ser.notna()
-        v_sum = v_sum + ser.fillna(0.0) * w
-        w_sum = w_sum + valid.astype(float) * w
-
-    comp_raw = (v_sum / w_sum.where(w_sum > 0)).fillna(0.0)
-    df["Peer Score"] = ((comp_raw.rank(pct=True) * 98.0) + 1.0).round().clip(1, 99).astype("Int64")
-
-    df["_comp_sort"] = df["Peer Score"].fillna(-1).astype(float)
+    target_norm = _norm_sym(symbol)
+    df["_is_target"] = df["_norm_name"] == target_norm
     df["_rs_sort"] = df["RS Rating"].fillna(-1).astype(float)
-    df["_eps_sort"] = pd.to_numeric(df["EPS Q YoY %"], errors="coerce").fillna(-1e9)
     df["_mcap_sort"] = df["Market Cap (₹ Cr)"].fillna(-1).astype(float)
 
-    if rank_by == "RS Rating":
-        sort_cols = ["_rs_sort", "_comp_sort", "_mcap_sort"]
-    elif rank_by == "EPS Growth":
-        sort_cols = ["_eps_sort", "_rs_sort", "_mcap_sort"]
-    elif rank_by == "Market Cap":
-        sort_cols = ["_mcap_sort", "_rs_sort"]
-    else:
-        sort_cols = ["_comp_sort", "_rs_sort", "_mcap_sort"]
-
-    df = df.sort_values(by=sort_cols, ascending=[False] * len(sort_cols)).reset_index(drop=True)
-    df["Peer Rank"] = range(1, len(df) + 1)
-
-    target_norm = _norm_sym(symbol)
-    target_match = df[df["_norm_name"] == target_norm]
-    target_rank = int(target_match.iloc[0]["Peer Rank"]) if not target_match.empty else None
-    total_peers = len(df)
-
-    df["_is_target"] = df["_norm_name"] == target_norm
-    df = df.sort_values(by=["_is_target", "Peer Rank"], ascending=[False, True]).reset_index(drop=True)
+    # Pin searched stock to Row 1, then sort all peers strictly by RS Rating desc
+    df = df.sort_values(
+        by=["_is_target", "_rs_sort", "_mcap_sort"],
+        ascending=[False, False, False],
+    ).reset_index(drop=True)
 
     df["TV_Symbol"] = df["exchange"] + ":" + df["name"]
     df["TV_Link"] = "https://www.tradingview.com/chart/?symbol=" + df["TV_Symbol"]
     df["Screener_Link"] = build_screener_url_series(df["name"])
 
-    return df, target_entry, group_name, target_rank, total_peers
+    return df, target_entry, group_name, len(df)
+
+
+# ==========================================
+# SECTOR & INDUSTRY ANALYTICS ENGINE
+# ==========================================
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_nse_analytics_universe():
+    """
+    Single fast cached TradingView snapshot across the entire active NSE equity universe
+    powering ChartsMaze-style Sector/Industry Graphical Analytics and the Full Rotation Leaderboard.
+    """
+    select_cols = (
+        ["name", "close", "change", "high", "low", "open", "volume", "market_cap_basic",
+         "average_volume_30d_calc", "average_volume_60d_calc", "relative_volume_10d_calc",
+         "ADR", "price_52_week_high", "price_52_week_low",
+         "EMA21", "EMA20", "SMA20", "SMA50", "SMA200",
+         "exchange", "type", "ipo_offer_date", "offer_date", "recent_ipo_date",
+         "ipo_date", "listing_date", "Perf.W", "Perf.1M", "Perf.3M", "Perf.6M", "Perf.YTD", "Perf.Y"]
+        + EPS_Q_ALIASES + SALES_Q_ALIASES
+    )
+
+    try:
+        df = fetch_tv_scanner(
+            columns=select_cols,
+            filters=[
+                {"left": "exchange", "operation": "equal", "right": "NSE"},
+                {"left": "type", "operation": "equal", "right": "stock"},
+            ],
+            sort_by="market_cap_basic",
+            sort_order="desc",
+            limit=5000,
+            market="india",
+        )
+    except Exception:
+        return pd.DataFrame()
+
+    if df.empty:
+        return pd.DataFrame()
+
+    df = df[df["exchange"] == "NSE"].copy()
+    if "type" in df.columns:
+        df = df[df["type"] == "stock"]
+    df = df.drop_duplicates(subset=["name"], keep="first")
+
+    num_cols = [
+        "close", "change", "high", "low", "open", "volume", "market_cap_basic",
+        "average_volume_30d_calc", "average_volume_60d_calc", "relative_volume_10d_calc",
+        "ADR", "price_52_week_high", "price_52_week_low",
+        "EMA21", "EMA20", "SMA20", "SMA50", "SMA200",
+        "Perf.W", "Perf.1M", "Perf.3M", "Perf.6M", "Perf.YTD", "Perf.Y",
+    ]
+    for c in num_cols:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+
+    df = df[df["close"] > 0].copy()
+    df = apply_sector_industry_mapping(df)
+
+    rs_map = get_nse_rs_rating_map()
+    df["_norm_name"] = df["name"].apply(_norm_sym)
+    df["RS Rating"] = (
+        df["name"].astype(str).str.upper().map(rs_map)
+        .fillna(df["_norm_name"].map(rs_map))
+        .astype("Int64")
+    )
+
+    df["Close"] = df["close"].round(2)
+    df["Change %"] = df["change"].round(2)
+    df["ADR %"] = ((df["ADR"] / df["close"]) * 100).round(2)
+    df["Market Cap (₹ Cr)"] = (df["market_cap_basic"] / 10_000_000).round(2)
+    df["60D Close×AvgVol (₹ Cr)"] = ((df["close"] * df["average_volume_60d_calc"]) / 10_000_000).round(2)
+    df["Rel Vol"] = df["relative_volume_10d_calc"].round(2)
+    df["EPS Q YoY %"] = coalesce_columns(df, EPS_Q_ALIASES).round(2)
+    df["Sales Q YoY %"] = coalesce_columns(df, SALES_Q_ALIASES).round(2)
+    df = add_clean_ipo_date_col(df)
+
+    for tv_c, disp_c in [
+        ("Perf.W", "Perf % 1W"), ("Perf.1M", "Perf % 1M"),
+        ("Perf.3M", "Perf % 3M"), ("Perf.6M", "Perf % 6M"),
+        ("Perf.YTD", "Perf % YTD"), ("Perf.Y", "Perf % 1Y"),
+    ]:
+        df[disp_c] = df[tv_c].round(2) if tv_c in df.columns else np.nan
+
+    # Distance from 52-Week High (positive %, e.g. 8.5 means 8.5% below 52W High)
+    hi52 = df["price_52_week_high"].where(df["price_52_week_high"] > 0)
+    df["Pct Below 52W High"] = (((hi52 - df["close"]) / hi52) * 100.0).clip(lower=0.0).round(2)
+
+    # Moving average breadth booleans (EMA21 with graceful EMA20 fallback)
+    ema21_ref = coalesce_columns(df, ["EMA21", "EMA20"])
+    df["_above_ema21"] = (df["close"] > ema21_ref).fillna(False)
+    df["_above_sma20"] = (df["close"] > df["SMA20"]).fillna(False) if "SMA20" in df.columns else False
+    df["_above_sma50"] = (df["close"] > df["SMA50"]).fillna(False) if "SMA50" in df.columns else False
+    df["_above_sma200"] = (df["close"] > df["SMA200"]).fillna(False) if "SMA200" in df.columns else False
+
+    df["TV_Symbol"] = df["exchange"] + ":" + df["name"]
+    df["TV_Link"] = "https://www.tradingview.com/chart/?symbol=" + df["TV_Symbol"]
+    df["Screener_Link"] = build_screener_url_series(df["name"])
+
+    return df
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_synthetic_group_chart_data(symbols_tuple, benchmark_ticker="^CRSLDX", period="5y", interval="1d"):
+    """
+    Constructs an Equal-Weighted Synthetic OHLC Index (rebased to 100) from up to 15 top liquid
+    constituents of a Sector / Industry / Basic Industry, paired with aggregate Rupee Turnover (₹ Cr)
+    as the volume series and benchmark closes for RS Line plotting in Lightweight Charts v5.
+    """
+    if not symbols_tuple:
+        return pd.DataFrame(), pd.DataFrame(), []
+
+    yf_tickers = []
+    for s in symbols_tuple[:15]:
+        off = resolve_official_nse_symbol(s)
+        if off:
+            t = f"{off}.NS"
+            if t not in yf_tickers:
+                yf_tickers.append(t)
+
+    if not yf_tickers:
+        return pd.DataFrame(), pd.DataFrame(), []
+
+    dl_period = "10y" if interval == "1wk" else ("5y" if period != "5Y" else "10y")
+
+    try:
+        raw = yf.download(yf_tickers, period=dl_period, interval=interval, progress=False, auto_adjust=True)
+    except Exception:
+        return pd.DataFrame(), pd.DataFrame(), []
+
+    if raw is None or raw.empty:
+        return pd.DataFrame(), pd.DataFrame(), []
+
+    # Build aligned Open, High, Low, Close, Volume DataFrames across constituents
+    if len(yf_tickers) == 1:
+        df_single = _flatten_yf_df(raw)
+        if df_single.empty:
+            return pd.DataFrame(), pd.DataFrame(), []
+        t0 = yf_tickers[0]
+        df_o = pd.DataFrame({t0: df_single["Open"]})
+        df_h = pd.DataFrame({t0: df_single["High"]})
+        df_l = pd.DataFrame({t0: df_single["Low"]})
+        df_c = pd.DataFrame({t0: df_single["Close"]})
+        df_v = pd.DataFrame({t0: df_single["Volume"]})
+    else:
+        if not isinstance(raw.columns, pd.MultiIndex):
+            return pd.DataFrame(), pd.DataFrame(), []
+        lvl0 = raw.columns.get_level_values(0)
+        if "Close" not in lvl0:
+            return pd.DataFrame(), pd.DataFrame(), []
+        df_c = raw["Close"].copy()
+        df_o = raw["Open"].copy() if "Open" in lvl0 else df_c.copy()
+        df_h = raw["High"].copy() if "High" in lvl0 else df_c.copy()
+        df_l = raw["Low"].copy() if "Low" in lvl0 else df_c.copy()
+        df_v = raw["Volume"].copy() if "Volume" in lvl0 else pd.DataFrame(0.0, index=df_c.index, columns=df_c.columns)
+
+    for mat in (df_o, df_h, df_l, df_c, df_v):
+        if mat.index.tz is not None:
+            mat.index = mat.index.tz_localize(None)
+
+    df_c = df_c.dropna(how="all").sort_index()
+    if df_c.empty or len(df_c) < 10:
+        return pd.DataFrame(), pd.DataFrame(), []
+
+    # Keep constituents with at least 20 valid bars
+    valid_cols = [c for c in df_c.columns if df_c[c].notna().sum() >= 20]
+    if not valid_cols:
+        valid_cols = list(df_c.columns)
+
+    df_c = df_c[valid_cols].ffill(limit=3)
+    df_o = df_o.reindex(index=df_c.index, columns=valid_cols).fillna(df_c)
+    df_h = df_h.reindex(index=df_c.index, columns=valid_cols).fillna(df_c)
+    df_l = df_l.reindex(index=df_c.index, columns=valid_cols).fillna(df_c)
+    df_v = df_v.reindex(index=df_c.index, columns=valid_cols).fillna(0.0)
+
+    prev_c = df_c.shift(1)
+    # Clamp single-stock daily returns to [-0.25, +0.25] so stray data glitches never spike the group index
+    ret_c = ((df_c / prev_c) - 1.0).clip(-0.25, 0.25)
+    ret_o = ((df_o / prev_c) - 1.0).clip(-0.25, 0.25)
+    ret_h = ((df_h / prev_c) - 1.0).clip(-0.25, 0.25)
+    ret_l = ((df_l / prev_c) - 1.0).clip(-0.25, 0.25)
+
+    mean_ret_c = ret_c.mean(axis=1, skipna=True).fillna(0.0)
+    mean_ret_o = ret_o.mean(axis=1, skipna=True).fillna(0.0)
+    mean_ret_h = ret_h.mean(axis=1, skipna=True).fillna(mean_ret_c)
+    mean_ret_l = ret_l.mean(axis=1, skipna=True).fillna(mean_ret_c)
+
+    idx_close = 100.0 * (1.0 + mean_ret_c).cumprod()
+    idx_prev = idx_close.shift(1).fillna(100.0)
+
+    idx_open = idx_prev * (1.0 + mean_ret_o)
+    raw_high = idx_prev * (1.0 + mean_ret_h)
+    raw_low = idx_prev * (1.0 + mean_ret_l)
+
+    idx_high = np.maximum.reduce([idx_open.values, idx_close.values, raw_high.values])
+    idx_low = np.minimum.reduce([idx_open.values, idx_close.values, raw_low.values])
+
+    # Aggregate daily Rupee Turnover (in ₹ Lakhs -> clean scaling in Lightweight Charts volume formatter)
+    turnover_inr = (df_c.fillna(0.0) * df_v.fillna(0.0)).sum(axis=1)
+
+    df_syn = pd.DataFrame({
+        "Open": idx_open.values,
+        "High": idx_high,
+        "Low": idx_low,
+        "Close": idx_close.values,
+        "Volume": turnover_inr.values,
+    }, index=df_c.index).dropna(subset=["Close"])
+
+    df_bench = pd.DataFrame()
+    if benchmark_ticker and not df_syn.empty:
+        if benchmark_ticker == "NIFTYMIDSML400_AUTO":
+            df_bench = _fetch_midsmallcap400_df(dl_period=dl_period, interval=interval)
+        else:
+            try:
+                raw_b = yf.download(benchmark_ticker, period=dl_period, interval=interval, progress=False, auto_adjust=True)
+                df_bench = _flatten_yf_df(raw_b)
+            except Exception:
+                df_bench = pd.DataFrame()
+
+    used_syms = [c.replace(".NS", "") for c in valid_cols]
+    return df_syn, df_bench, used_syms
