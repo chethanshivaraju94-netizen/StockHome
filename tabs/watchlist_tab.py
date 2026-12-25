@@ -6,11 +6,15 @@ from modules.config import parse_pasted_tickers, parse_table_selection_multi
 from modules.data import (
     fetch_watchlist_enrichMENT,
     get_nse_circuit_bands,
+    get_nse_rs_rating_map,
     apply_sector_industry_mapping,
     sync_missing_classifications,
     build_screener_url_series,
+    resolve_official_nse_symbol,
+    normalize_ticker_key,
 )
 from modules.styling import get_left_aligned_column_config, is_circuit_stock_badge
+from modules.chart_grid import render_chart_grid_view
 from modules.state import save_watchlists
 from modules.ai_analyst import (
     show_fundamental_modal,
@@ -66,8 +70,25 @@ def cb_jump_rank(wl_name, sym, target_rank):
         save_watchlists(st.session_state.watchlists)
 
 
+def _wl_chart_meta_badge(row):
+    """Builds a compact verdict/catalyst badge for Watchlist Chart View cards."""
+    parts = []
+    f_txt = str(row.get("Fundamental", ""))
+    if "PASS" in f_txt:
+        parts.append("🟢 PASS")
+    elif "WATCHLIST" in f_txt:
+        parts.append("🟡 WATCH")
+    elif "FAIL" in f_txt:
+        parts.append("🔴 FAIL")
+
+    c_txt = str(row.get("Catalyst", ""))
+    if "Available" in c_txt:
+        parts.append("💎")
+    return " ".join(parts)
+
+
 def render_watchlist_tab():
-    st.subheader("⭐ Multi-Watchlist Studio (Bypasses TV Free Tier 30-Symbol Cap)")
+    st.subheader("⭐ Watchlists Studio (Multi-Watchlist & TV Free-Tier Bridge)")
 
     col_sel, col_new, col_del = st.columns([2.4, 1.8, 0.8])
     with col_sel:
@@ -301,8 +322,13 @@ def render_watchlist_tab():
         merged_df["_is_circuit_badge"] = merged_df.apply(lambda r: is_circuit_stock_badge(r, nse_bands_map), axis=1)
         merged_df["name"] = merged_df["name"].where(~merged_df["_is_circuit_badge"], merged_df["name"] + " 🚨")
 
-        rs_map = st.session_state.get("rs_rating_map", {})
-        merged_df["RS Rating"] = merged_df["_clean_name"].map(rs_map).fillna("N/A")
+        rs_map = st.session_state.get("rs_rating_map") or get_nse_rs_rating_map()
+        st.session_state.rs_rating_map = rs_map
+        merged_df["RS Rating"] = (
+            merged_df["_clean_name"].map(rs_map)
+            .fillna(merged_df["_clean_name"].apply(normalize_ticker_key).map(rs_map))
+            .astype("Int64")
+        )
 
         # Fundamental Mapping
         merged_df["Fundamental"] = merged_df["_clean_name"].map(
@@ -477,103 +503,144 @@ def render_watchlist_tab():
                 merged_df[temp_col] = pd.to_numeric(merged_df[sort_by_wl], errors="coerce")
             merged_df = merged_df.sort_values(by=temp_col, ascending=sort_asc_wl, na_position="last").drop(columns=[temp_col])
 
-        st.markdown(f"### ⭐ Watchlist: **{active_wl}** ({len(merged_df)} Stocks)")
-        st.caption("💡 **Watchlist Color Legend:** 🔵 Post Breakout Monitor | 🟢 Focus List | 🟡 Weekly Focus | 🟠 Scan Bulk | 🔴 Sold Stocks | 🟣 Custom | 🚨 **Circuit Band / Freeze**")
-
-        wl_table_event = st.dataframe(
-            merged_df[wl_cols],
-            use_container_width=True,
-            hide_index=True,
-            height=460,
-            on_select="rerun",
-            selection_mode="multi-row",
-            column_config=get_left_aligned_column_config(wl_cols),
-            key=f"wl_manage_table_{wsc}",
-        )
-
-        sel_symbols = parse_table_selection_multi(wl_table_event, merged_df, "TV_Symbol")
-
-        st.markdown("---")
-        wf_col1, wf_col_cat, wf_col2, wf_col3 = st.columns([1.8, 1.8, 1.0, 1.4])
-        with wf_col1:
-            if len(sel_symbols) == 1:
-                active_sym_wl = sel_symbols[0]
-                clean_wl_sym_name = active_sym_wl.split(":")[-1].strip().upper()
-                if st.button(f"📖 Fundamental ({clean_wl_sym_name})", type="primary", use_container_width=True, key=f"fund_btn_view_wl_{wsc}"):
-                    show_fundamental_modal(active_sym_wl)
-            else:
-                st.button("📖 Select 1 to View", type="secondary", disabled=True, use_container_width=True, key=f"fund_btn_view_wl_dis_{wsc}")
-
-        with wf_col_cat:
-            if len(sel_symbols) == 1:
-                active_sym_wl = sel_symbols[0]
-                clean_wl_sym_name = active_sym_wl.split(":")[-1].strip().upper()
-                if st.button(f"💎 Catalyst ({clean_wl_sym_name})", type="primary", use_container_width=True, key=f"cat_btn_view_wl_{wsc}"):
-                    show_catalyst_modal(active_sym_wl)
-            else:
-                st.button("💎 Select 1 to View", type="secondary", disabled=True, use_container_width=True, key=f"cat_btn_view_wl_dis_{wsc}")
-
-        with wf_col2:
-            force_reanalyze_wl = st.checkbox(
-                "Force Re-Analyze",
-                value=False,
-                key=f"force_wl_{wsc}",
-                help="If checked, AI will re-fetch Screener PDFs even if a report already exists.",
-            )
-        with wf_col3:
-            run_batch_wl = st.button(
-                f"⚡ Analyze Batch ({len(sel_symbols)})",
-                type="primary",
-                use_container_width=True,
-                disabled=len(sel_symbols) == 0,
-                key=f"fund_btn_run_wl_{wsc}",
-            )
-
-        if run_batch_wl and len(sel_symbols) > 0:
-            with st.status("🧠 Minervini Fundamental AI Analyst — Active Queue", expanded=True) as status_box_wl:
-                p_bar = st.progress(0.0)
-                for idx, sym in enumerate(sel_symbols):
-                    clean_sym = sym.split(":")[-1].strip().upper()
-                    if clean_sym in st.session_state.fundamental_reports and not force_reanalyze_wl:
-                        status_box_wl.write(f"⏩ **[{idx + 1}/{len(sel_symbols)}] {clean_sym}:** Report already exists in Database.")
-                    else:
-                        status_box_wl.write(f"⚙️ **[{idx + 1}/{len(sel_symbols)}] {clean_sym}:** Downloading Screener.in PDFs & Running AI...")
-                        run_gemini_fundamental_analysis(clean_sym, st.session_state.fundamental_reports, status_log=status_box_wl)
-                    p_bar.progress((idx + 1) / len(sel_symbols))
-                status_box_wl.update(label="✅ Batch AI Analysis Complete! Updating Table...", state="complete", expanded=True)
-                time.sleep(1.5)
-                st.rerun()
-
-        c_rem, c_clr, c_promo_sel, c_promo_btn = st.columns([1.5, 1.2, 2.0, 1.5])
-        with c_rem:
-            if st.button(f"🗑️ Remove Selected ({len(sel_symbols)})", type="secondary", use_container_width=True, disabled=len(sel_symbols) == 0):
-                for sym in sel_symbols:
-                    if sym in st.session_state.watchlists[active_wl]:
-                        st.session_state.watchlists[active_wl].remove(sym)
-                save_watchlists(st.session_state.watchlists)
-                st.rerun()
-        with c_clr:
-            if st.button("🧹 Clear Selection", type="secondary", use_container_width=True, disabled=len(sel_symbols) == 0, key="clear_wl_sel_btn"):
-                st.session_state.wl_sel_counter += 1
-                st.rerun()
-        with c_promo_sel:
-            promo_target = st.selectbox(
-                "Promote Selected To Target Watchlist:",
-                options=([name for name in wl_names if name != active_wl] if len(wl_names) > 1 else wl_names),
-                key="promo_target_select",
+        # Watchlist Header + Table / Chart View Switch
+        wh1, wh2 = st.columns([2.8, 1.2])
+        with wh1:
+            st.markdown(f"### ⭐ Watchlist: **{active_wl}** ({len(merged_df)} Stocks)")
+        with wh2:
+            st.write("")
+            wl_view_mode = st.radio(
+                "Watchlist Display Mode",
+                options=["📋 Table View", "📈 Chart View"],
+                horizontal=True,
+                key=f"wl_view_mode_{normalize_ticker_key(active_wl)}_{wsc}",
                 label_visibility="collapsed",
             )
-        with c_promo_btn:
-            if st.button(f"➡️ Promote Selected ({len(sel_symbols)})", type="primary", use_container_width=True, disabled=len(sel_symbols) == 0):
-                target_list = st.session_state.watchlists[promo_target]
-                cnt = 0
-                for sym in sel_symbols:
-                    if sym not in target_list:
-                        target_list.append(sym)
-                        cnt += 1
-                save_watchlists(st.session_state.watchlists)
-                st.success(f"✅ Promoted {cnt} stocks to **{promo_target}**!")
-                st.rerun()
+
+        sel_symbols = []
+        if wl_view_mode == "📈 Chart View":
+            render_chart_grid_view(
+                merged_df,
+                key_prefix=f"wl_{normalize_ticker_key(active_wl)}_{wsc}",
+                symbol_col="TV_Symbol",
+                fallback_symbol_col="_clean_name",
+                rs_col="RS Rating",
+                chg_col="Change %",
+                close_col="Close",
+                subtitle_col="Basic Industry",
+                meta_badge_fn=_wl_chart_meta_badge,
+                default_per_page=8,
+                default_cols=2,
+                show_watchlist_add=True,
+            )
+        else:
+            st.caption("💡 **Watchlist Color Legend:** 🔵 Post Breakout Monitor | 🟢 Focus List | 🟡 Weekly Focus | 🟠 Scan Bulk | 🔴 Sold Stocks | 🟣 Custom | 🚨 **Circuit Band / Freeze**")
+
+            wl_table_event = st.dataframe(
+                merged_df[wl_cols],
+                use_container_width=True,
+                hide_index=True,
+                height=460,
+                on_select="rerun",
+                selection_mode="multi-row",
+                column_config=get_left_aligned_column_config(wl_cols),
+                key=f"wl_manage_table_{wsc}",
+            )
+
+            sel_symbols = parse_table_selection_multi(wl_table_event, merged_df, "TV_Symbol")
+
+            st.markdown("---")
+            wf_col0, wf_col1, wf_col_cat, wf_col2, wf_col3 = st.columns([1.3, 1.5, 1.5, 1.0, 1.3])
+            with wf_col0:
+                if len(sel_symbols) == 1:
+                    jump_sym_wl = resolve_official_nse_symbol(sel_symbols[0])
+                    if st.button(f"🔍 Research {jump_sym_wl}", type="primary", use_container_width=True, key=f"wl_jump_res_{wsc}"):
+                        st.session_state._pending_research_sym = jump_sym_wl
+                        st.session_state._switch_to_research_tab = True
+                        st.session_state._research_scroll_top = True
+                        st.rerun()
+                else:
+                    st.button("🔍 Research (Select 1)", type="secondary", disabled=True, use_container_width=True, key=f"wl_jump_res_dis_{wsc}")
+
+            with wf_col1:
+                if len(sel_symbols) == 1:
+                    active_sym_wl = sel_symbols[0]
+                    clean_wl_sym_name = active_sym_wl.split(":")[-1].strip().upper()
+                    if st.button(f"📖 Fundamental ({clean_wl_sym_name})", type="primary", use_container_width=True, key=f"fund_btn_view_wl_{wsc}"):
+                        show_fundamental_modal(active_sym_wl)
+                else:
+                    st.button("📖 Fundamental (Select 1)", type="secondary", disabled=True, use_container_width=True, key=f"fund_btn_view_wl_dis_{wsc}")
+
+            with wf_col_cat:
+                if len(sel_symbols) == 1:
+                    active_sym_wl = sel_symbols[0]
+                    clean_wl_sym_name = active_sym_wl.split(":")[-1].strip().upper()
+                    if st.button(f"💎 Catalyst ({clean_wl_sym_name})", type="primary", use_container_width=True, key=f"cat_btn_view_wl_{wsc}"):
+                        show_catalyst_modal(active_sym_wl)
+                else:
+                    st.button("💎 Catalyst (Select 1)", type="secondary", disabled=True, use_container_width=True, key=f"cat_btn_view_wl_dis_{wsc}")
+
+            with wf_col2:
+                force_reanalyze_wl = st.checkbox(
+                    "Force Re-Analyze",
+                    value=False,
+                    key=f"force_wl_{wsc}",
+                    help="If checked, AI will re-fetch Screener PDFs even if a report already exists.",
+                )
+            with wf_col3:
+                run_batch_wl = st.button(
+                    f"⚡ Analyze Batch ({len(sel_symbols)})",
+                    type="primary",
+                    use_container_width=True,
+                    disabled=len(sel_symbols) == 0,
+                    key=f"fund_btn_run_wl_{wsc}",
+                )
+
+            if run_batch_wl and len(sel_symbols) > 0:
+                with st.status("🧠 Minervini Fundamental AI Analyst — Active Queue", expanded=True) as status_box_wl:
+                    p_bar = st.progress(0.0)
+                    for idx, sym in enumerate(sel_symbols):
+                        clean_sym = sym.split(":")[-1].strip().upper()
+                        if clean_sym in st.session_state.fundamental_reports and not force_reanalyze_wl:
+                            status_box_wl.write(f"⏩ **[{idx + 1}/{len(sel_symbols)}] {clean_sym}:** Report already exists in Database.")
+                        else:
+                            status_box_wl.write(f"⚙️ **[{idx + 1}/{len(sel_symbols)}] {clean_sym}:** Downloading Screener.in PDFs & Running AI...")
+                            run_gemini_fundamental_analysis(clean_sym, st.session_state.fundamental_reports, status_log=status_box_wl)
+                        p_bar.progress((idx + 1) / len(sel_symbols))
+                    status_box_wl.update(label="✅ Batch AI Analysis Complete! Updating Table...", state="complete", expanded=True)
+                    time.sleep(1.5)
+                    st.rerun()
+
+            c_rem, c_clr, c_promo_sel, c_promo_btn = st.columns([1.5, 1.2, 2.0, 1.5])
+            with c_rem:
+                if st.button(f"🗑️ Remove Selected ({len(sel_symbols)})", type="secondary", use_container_width=True, disabled=len(sel_symbols) == 0):
+                    for sym in sel_symbols:
+                        if sym in st.session_state.watchlists[active_wl]:
+                            st.session_state.watchlists[active_wl].remove(sym)
+                    save_watchlists(st.session_state.watchlists)
+                    st.rerun()
+            with c_clr:
+                if st.button("🧹 Clear Selection", type="secondary", use_container_width=True, disabled=len(sel_symbols) == 0, key="clear_wl_sel_btn"):
+                    st.session_state.wl_sel_counter += 1
+                    st.rerun()
+            with c_promo_sel:
+                promo_target = st.selectbox(
+                    "Promote Selected To Target Watchlist:",
+                    options=([name for name in wl_names if name != active_wl] if len(wl_names) > 1 else wl_names),
+                    key="promo_target_select",
+                    label_visibility="collapsed",
+                )
+            with c_promo_btn:
+                if st.button(f"➡️ Promote Selected ({len(sel_symbols)})", type="primary", use_container_width=True, disabled=len(sel_symbols) == 0):
+                    target_list = st.session_state.watchlists[promo_target]
+                    cnt = 0
+                    for sym in sel_symbols:
+                        if sym not in target_list:
+                            target_list.append(sym)
+                            cnt += 1
+                    save_watchlists(st.session_state.watchlists)
+                    st.success(f"✅ Promoted {cnt} stocks to **{promo_target}**!")
+                    st.rerun()
 
         st.markdown("---")
 
@@ -596,7 +663,7 @@ def render_watchlist_tab():
 
         wl_s1, wl_s2 = st.columns([1.5, 3.5])
         with wl_s1:
-            st.selectbox("🔀 Sort Watchlist By (Updates Hot-Swap):", options=sort_cols_wl, key=f"wl_sort_{wsc}")
+            st.selectbox("🔀 Sort Watchlist By (Updates Table, Chart View & Hot-Swap):", options=sort_cols_wl, key=f"wl_sort_{wsc}")
         with wl_s2:
             st.write("")
             st.write("")
