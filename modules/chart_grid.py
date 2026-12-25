@@ -1,0 +1,875 @@
+import json
+import math
+import re
+import numpy as np
+import pandas as pd
+import streamlit as st
+import streamlit.components.v1 as components
+from modules.data import (
+    BENCHMARK_TICKER_MAP,
+    fetch_batch_chart_ohlcv,
+    fetch_benchmark_ohlcv,
+    resolve_official_nse_symbol,
+    normalize_ticker_key,
+    build_screener_url,
+    get_nse_rs_rating_map,
+)
+from modules.state import DEFAULT_CHART_SETTINGS, save_watchlists
+
+
+def _safe_num(val):
+    if val is None or pd.isna(val):
+        return None
+    f = float(val)
+    return round(f, 4) if math.isfinite(f) else None
+
+
+def _extract_clean_symbol(raw_val):
+    """Strips exchange prefixes, watchlist dots, star/alarm emojis, and whitespace."""
+    if raw_val is None or pd.isna(raw_val):
+        return ""
+    s = str(raw_val).split(":")[-1].strip().upper()
+    m = re.search(r"[A-Z0-9][A-Z0-9&._-]*", s)
+    return m.group(0) if m else ""
+
+
+def render_mini_lightweight_chart(
+    symbol,
+    df_full,
+    df_bench,
+    cfg,
+    rs_rating=None,
+    interval_override="1 Day",
+    date_range_override="6M",
+    show_rs_override=True,
+    wheel_zoom=False,
+    price_lines=None,
+    height=350,
+    chart_uid="grid",
+):
+    """
+    Renders a lightweight interactive TradingView Lightweight Charts v5.2.0 card optimized
+    for multi-chart grids (with optional horizontal price_lines for Tradebook Buy/SL overlays).
+    """
+    if df_full is None or df_full.empty:
+        st.caption(f"⚠️ Chart data unavailable for {symbol}.")
+        return
+
+    is_weekly = interval_override == "1 Week"
+    df = df_full.copy()
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    if df.empty:
+        st.caption(f"⚠️ Chart data empty for {symbol}.")
+        return
+
+    # 1. Moving Averages (uses all 5 slots from saved Chart Settings)
+    ma_configs = []
+    for i in range(1, 6):
+        if cfg.get(f"ma{i}_en", False):
+            m_len = max(2, int(cfg.get(f"ma{i}_len", 50)))
+            m_type = cfg.get(f"ma{i}_type", "SMA")
+            col = f"_ma_{i}"
+            if m_type == "EMA":
+                df[col] = df["Close"].ewm(span=m_len, adjust=False).mean()
+            else:
+                df[col] = df["Close"].rolling(m_len, min_periods=min(5, m_len)).mean()
+            ma_configs.append({
+                "key": col,
+                "label": f"{m_type}{m_len}",
+                "color": cfg.get(f"ma{i}_color", "#2563EB"),
+            })
+
+    # 2. Volume MA + Pocket Pivots
+    vol_ma_len = max(5, int(cfg.get("vol_ma_len", 30)))
+    df["_vol_ma"] = df["Volume"].fillna(0.0).rolling(vol_ma_len, min_periods=5).mean()
+
+    prev_c = df["Close"].shift(1)
+    is_down = df["Close"] < prev_c
+    down_vol = df["Volume"].fillna(0.0).where(is_down, 0.0)
+    max_down_vol_10 = down_vol.shift(1).rolling(10, min_periods=3).max()
+    bar_range = (df["High"] - df["Low"]).replace(0, np.nan)
+    close_pos = (df["Close"] - df["Low"]) / bar_range
+    df["_is_pp"] = (df["Close"] > prev_c) & (df["Volume"] > max_down_vol_10) & (close_pos >= 0.50)
+
+    # 3. Relative Strength Line vs Benchmark
+    show_rs = (
+        bool(show_rs_override)
+        and cfg.get("rs_benchmark", "None") != "None"
+        and df_bench is not None
+        and not df_bench.empty
+    )
+    if show_rs:
+        bench_c = df_bench["Close"].reindex(df.index, method="ffill").bfill()
+        df["_rs_line"] = (df["Close"] / bench_c) * 100.0
+        rs_lb = 52 if is_weekly else 252
+        df["_rs_new_hi"] = df["_rs_line"] >= df["_rs_line"].rolling(rs_lb, min_periods=20).max()
+
+    bars_per_range = (
+        {"3M": 13, "6M": 26, "1Y": 52, "2Y": 104}
+        if is_weekly
+        else {"3M": 63, "6M": 126, "1Y": 252, "2Y": 504}
+    )
+    init_bars = bars_per_range.get(date_range_override, 26 if is_weekly else 126)
+
+    # 4. Serialize series data
+    candles = []
+    line_close = []
+    vol_data = []
+    vol_ma_data = []
+    rs_data = []
+    rs_markers = []
+    ma_series_payload = [{"label": m["label"], "color": m["color"], "data": []} for m in ma_configs]
+    hud_map = {}
+
+    show_markers = bool(cfg.get("scanner_markers", True))
+    vol_up_c = cfg.get("vol_up_color", "#26A69A")
+    vol_dn_c = cfg.get("vol_down_color", "#EF5350")
+    pp_c = cfg.get("pp_color", "#2563EB")
+
+    prev_close_val = None
+    for dt_idx, row in df.iterrows():
+        t_str = dt_idx.strftime("%Y-%m-%d")
+        o = _safe_num(row["Open"])
+        h = _safe_num(row["High"])
+        l = _safe_num(row["Low"])
+        c = _safe_num(row["Close"])
+        v = _safe_num(row["Volume"]) or 0.0
+        if None in (o, h, l, c):
+            continue
+
+        candles.append({"time": t_str, "open": o, "high": h, "low": l, "close": c})
+        line_close.append({"time": t_str, "value": c})
+
+        is_up = (c >= prev_close_val) if prev_close_val is not None else (c >= o)
+        is_pp = bool(row.get("_is_pp", False)) if show_markers else False
+        v_col = pp_c if is_pp else (vol_up_c if is_up else vol_dn_c)
+        vol_data.append({"time": t_str, "value": v, "color": v_col})
+
+        vma = _safe_num(row.get("_vol_ma"))
+        if vma is not None:
+            vol_ma_data.append({"time": t_str, "value": vma})
+
+        for m_idx, m_cfg in enumerate(ma_configs):
+            mv = _safe_num(row.get(m_cfg["key"]))
+            if mv is not None:
+                ma_series_payload[m_idx]["data"].append({"time": t_str, "value": mv})
+
+        rs_val = _safe_num(row.get("_rs_line")) if show_rs else None
+        if rs_val is not None:
+            rs_data.append({"time": t_str, "value": rs_val})
+            if show_markers and bool(row.get("_rs_new_hi", False)):
+                rs_markers.append({
+                    "time": t_str,
+                    "position": "inBar",
+                    "color": "#7C3AED",
+                    "shape": "circle",
+                    "size": 0.35,
+                })
+
+        chg_abs = (c - prev_close_val) if prev_close_val is not None else (c - o)
+        chg_pct = (chg_abs / prev_close_val * 100.0) if (prev_close_val and prev_close_val > 0) else 0.0
+        hud_map[t_str] = {
+            "o": round(o, 2),
+            "h": round(h, 2),
+            "l": round(l, 2),
+            "c": round(c, 2),
+            "chgp": round(chg_pct, 2),
+            "v": int(v),
+            "pp": is_pp,
+        }
+        prev_close_val = c
+
+    rs_markers.sort(key=lambda x: x["time"])
+
+    clean_price_lines = []
+    if price_lines:
+        for pl in price_lines:
+            pv = _safe_num(pl.get("price"))
+            if pv is not None and pv > 0:
+                clean_price_lines.append({
+                    "price": pv,
+                    "color": pl.get("color", "#22C55E"),
+                    "title": str(pl.get("title", "")),
+                    "lineStyle": int(pl.get("lineStyle", 2)),
+                })
+
+    is_light = cfg.get("theme", "Light") == "Light"
+    payload = {
+        "symbol": symbol,
+        "tf": "1W" if is_weekly else "1D",
+        "chartType": cfg.get("chart_type", "Candles"),
+        "isLog": cfg.get("price_scale", "Logarithmic") == "Logarithmic",
+        "isLight": is_light,
+        "showRS": show_rs and len(rs_data) > 0,
+        "rsRating": int(rs_rating) if (rs_rating is not None and pd.notna(rs_rating)) else None,
+        "volPlotType": cfg.get("vol_plot_type", "Columns"),
+        "showVolMA": bool(cfg.get("show_vol_ma", True)),
+        "bodyUp": cfg.get("body_up_color", "#089981"),
+        "bodyDn": cfg.get("body_down_color", "#F23645"),
+        "wickUp": cfg.get("wick_up_color", "#089981"),
+        "wickDn": cfg.get("wick_down_color", "#F23645"),
+        "volUp": vol_up_c,
+        "wheelZoom": bool(wheel_zoom),
+        "initBars": init_bars,
+        "candles": candles,
+        "lineClose": line_close,
+        "maSeries": ma_series_payload,
+        "rsData": rs_data,
+        "rsMarkers": rs_markers,
+        "volData": vol_data,
+        "volMaData": vol_ma_data,
+        "priceLines": clean_price_lines,
+        "hudMap": hud_map,
+        "height": height,
+    }
+
+    payload_json = json.dumps(payload)
+    bg = "#FFFFFF" if is_light else "#0E1117"
+    fg = "#1E293B" if is_light else "#E2E8F0"
+    sub_fg = "#475569" if is_light else "#94A3B8"
+    border = "#CBD5E1" if is_light else "#2B2F3E"
+
+    html_code = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="utf-8" />
+      <style>
+        html, body {{
+          margin: 0; padding: 0; width: 100%; height: 100%;
+          background: {bg}; color: {fg};
+          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+          overflow: hidden;
+        }}
+        .wrap {{
+          position: relative;
+          width: 100%;
+          height: {height}px;
+          border: 1px solid {border};
+          border-radius: 6px;
+          box-sizing: border-box;
+          overflow: hidden;
+          background: {bg};
+        }}
+        #cg_{chart_uid} {{
+          width: 100%;
+          height: 100%;
+        }}
+        .hud {{
+          position: absolute;
+          top: 5px; left: 8px;
+          z-index: 20;
+          pointer-events: none;
+          background: {bg}D9;
+          padding: 2px 6px;
+          border-radius: 4px;
+          font-size: 11px;
+          font-weight: 600;
+          max-width: 78%;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }}
+        .rs-pill {{
+          position: absolute;
+          top: 5px; right: 58px;
+          z-index: 20;
+          pointer-events: none;
+          background: rgba(37, 99, 235, 0.14);
+          color: {fg};
+          border: 1px solid #2563EB;
+          border-radius: 4px;
+          padding: 1px 6px;
+          font-size: 11px;
+          font-weight: 700;
+        }}
+      </style>
+      <script src="https://unpkg.com/lightweight-charts@5.2.0/dist/lightweight-charts.standalone.production.js"
+              onerror="var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/lightweight-charts@5.2.0/dist/lightweight-charts.standalone.production.js';s.onload=window.__initCG_{chart_uid};document.head.appendChild(s);"></script>
+    </head>
+    <body>
+      <div class="wrap">
+        <div class="hud" id="hud_{chart_uid}"></div>
+        <div class="rs-pill" id="rs_{chart_uid}" style="display:none;"></div>
+        <div id="cg_{chart_uid}"></div>
+      </div>
+
+      <script>
+        (function() {{
+          const P = {payload_json};
+          let initialized = false;
+
+          function fmtVol(v) {{
+            if (v >= 1e7) return (v / 1e7).toFixed(1) + "Cr";
+            if (v >= 1e5) return (v / 1e5).toFixed(1) + "L";
+            if (v >= 1e3) return (v / 1e3).toFixed(0) + "K";
+            return String(v);
+          }}
+
+          function updateHud(tStr) {{
+            const b = P.hudMap[tStr];
+            if (!b) return;
+            const cHex = b.chgp >= 0 ? "#089981" : "#F23645";
+            const sign = b.chgp >= 0 ? "+" : "";
+            const ppTag = b.pp ? " <span style='color:#2563EB;'>●PP</span>" : "";
+            document.getElementById("hud_{chart_uid}").innerHTML =
+              "<b>" + P.symbol + "·" + P.tf + "</b> " +
+              "<span style='color:{sub_fg};font-weight:500;'>" + tStr + "</span> " +
+              "<span style='color:" + cHex + ";'>C:" + b.c.toFixed(2) + " (" + sign + b.chgp.toFixed(1) + "%)</span> " +
+              "<span style='color:{sub_fg};'>V:" + fmtVol(b.v) + "</span>" + ppTag;
+          }}
+
+          function initChart() {{
+            if (initialized || typeof LightweightCharts === "undefined") return;
+            initialized = true;
+
+            const container = document.getElementById("cg_{chart_uid}");
+            const bg = P.isLight ? "#FFFFFF" : "#0E1117";
+            const fg = P.isLight ? "#1E293B" : "#E2E8F0";
+            const grid = P.isLight ? "#F1F5F9" : "#1E222D";
+            const border = P.isLight ? "#CBD5E1" : "#2B2F3E";
+
+            const chart = LightweightCharts.createChart(container, {{
+              width: container.clientWidth || 500,
+              height: P.height - 2,
+              layout: {{
+                background: {{ type: LightweightCharts.ColorType.Solid, color: bg }},
+                textColor: fg,
+                fontSize: 10,
+                attributionLogo: false,
+                panes: {{
+                  separatorColor: border,
+                  enableResize: false,
+                }},
+              }},
+              grid: {{
+                vertLines: {{ color: grid }},
+                horzLines: {{ color: grid }},
+              }},
+              crosshair: {{
+                mode: LightweightCharts.CrosshairMode.Normal,
+              }},
+              rightPriceScale: {{
+                borderColor: border,
+                mode: LightweightCharts.PriceScaleMode.Normal,
+                autoScale: true,
+              }},
+              timeScale: {{
+                borderColor: border,
+                rightOffset: 4,
+                barSpacing: 5,
+                minBarSpacing: 1.2,
+                timeVisible: false,
+              }},
+              handleScroll: {{
+                mouseWheel: P.wheelZoom,
+                pressedMouseMove: true,
+                horzTouchDrag: true,
+                vertTouchDrag: false,
+              }},
+              handleScale: {{
+                axisPressedMouseMove: true,
+                mouseWheel: P.wheelZoom,
+                pinch: true,
+              }},
+            }});
+
+            // Pane 0: Main Price Series
+            let mainSeries;
+            if (P.chartType === "HLC Bars") {{
+              const hlcColor = P.isLight ? "#111827" : "#E2E8F0";
+              mainSeries = chart.addSeries(LightweightCharts.BarSeries, {{
+                upColor: hlcColor,
+                downColor: hlcColor,
+                openVisible: false,
+                thinBars: true,
+              }}, 0);
+              mainSeries.setData(P.candles);
+            }} else if (P.chartType === "OHLC Bars") {{
+              mainSeries = chart.addSeries(LightweightCharts.BarSeries, {{
+                upColor: P.bodyUp,
+                downColor: P.bodyDn,
+                openVisible: true,
+                thinBars: true,
+              }}, 0);
+              mainSeries.setData(P.candles);
+            }} else if (P.chartType === "Line") {{
+              mainSeries = chart.addSeries(LightweightCharts.LineSeries, {{
+                color: "#2563EB",
+                lineWidth: 1.8,
+              }}, 0);
+              mainSeries.setData(P.lineClose);
+            }} else {{
+              mainSeries = chart.addSeries(LightweightCharts.CandlestickSeries, {{
+                upColor: P.bodyUp,
+                downColor: P.bodyDn,
+                borderUpColor: P.bodyUp,
+                borderDownColor: P.bodyDn,
+                wickUpColor: P.wickUp,
+                wickDownColor: P.wickDn,
+              }}, 0);
+              mainSeries.setData(P.candles);
+            }}
+
+            // Optional Tradebook Price Lines (Buy / SL / Sold)
+            if (P.priceLines && P.priceLines.length > 0) {{
+              for (const pl of P.priceLines) {{
+                try {{
+                  mainSeries.createPriceLine({{
+                    price: pl.price,
+                    color: pl.color,
+                    lineWidth: 1.5,
+                    lineStyle: pl.lineStyle,
+                    axisLabelVisible: true,
+                    title: pl.title,
+                  }});
+                }} catch (e) {{}}
+              }}
+            }}
+
+            // Moving Averages on Pane 0
+            for (const m of P.maSeries) {{
+              if (!m.data || m.data.length === 0) continue;
+              const s = chart.addSeries(LightweightCharts.LineSeries, {{
+                color: m.color,
+                lineWidth: 1.2,
+                priceLineVisible: false,
+                lastValueVisible: false,
+                crosshairMarkerVisible: false,
+              }}, 0);
+              s.setData(m.data);
+            }}
+
+            // Pane 1 (optional): RS Line
+            let volPaneIdx = 1;
+            let rsSeries = null;
+            if (P.showRS && P.rsData.length > 0) {{
+              rsSeries = chart.addSeries(LightweightCharts.LineSeries, {{
+                color: "#2563EB",
+                lineWidth: 1.5,
+                priceLineVisible: false,
+                lastValueVisible: false,
+              }}, 1);
+              rsSeries.setData(P.rsData);
+
+              if (P.rsMarkers && P.rsMarkers.length > 0) {{
+                try {{
+                  if (typeof LightweightCharts.createSeriesMarkers === "function") {{
+                    LightweightCharts.createSeriesMarkers(rsSeries, P.rsMarkers);
+                  }} else if (typeof rsSeries.setMarkers === "function") {{
+                    rsSeries.setMarkers(P.rsMarkers);
+                  }}
+                }} catch (e) {{}}
+              }}
+              volPaneIdx = 2;
+            }}
+
+            // Bottom Pane: Volume + 30D Vol MA
+            let volSeries;
+            if (P.volPlotType === "Line") {{
+              volSeries = chart.addSeries(LightweightCharts.LineSeries, {{
+                color: P.volUp,
+                lineWidth: 1.2,
+                priceFormat: {{ type: "volume" }},
+                priceLineVisible: false,
+              }}, volPaneIdx);
+              volSeries.setData(P.volData.map(d => ({{ time: d.time, value: d.value }})));
+            }} else {{
+              volSeries = chart.addSeries(LightweightCharts.HistogramSeries, {{
+                base: 0,
+                priceFormat: {{ type: "volume" }},
+                priceLineVisible: false,
+              }}, volPaneIdx);
+              volSeries.setData(P.volData);
+            }}
+
+            if (P.showVolMA && P.volMaData && P.volMaData.length > 0) {{
+              const vmaSeries = chart.addSeries(LightweightCharts.LineSeries, {{
+                color: "#64748B",
+                lineWidth: 1.0,
+                priceFormat: {{ type: "volume" }},
+                priceLineVisible: false,
+                lastValueVisible: false,
+                crosshairMarkerVisible: false,
+              }}, volPaneIdx);
+              vmaSeries.setData(P.volMaData);
+            }}
+
+            // Independent per-pane PriceScaleMode (Log ONLY on Pane 0; Linear on RS & Volume)
+            try {{
+              chart.priceScale("right", 0).applyOptions({{
+                mode: P.isLog ? LightweightCharts.PriceScaleMode.Logarithmic : LightweightCharts.PriceScaleMode.Normal,
+                autoScale: true,
+                scaleMargins: {{ top: 0.14, bottom: 0.08 }},
+              }});
+              if (P.showRS && rsSeries) {{
+                chart.priceScale("right", 1).applyOptions({{
+                  mode: LightweightCharts.PriceScaleMode.Normal,
+                  autoScale: true,
+                  scaleMargins: {{ top: 0.12, bottom: 0.12 }},
+                }});
+              }}
+              chart.priceScale("right", volPaneIdx).applyOptions({{
+                mode: LightweightCharts.PriceScaleMode.Normal,
+                autoScale: true,
+                scaleMargins: {{ top: 0.14, bottom: 0.0 }},
+              }});
+            }} catch (e) {{}}
+
+            // LWC v5 Pane Stretch Factors
+            try {{
+              const panes = chart.panes();
+              if (P.showRS && panes.length >= 3) {{
+                panes[0].setStretchFactor(0.62);
+                panes[1].setStretchFactor(0.18);
+                panes[2].setStretchFactor(0.20);
+              }} else if (!P.showRS && panes.length >= 2) {{
+                panes[0].setStretchFactor(0.77);
+                panes[1].setStretchFactor(0.23);
+              }}
+            }} catch (e) {{}}
+
+            if (P.rsRating !== null) {{
+              const b = document.getElementById("rs_{chart_uid}");
+              b.textContent = "RS " + P.rsRating;
+              b.style.display = "block";
+            }}
+
+            const n = P.candles.length;
+            if (n > 0) {{
+              if (P.initBars >= n) {{
+                chart.timeScale().fitContent();
+              }} else {{
+                chart.timeScale().setVisibleLogicalRange({{ from: Math.max(0, n - P.initBars), to: n + 4 }});
+              }}
+            }}
+
+            const lastTime = n > 0 ? P.candles[n - 1].time : null;
+            if (lastTime) updateHud(lastTime);
+
+            chart.subscribeCrosshairMove(param => {{
+              if (!param || !param.time) {{
+                if (lastTime) updateHud(lastTime);
+                return;
+              }}
+              let tKey = param.time;
+              if (typeof tKey === "object" && tKey.year) {{
+                tKey = tKey.year + "-" + String(tKey.month).padStart(2, "0") + "-" + String(tKey.day).padStart(2, "0");
+              }}
+              if (P.hudMap[tKey]) updateHud(tKey);
+            }});
+
+            if (typeof ResizeObserver !== "undefined") {{
+              const ro = new ResizeObserver(entries => {{
+                for (const entry of entries) {{
+                  const w = Math.floor(entry.contentRect.width);
+                  if (w > 80) chart.applyOptions({{ width: w }});
+                }}
+              }});
+              ro.observe(container);
+            }}
+          }}
+
+          window.__initCG_{chart_uid} = initChart;
+          if (typeof LightweightCharts !== "undefined") {{
+            initChart();
+          }} else {{
+            window.addEventListener("load", initChart);
+          }}
+        }})();
+      </script>
+    </body>
+    </html>
+    """
+    components.html(html_code, height=height + 4, scrolling=False)
+
+
+def render_chart_grid_view(
+    df_source,
+    key_prefix,
+    symbol_col="TV_Symbol",
+    fallback_symbol_col="name",
+    rs_col="RS Rating",
+    chg_col="Change %",
+    close_col="Close",
+    subtitle_col="Basic Industry",
+    price_lines_fn=None,
+    meta_badge_fn=None,
+    default_per_page=8,
+    default_cols=2,
+    show_watchlist_add=True,
+):
+    """
+    Renders a paginated, interactive TradingView Lightweight Charts grid for any stock table.
+    Shares saved Chart Settings from st.session_state.chart_settings and supports 1-click
+    Research jump, Watchlist add, Daily/Weekly switch, and optional Tradebook price lines.
+    """
+    if df_source is None or df_source.empty:
+        st.info("No stocks available to display in Chart View.")
+        return
+
+    cfg = st.session_state.get("chart_settings") or dict(DEFAULT_CHART_SETTINGS)
+    rs_map = st.session_state.get("rs_rating_map") or get_nse_rs_rating_map()
+
+    # Grid Controls Bar
+    c1, c2, c3, c4, c5, c6, c7 = st.columns([0.95, 0.85, 0.85, 0.85, 0.8, 0.85, 1.35])
+    with c1:
+        grid_tf = st.selectbox(
+            "Interval",
+            options=["1 Day", "1 Week"],
+            index=0 if cfg.get("interval", "1 Day") == "1 Day" else 1,
+            key=f"{key_prefix}_cg_tf",
+        )
+    with c2:
+        range_opts = ["3M", "6M", "1Y", "2Y"]
+        def_rng = cfg.get("date_range", "6M")
+        if def_rng not in range_opts:
+            def_rng = "6M"
+        grid_range = st.selectbox(
+            "Range",
+            options=range_opts,
+            index=range_opts.index(def_rng),
+            key=f"{key_prefix}_cg_range",
+        )
+    with c3:
+        col_opts = [1, 2, 3]
+        n_cols = st.selectbox(
+            "Columns",
+            options=col_opts,
+            index=col_opts.index(default_cols) if default_cols in col_opts else 1,
+            format_func=lambda x: f"{x} Col" if x == 1 else f"{x} Cols",
+            key=f"{key_prefix}_cg_cols",
+        )
+    with c4:
+        pp_opts = [6, 8, 12, 16]
+        per_page = st.selectbox(
+            "Per Page",
+            options=pp_opts,
+            index=pp_opts.index(default_per_page) if default_per_page in pp_opts else 1,
+            key=f"{key_prefix}_cg_pp",
+        )
+    with c5:
+        st.markdown("<div style='height: 26px;'></div>", unsafe_allow_html=True)
+        show_rs = st.checkbox("RS Line", value=True, key=f"{key_prefix}_cg_rs")
+    with c6:
+        st.markdown("<div style='height: 26px;'></div>", unsafe_allow_html=True)
+        wheel_zoom = st.checkbox(
+            "Wheel Zoom",
+            value=False,
+            key=f"{key_prefix}_cg_wheel",
+            help="Off by default so page scrolling stays smooth; drag chart or price axis to pan/zoom.",
+        )
+
+    wl_names = list(st.session_state.watchlists.keys())
+    target_wl = wl_names[0] if wl_names else None
+    with c7:
+        if show_watchlist_add and wl_names:
+            def_wl = st.session_state.get("active_watchlist_name", wl_names[0])
+            target_wl = st.selectbox(
+                "Quick-Add Watchlist",
+                options=wl_names,
+                index=wl_names.index(def_wl) if def_wl in wl_names else 0,
+                key=f"{key_prefix}_cg_wl",
+            )
+        else:
+            st.caption("Uses saved **Chart Settings** from Stock Research tab.")
+
+    total_rows = len(df_source)
+    total_pages = max(1, math.ceil(total_rows / per_page))
+    page_state_key = f"{key_prefix}_cg_page_num"
+    if page_state_key not in st.session_state:
+        st.session_state[page_state_key] = 1
+    if st.session_state[page_state_key] > total_pages:
+        st.session_state[page_state_key] = total_pages
+    if st.session_state[page_state_key] < 1:
+        st.session_state[page_state_key] = 1
+
+    # Pagination Strip (Top)
+    if total_pages > 1:
+        p1, p2, p3 = st.columns([1.0, 2.2, 1.0])
+        with p1:
+            if st.button("⬅️ Prev Page", disabled=(st.session_state[page_state_key] <= 1), use_container_width=True, key=f"{key_prefix}_cg_prev_top"):
+                st.session_state[page_state_key] -= 1
+                st.rerun()
+        with p2:
+            chosen_p = st.selectbox(
+                "Page",
+                options=list(range(1, total_pages + 1)),
+                index=st.session_state[page_state_key] - 1,
+                format_func=lambda p: f"Page {p} of {total_pages}  ({(p - 1) * per_page + 1}–{min(p * per_page, total_rows)} of {total_rows} stocks)",
+                key=f"{key_prefix}_cg_page_sel",
+                label_visibility="collapsed",
+            )
+            if chosen_p != st.session_state[page_state_key]:
+                st.session_state[page_state_key] = chosen_p
+                st.rerun()
+        with p3:
+            if st.button("Next Page ➡️", disabled=(st.session_state[page_state_key] >= total_pages), use_container_width=True, key=f"{key_prefix}_cg_next_top"):
+                st.session_state[page_state_key] += 1
+                st.rerun()
+    else:
+        st.caption(f"📈 Showing all **{total_rows}** charts · Drag to pan · Drag right price axis to scale.")
+
+    curr_page = st.session_state[page_state_key]
+    start_idx = (curr_page - 1) * per_page
+    end_idx = min(start_idx + per_page, total_rows)
+    df_page = df_source.iloc[start_idx:end_idx].reset_index(drop=True)
+
+    # Resolve clean official symbols for batch download
+    page_items = []
+    for idx, row in df_page.iterrows():
+        raw_s = row.get(symbol_col) if symbol_col in df_page.columns else None
+        if not raw_s or pd.isna(raw_s):
+            raw_s = row.get(fallback_symbol_col) if fallback_symbol_col in df_page.columns else ""
+        clean_s = _extract_clean_symbol(raw_s)
+        off_s = resolve_official_nse_symbol(clean_s) if clean_s else ""
+        page_items.append((idx, row, off_s or clean_s))
+
+    unique_syms = tuple(dict.fromkeys([sym for _, _, sym in page_items if sym]))
+    yf_interval = "1wk" if grid_tf == "1 Week" else "1d"
+    bench_ticker = BENCHMARK_TICKER_MAP.get(cfg.get("rs_benchmark", "Nifty 500 (^CRSLDX)"), "^CRSLDX")
+
+    with st.spinner(f"📡 Loading {len(unique_syms)} interactive charts ({grid_tf})..."):
+        ohlcv_map = fetch_batch_chart_ohlcv(unique_syms, period=grid_range, interval=yf_interval)
+        df_bench = (
+            fetch_benchmark_ohlcv(benchmark_ticker=bench_ticker, period=grid_range, interval=yf_interval)
+            if (show_rs and bench_ticker)
+            else pd.DataFrame()
+        )
+
+    card_height = 450 if n_cols == 1 else (360 if n_cols == 2 else 310)
+    wl_existing_norm = (
+        {normalize_ticker_key(x) for x in st.session_state.watchlists.get(target_wl, [])}
+        if target_wl
+        else set()
+    )
+
+    # Render Cards in Grid
+    for row_start in range(0, len(page_items), n_cols):
+        cols = st.columns(n_cols)
+        for col_i in range(n_cols):
+            pos = row_start + col_i
+            if pos >= len(page_items):
+                break
+            item_idx, row, off_sym = page_items[pos]
+            norm_s = normalize_ticker_key(off_sym)
+            tv_sym = f"NSE:{norm_s}" if norm_s else ""
+
+            rs_val = row.get(rs_col) if rs_col in df_page.columns else None
+            if rs_val is None or pd.isna(rs_val):
+                rs_val = rs_map.get(off_sym) or rs_map.get(norm_s)
+
+            chg_val = pd.to_numeric(row.get(chg_col), errors="coerce") if chg_col in df_page.columns else np.nan
+            close_val = pd.to_numeric(row.get(close_col), errors="coerce") if close_col in df_page.columns else np.nan
+            sub_txt = str(row.get(subtitle_col, "") or "") if subtitle_col in df_page.columns else ""
+            extra_badge = meta_badge_fn(row) if callable(meta_badge_fn) else ""
+            p_lines = price_lines_fn(row) if callable(price_lines_fn) else None
+
+            with cols[col_i]:
+                with st.container(border=True):
+                    # Card Header
+                    price_part = f"₹{close_val:,.2f}" if pd.notna(close_val) else ""
+                    chg_part = (
+                        f" (<span style='color:{'#22c55e' if chg_val >= 0 else '#ef4444'};'>{chg_val:+.2f}%</span>)"
+                        if pd.notna(chg_val)
+                        else ""
+                    )
+                    rs_part = f" · <b>RS {int(rs_val)}</b>" if (rs_val is not None and pd.notna(rs_val)) else ""
+                    badge_part = f" · {extra_badge}" if extra_badge else ""
+
+                    st.markdown(
+                        f"<div style='display:flex; justify-content:space-between; align-items:baseline; "
+                        f"font-size:13px; margin-bottom:2px;'>"
+                        f"<span><b>{off_sym}</b> {price_part}{chg_part}{rs_part}{badge_part}</span>"
+                        f"<span style='font-size:11px; color:#94a3b8; max-width:45%; overflow:hidden; "
+                        f"text-overflow:ellipsis; white-space:nowrap;'>{sub_txt}</span>"
+                        f"</div>",
+                        unsafe_allow_html=True,
+                    )
+
+                    # Lightweight Chart
+                    df_sym_ohlcv = ohlcv_map.get(off_sym, pd.DataFrame())
+                    uid = f"{key_prefix}_{curr_page}_{item_idx}_{norm_s.lower()}"
+                    render_mini_lightweight_chart(
+                        symbol=off_sym,
+                        df_full=df_sym_ohlcv,
+                        df_bench=df_bench,
+                        cfg=cfg,
+                        rs_rating=rs_val,
+                        interval_override=grid_tf,
+                        date_range_override=grid_range,
+                        show_rs_override=show_rs,
+                        wheel_zoom=wheel_zoom,
+                        price_lines=p_lines,
+                        height=card_height,
+                        chart_uid=uid,
+                    )
+
+                    # Card Footer Actions
+                    tv_url = f"https://www.tradingview.com/chart/?symbol={tv_sym}"
+                    scr_url = build_screener_url(off_sym)
+                    if show_watchlist_add and target_wl:
+                        fb1, fb2, fb3 = st.columns([1.1, 1.0, 1.1])
+                        with fb1:
+                            if st.button("🔍 Research", use_container_width=True, key=f"{uid}_res_btn"):
+                                st.session_state._pending_research_sym = off_sym
+                                st.session_state._switch_to_research_tab = True
+                                st.session_state._research_scroll_top = True
+                                st.rerun()
+                        with fb2:
+                            already_in = norm_s in wl_existing_norm
+                            if st.button(
+                                "✅ In WL" if already_in else "⭐ +WL",
+                                disabled=already_in,
+                                use_container_width=True,
+                                key=f"{uid}_wl_btn",
+                            ):
+                                if tv_sym and tv_sym not in st.session_state.watchlists[target_wl]:
+                                    st.session_state.watchlists[target_wl].append(tv_sym)
+                                    save_watchlists(st.session_state.watchlists)
+                                    st.toast(f"Added {tv_sym} to {target_wl}!", icon="⭐")
+                                    st.rerun()
+                        with fb3:
+                            st.markdown(
+                                f"<div style='text-align:right; padding-top:6px; font-size:12px;'>"
+                                f"<a href='{tv_url}' target='_blank' style='text-decoration:none;'>↗️ TV</a> · "
+                                f"<a href='{scr_url}' target='_blank' style='text-decoration:none;'>↗️ Scr</a>"
+                                f"</div>",
+                                unsafe_allow_html=True,
+                            )
+                    else:
+                        fb1, fb2 = st.columns([1.2, 1.2])
+                        with fb1:
+                            if st.button("🔍 Research", use_container_width=True, key=f"{uid}_res_btn"):
+                                st.session_state._pending_research_sym = off_sym
+                                st.session_state._switch_to_research_tab = True
+                                st.session_state._research_scroll_top = True
+                                st.rerun()
+                        with fb2:
+                            st.markdown(
+                                f"<div style='text-align:right; padding-top:6px; font-size:12px;'>"
+                                f"<a href='{tv_url}' target='_blank' style='text-decoration:none;'>↗️ TradingView</a> · "
+                                f"<a href='{scr_url}' target='_blank' style='text-decoration:none;'>↗️ Screener</a>"
+                                f"</div>",
+                                unsafe_allow_html=True,
+                            )
+
+    # Bottom Pagination Repeat
+    if total_pages > 1:
+        b1, b2, b3 = st.columns([1.0, 2.2, 1.0])
+        with b1:
+            if st.button("⬅️ Prev Page", disabled=(curr_page <= 1), use_container_width=True, key=f"{key_prefix}_cg_prev_bot"):
+                st.session_state[page_state_key] -= 1
+                st.rerun()
+        with b2:
+            st.markdown(
+                f"<div style='text-align:center; padding-top:6px; color:#94a3b8; font-size:13px;'>"
+                f"Page <b>{curr_page}</b> of <b>{total_pages}</b> ({start_idx + 1}–{end_idx} of {total_rows})"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+        with b3:
+            if st.button("Next Page ➡️", disabled=(curr_page >= total_pages), use_container_width=True, key=f"{key_prefix}_cg_next_bot"):
+                st.session_state[page_state_key] += 1
+                st.rerun()
