@@ -28,6 +28,7 @@ from modules.styling import (
     is_circuit_stock_badge,
     render_fundamentals_html_table,
 )
+from modules.chart_grid import render_chart_grid_view
 from modules.ai_analyst import (
     show_fundamental_modal,
     run_gemini_fundamental_analysis,
@@ -898,7 +899,7 @@ def render_search_tab():
     options = [f"{s} — {directory.get(s, s)}" for s in all_syms]
     sym_to_opt = {s: f"{s} — {directory.get(s, s)}" for s in all_syms}
 
-    # Handle pending 1-click selection (from Peer table or Sector & Industry Analytics tab)
+    # Handle pending 1-click selection (from Peer table/chart or other tabs)
     pending_sym = st.session_state.pop("_pending_research_sym", None)
     if pending_sym:
         p_clean = resolve_official_nse_symbol(pending_sym)
@@ -1201,7 +1202,7 @@ def render_search_tab():
     st.markdown("---")
 
     # ==========================================
-    # 3. PEER GROUP TABLE (SORTED BY FULL-NSE RS RATING + 1-CLICK SAME-TAB OPEN)
+    # 3. PEER GROUP (TABLE VIEW / CHART VIEW — SORTED BY FULL-NSE RS RATING)
     # ==========================================
     ph1, ph2, ph3 = st.columns([2.2, 1.35, 1.25])
     with ph1:
@@ -1215,11 +1216,11 @@ def render_search_tab():
             label_visibility="collapsed",
         )
     with ph3:
-        peer_click_mode = st.radio(
-            "Click Mode:",
-            options=["🖱️ 1-Click Open", "☑️ Multi-Select"],
+        peer_view_mode = st.radio(
+            "Display Mode:",
+            options=["📋 Table View", "📈 Chart View"],
             horizontal=True,
-            key="research_peer_click_mode",
+            key="research_peer_view_mode",
             label_visibility="collapsed",
         )
 
@@ -1238,13 +1239,6 @@ def render_search_tab():
         leader_row = df_rs_ranked.iloc[0] if not df_rs_ranked.empty else None
         leader_rs = int(leader_row["RS Rating"]) if (leader_row is not None and pd.notna(leader_row["RS Rating"])) else "N/A"
         leader_txt = f"{leader_row['name']} (RS {leader_rs})" if leader_row is not None else "N/A"
-
-        st.caption(
-            f"📊 **Group Health:** #1 RS Leader: **{leader_txt}** &nbsp;|&nbsp; "
-            f"Median RS: **{med_rs}** &nbsp;|&nbsp; "
-            f"Peers > 50 SMA: **{above_50}/{len(peer_df)} ({pct_above_50}%)** &nbsp;|&nbsp; "
-            f"{'🖱️ Sorted by RS Rating (searched stock pinned at Row 1). Click any row to open it above.' if peer_click_mode.startswith('🖱️') else '☑️ Check rows to bulk-add to Watchlist or copy to TradingView.'}"
-        )
 
         df_p = peer_df.copy()
         wl_dot_map = {}
@@ -1286,54 +1280,92 @@ def render_search_tab():
             axis=1,
         )
 
-        vol_display_label = f"{vol_period_days}D Close×AvgVol (₹ Cr)"
-        peer_cols = [
-            "TV_Symbol", "name", "RS Rating", "Fundamental",
-            "Close", "Change %", "ADR %", "EPS Q YoY %", "Sales Q YoY %",
-            "Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M",
-            vol_display_label, "Rel Vol", "Market Cap (₹ Cr)", "IPO Date",
-            "Sector", "Industry", "Basic Industry", "TV_Link", "Screener_Link",
-        ]
-        peer_cols = [c for c in peer_cols if c in df_p.columns]
+        if peer_view_mode == "📈 Chart View":
+            st.caption(
+                f"📊 **Group Health:** #1 RS Leader: **{leader_txt}** &nbsp;|&nbsp; "
+                f"Median RS: **{med_rs}** &nbsp;|&nbsp; "
+                f"Peers > 50 SMA: **{above_50}/{len(peer_df)} ({pct_above_50}%)** &nbsp;|&nbsp; "
+                f"Sorted by RS Rating (searched stock first)."
+            )
+            render_chart_grid_view(
+                df_p,
+                key_prefix=f"peer_{normalize_ticker_key(official_sym)}_{normalize_ticker_key(peer_level)}",
+                symbol_col="TV_Symbol",
+                fallback_symbol_col="name",
+                rs_col="RS Rating",
+                chg_col="Change %",
+                close_col="Close",
+                subtitle_col="Basic Industry",
+                default_per_page=8,
+                default_cols=2,
+                show_watchlist_add=True,
+            )
+        else:
+            gh_l, gh_r = st.columns([3.4, 1.35])
+            with gh_r:
+                peer_click_mode = st.radio(
+                    "Click Mode:",
+                    options=["🖱️ 1-Click Open", "☑️ Multi-Select"],
+                    horizontal=True,
+                    key="research_peer_click_mode",
+                    label_visibility="collapsed",
+                )
+            with gh_l:
+                st.caption(
+                    f"📊 **Group Health:** #1 RS Leader: **{leader_txt}** &nbsp;|&nbsp; "
+                    f"Median RS: **{med_rs}** &nbsp;|&nbsp; "
+                    f"Peers > 50 SMA: **{above_50}/{len(peer_df)} ({pct_above_50}%)** &nbsp;|&nbsp; "
+                    f"{'🖱️ Click any row to open it above.' if peer_click_mode.startswith('🖱️') else '☑️ Check rows to bulk-add to Watchlist or copy to TV.'}"
+                )
 
-        is_one_click = peer_click_mode.startswith("🖱️")
-        sel_mode = "single-row" if is_one_click else "multi-row"
+            vol_display_label = f"{vol_period_days}D Close×AvgVol (₹ Cr)"
+            peer_cols = [
+                "TV_Symbol", "name", "RS Rating", "Fundamental",
+                "Close", "Change %", "ADR %", "EPS Q YoY %", "Sales Q YoY %",
+                "Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M",
+                vol_display_label, "Rel Vol", "Market Cap (₹ Cr)", "IPO Date",
+                "Sector", "Industry", "Basic Industry", "TV_Link", "Screener_Link",
+            ]
+            peer_cols = [c for c in peer_cols if c in df_p.columns]
 
-        peer_event = st.dataframe(
-            df_p[peer_cols],
-            use_container_width=True,
-            hide_index=True,
-            height=430,
-            on_select="rerun",
-            selection_mode=sel_mode,
-            column_config=get_left_aligned_column_config(peer_cols),
-            key=f"research_peer_tbl_{official_sym}_{peer_level}_{sel_mode}",
-        )
+            is_one_click = peer_click_mode.startswith("🖱️")
+            sel_mode = "single-row" if is_one_click else "multi-row"
 
-        sel_peers = parse_table_selection_multi(peer_event, df_p, "TV_Symbol")
+            peer_event = st.dataframe(
+                df_p[peer_cols],
+                use_container_width=True,
+                hide_index=True,
+                height=430,
+                on_select="rerun",
+                selection_mode=sel_mode,
+                column_config=get_left_aligned_column_config(peer_cols),
+                key=f"research_peer_tbl_{official_sym}_{peer_level}_{sel_mode}",
+            )
 
-        if is_one_click and len(sel_peers) == 1:
-            clicked_sym = resolve_official_nse_symbol(sel_peers[0])
-            if normalize_ticker_key(clicked_sym) != normalize_ticker_key(official_sym):
-                st.session_state._pending_research_sym = clicked_sym
-                st.session_state._research_scroll_top = True
-                st.rerun()
+            sel_peers = parse_table_selection_multi(peer_event, df_p, "TV_Symbol")
 
-        if not is_one_click:
-            pa1, pa2, pa3 = st.columns([1.6, 1.4, 2.2])
-            with pa1:
-                peer_wl_target = st.selectbox("Target Watchlist:", options=wl_names, key="peer_wl_target_sel", label_visibility="collapsed")
-            with pa2:
-                if st.button(f"➕ Add Selected ({len(sel_peers)})", type="primary", disabled=(len(sel_peers) == 0), use_container_width=True, key="peer_add_wl_btn"):
-                    added = 0
-                    for ps in sel_peers:
-                        if ps not in st.session_state.watchlists[peer_wl_target]:
-                            st.session_state.watchlists[peer_wl_target].append(ps)
-                            added += 1
-                    save_watchlists(st.session_state.watchlists)
-                    st.success(f"Added {added} peer(s) to **{peer_wl_target}**!")
-            with pa3:
-                if sel_peers:
-                    st.code(", ".join(sel_peers), language="text")
-                else:
-                    st.caption("☑️ Check one or more peer rows above to add to Watchlist or copy to TradingView.")
+            if is_one_click and len(sel_peers) == 1:
+                clicked_sym = resolve_official_nse_symbol(sel_peers[0])
+                if normalize_ticker_key(clicked_sym) != normalize_ticker_key(official_sym):
+                    st.session_state._pending_research_sym = clicked_sym
+                    st.session_state._research_scroll_top = True
+                    st.rerun()
+
+            if not is_one_click:
+                pa1, pa2, pa3 = st.columns([1.6, 1.4, 2.2])
+                with pa1:
+                    peer_wl_target = st.selectbox("Target Watchlist:", options=wl_names, key="peer_wl_target_sel", label_visibility="collapsed")
+                with pa2:
+                    if st.button(f"➕ Add Selected ({len(sel_peers)})", type="primary", disabled=(len(sel_peers) == 0), use_container_width=True, key="peer_add_wl_btn"):
+                        added = 0
+                        for ps in sel_peers:
+                            if ps not in st.session_state.watchlists[peer_wl_target]:
+                                st.session_state.watchlists[peer_wl_target].append(ps)
+                                added += 1
+                        save_watchlists(st.session_state.watchlists)
+                        st.success(f"Added {added} peer(s) to **{peer_wl_target}**!")
+                with pa3:
+                    if sel_peers:
+                        st.code(", ".join(sel_peers), language="text")
+                    else:
+                        st.caption("☑️ Check one or more peer rows above to add to Watchlist or copy to TradingView.")
