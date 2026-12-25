@@ -13,13 +13,16 @@ from modules.data import (
     normalize_ticker_key,
     coalesce_columns,
     add_clean_ipo_date_col,
-    apply_sector_industry_mapping,
     sync_missing_classifications,
     build_screener_url_series,
     EPS_Q_ALIASES,
     SALES_Q_ALIASES,
 )
-from modules.styling import get_left_aligned_column_config
+from modules.styling import (
+    get_left_aligned_column_config,
+    get_circuit_badge_series,
+    get_circuit_exclude_mask,
+)
 from modules.chart_grid import render_chart_grid_view
 from modules.ai_analyst import show_fundamental_modal, run_gemini_fundamental_analysis
 from modules.state import save_watchlists
@@ -58,7 +61,7 @@ def render_screener_tab():
     selected_perf_labels = st.session_state.get("f_perf_labels", ["1 Week", "1 Month", "3 Months", "6 Months"])
     max_results = st.session_state.get("f_max_res", 4000)
 
-    # Construct Dynamic Filters
+    # Construct Dynamic Filters (only request enabled MA columns)
     ma_filters = []
     for i in range(1, 6):
         en = st.session_state.get(f"ma_{i}_en", False)
@@ -83,7 +86,7 @@ def render_screener_tab():
             "display_label": disp_label, "min_val": min_val,
         })
 
-    ma_cols_to_fetch = list(set([m["col_name"] for m in ma_filters]))
+    ma_cols_to_fetch = list({m["col_name"] for m in ma_filters if m["enabled"]})
     tv_vol_col = f"average_volume_{vol_period_days}d_calc"
 
     effective_min_mcap = min_mcap_cr if en_mcap else 0
@@ -92,6 +95,7 @@ def render_screener_tab():
         rs_map = get_nse_rs_rating_map()
         st.session_state.rs_rating_map = rs_map
 
+        # Slices unified cached NSE snapshot (~10 ms) with 4-tier classification already applied
         results_df = fetch_screener_data(
             exchange_choice, effective_min_mcap, vol_period_days, ma_cols_to_fetch, max_results
         )
@@ -105,22 +109,10 @@ def render_screener_tab():
                 index_choice, index_match_mode
             )
 
-        if not results_df.empty:
-            results_df = results_df[results_df["exchange"] == "NSE"].copy()
-            results_df["RS Rating"] = (
-                results_df["name"].astype(str).str.upper().map(rs_map).astype("Int64")
-            )
-
     if results_df.empty:
         st.warning("No stocks matched your criteria. Adjust your sidebar filters or switch to another Preset.")
     else:
         df = results_df.copy()
-        if "type" in df.columns:
-            df = df[df["type"] == "stock"]
-        df = df.drop_duplicates(subset=["name"], keep="first")
-
-        # Apply official 4-tier NSE classification (CSV + Rename Map + Firestore Overrides + .RR REITs)
-        df = apply_sector_industry_mapping(df)
 
         # Universe totals across all 3 official tiers (before user classification filters)
         total_sector_counts = df["Sector"].value_counts()
@@ -156,11 +148,13 @@ def render_screener_tab():
                 )
                 st.caption(f"🏛️ **Active Index Filter ({index_match_mode}):** {summary_str}")
 
-            norm_series = df["name"].apply(normalize_ticker_key)
+            norm_series = df["_norm_name"] if "_norm_name" in df.columns else df["name"].apply(normalize_ticker_key)
             df = df[norm_series.isin(allowed_index_syms)]
 
-        df["EPS Q YoY %"] = coalesce_columns(df, EPS_Q_ALIASES).round(2)
-        df["Sales Q YoY %"] = coalesce_columns(df, SALES_Q_ALIASES).round(2)
+        if "EPS Q YoY %" not in df.columns:
+            df["EPS Q YoY %"] = coalesce_columns(df, EPS_Q_ALIASES).round(2)
+        if "Sales Q YoY %" not in df.columns:
+            df["Sales Q YoY %"] = coalesce_columns(df, SALES_Q_ALIASES).round(2)
 
         if en_eps_q:
             if allow_na_growth:
@@ -177,7 +171,8 @@ def render_screener_tab():
         if en_rs_rating and "RS Rating" in df.columns:
             df = df[pd.to_numeric(df["RS Rating"], errors="coerce") >= min_rs_rating]
 
-        df = add_clean_ipo_date_col(df)
+        if "IPO_Date_DT" not in df.columns or "IPO Date" not in df.columns:
+            df = add_clean_ipo_date_col(df)
 
         if en_ipo and ipo_filter_choice != "All Stocks (No IPO Filter)":
             now_dt = pd.Timestamp.now()
@@ -198,76 +193,36 @@ def render_screener_tab():
             elif ipo_filter_choice == "Seasoned: Listed > 5 Years Ago":
                 df = df[(df["IPO_Date_DT"] < now_dt - pd.DateOffset(years=5)) | (df["IPO Date"] == "N/A")]
 
-        numeric_cols = [
-            "market_cap_basic", "close", "change", "high", "low", "open",
-            "volume", tv_vol_col, "ADR", "price_52_week_high", "price_52_week_low",
-            "High.1M", "High.3M", "High.6M", "High.All",
-        ] + ma_cols_to_fetch
-        for c in numeric_cols:
-            if c in df.columns:
-                df[c] = pd.to_numeric(df[c], errors="coerce")
-
-        df["ADR_pct"] = (df["ADR"] / df["close"]) * 100
+        # Unrounded ADR % for exact threshold boundary parity
+        df["ADR_pct"] = (df["ADR"] / df["close"]) * 100.0
         if en_adr:
             df = df[df["ADR_pct"] >= min_adr]
 
         for ma in ma_filters:
             c_name = ma["col_name"]
             if ma["enabled"] and c_name in df.columns:
-                df["close"] = pd.to_numeric(df["close"], errors="coerce")
-                df[c_name] = pd.to_numeric(df[c_name], errors="coerce")
-                df = df[df["close"] > df[c_name]]
+                df = df[df["close"] > pd.to_numeric(df[c_name], errors="coerce")]
 
         if tv_vol_col in df.columns:
             df["val_traded_inr"] = df["close"] * df[tv_vol_col]
             if en_vol:
                 df = df[df["val_traded_inr"] >= (min_vol_cr * 10_000_000)]
 
-        if "price_52_week_low" in df.columns:
-            pct_above_low = ((df["close"] - df["price_52_week_low"]) / df["price_52_week_low"]) * 100
-            if en_52l:
-                df = df[pct_above_low >= min_above_52l]
+        if "price_52_week_low" in df.columns and en_52l:
+            pct_above_low = ((df["close"] - df["price_52_week_low"]) / df["price_52_week_low"]) * 100.0
+            df = df[pct_above_low >= min_above_52l]
 
-        if "price_52_week_high" in df.columns:
-            pct_below_high = ((df["price_52_week_high"] - df["close"]) / df["price_52_week_high"]) * 100
-            if en_52h:
-                df = df[pct_below_high <= max_below_52h]
+        if "price_52_week_high" in df.columns and en_52h:
+            pct_below_high = ((df["price_52_week_high"] - df["close"]) / df["price_52_week_high"]) * 100.0
+            df = df[pct_below_high <= max_below_52h]
 
         for pf in perf_filters:
             if pf["enabled"] and pf["col_name"] in df.columns:
-                df[pf["col_name"]] = pd.to_numeric(df[pf["col_name"]], errors="coerce")
                 df = df[df[pf["col_name"]] >= pf["min_val"]]
 
         if en_circuit and circuit_choice:
-            df["high"] = pd.to_numeric(df["high"], errors="coerce")
-            df["low"] = pd.to_numeric(df["low"], errors="coerce")
-            df["open"] = pd.to_numeric(df["open"], errors="coerce")
-            df["change_abs"] = df["change"].abs()
-
-            is_full_day_freeze = df["high"] == df["low"]
-            selected_band_nums = [b.replace("%", "") for b in circuit_choice]
-
-            def is_circuit_hit(row):
-                sym = str(row["name"]).strip().upper()
-                band_val = nse_bands_map.get(sym, "")
-                c_abs = row["change_abs"]
-                is_locked = row["high"] == row["low"] or (
-                    (row["close"] == row["high"] or row["close"] == row["low"]) and row["high"] != row["open"]
-                )
-                if band_val in selected_band_nums:
-                    return True
-                if is_locked:
-                    if "2" in selected_band_nums and 1.97 <= c_abs <= 2.00:
-                        return True
-                    if "5" in selected_band_nums and 4.97 <= c_abs <= 5.00:
-                        return True
-                    if "10" in selected_band_nums and 9.97 <= c_abs <= 10.00:
-                        return True
-                return False
-
-            df["_is_circuit_excluded"] = df.apply(is_circuit_hit, axis=1)
-            df = df[~df["_is_circuit_excluded"] & ~is_full_day_freeze]
-            df = df.drop(columns=["_is_circuit_excluded"])
+            circuit_mask = get_circuit_exclude_mask(df, nse_bands_map, circuit_choice)
+            df = df[~circuit_mask]
 
         # =========================================================
         # 🚀 CUSTOM TRADINGVIEW FILTERS LOGIC (From Sidebar State)
@@ -292,10 +247,8 @@ def render_screener_tab():
         if en_avg_vol:
             selected_tv_vol_col = f"average_volume_{vol_period_days_tv}d_calc"
             if selected_tv_vol_col in df.columns:
-                df[selected_tv_vol_col] = pd.to_numeric(df[selected_tv_vol_col], errors="coerce")
                 df = df[df[selected_tv_vol_col] >= min_avg_vol_k]
         if en_rel_vol and "relative_volume_10d_calc" in df.columns:
-            df["relative_volume_10d_calc"] = pd.to_numeric(df["relative_volume_10d_calc"], errors="coerce")
             df = df[df["relative_volume_10d_calc"] > min_rel_vol]
 
         if en_new_high:
@@ -308,9 +261,7 @@ def render_screener_tab():
             }
             high_col = period_map.get(new_high_period)
             if high_col in df.columns and "high" in df.columns:
-                df[high_col] = pd.to_numeric(df[high_col], errors="coerce").round(2)
-                df["high"] = pd.to_numeric(df["high"], errors="coerce").round(2)
-                df = df[df["high"] >= df[high_col]]
+                df = df[df["high"].round(2) >= df[high_col].round(2)]
 
         # =========================================================
         # 🔄 SELF-HEALING CLASSIFICATION SYNC BANNER (NEW IPOs / SME)
@@ -463,11 +414,10 @@ def render_screener_tab():
 
             sec_counts = df["Sector"].value_counts().reset_index()
             sec_counts.columns = ["Sector", "Stocks Passed"]
-            sec_counts["% Share"] = ((sec_counts["Stocks Passed"] / total_passed) * 100).round(1)
-            sec_counts["% of Sector Total"] = sec_counts.apply(
-                lambda r: round((r["Stocks Passed"] / max(total_sector_counts.get(r["Sector"], 1), 1)) * 100, 1),
-                axis=1,
-            )
+            sec_counts["% Share"] = ((sec_counts["Stocks Passed"] / total_passed) * 100.0).round(1)
+            sec_counts["% of Sector Total"] = (
+                (sec_counts["Stocks Passed"] / sec_counts["Sector"].map(total_sector_counts).fillna(1).clip(lower=1)) * 100.0
+            ).round(1)
 
             active_sectors = []
             sec_table_state = st.session_state.get(f"sec_table_{rc}")
@@ -489,11 +439,10 @@ def render_screener_tab():
 
             ind_counts = df_ind_source["Industry"].value_counts().reset_index()
             ind_counts.columns = ["Industry", "Stocks Passed"]
-            ind_counts["% Share"] = ((ind_counts["Stocks Passed"] / max(ind_total_passed, 1)) * 100).round(1)
-            ind_counts["% of Industry Total"] = ind_counts.apply(
-                lambda r: round((r["Stocks Passed"] / max(total_industry_counts.get(r["Industry"], 1), 1)) * 100, 1),
-                axis=1,
-            )
+            ind_counts["% Share"] = ((ind_counts["Stocks Passed"] / max(ind_total_passed, 1)) * 100.0).round(1)
+            ind_counts["% of Industry Total"] = (
+                (ind_counts["Stocks Passed"] / ind_counts["Industry"].map(total_industry_counts).fillna(1).clip(lower=1)) * 100.0
+            ).round(1)
 
             sec_hash = "_".join(sorted(active_sectors)) if active_sectors else "all"
 
@@ -517,11 +466,10 @@ def render_screener_tab():
 
             basic_counts = df_basic_source["Basic Industry"].value_counts().reset_index()
             basic_counts.columns = ["Basic Industry", "Stocks Passed"]
-            basic_counts["% Share"] = ((basic_counts["Stocks Passed"] / max(basic_total_passed, 1)) * 100).round(1)
-            basic_counts["% of Basic Industry Total"] = basic_counts.apply(
-                lambda r: round((r["Stocks Passed"] / max(total_basic_counts.get(r["Basic Industry"], 1), 1)) * 100, 1),
-                axis=1,
-            )
+            basic_counts["% Share"] = ((basic_counts["Stocks Passed"] / max(basic_total_passed, 1)) * 100.0).round(1)
+            basic_counts["% of Basic Industry Total"] = (
+                (basic_counts["Stocks Passed"] / basic_counts["Basic Industry"].map(total_basic_counts).fillna(1).clip(lower=1)) * 100.0
+            ).round(1)
 
             ind_hash = "_".join(sorted(active_industries)) if active_industries else "all"
             basic_key_suffix = f"{rc}_{sec_hash}_{ind_hash}"
@@ -639,21 +587,30 @@ def render_screener_tab():
                         st.session_state.reset_counter += 1
                         st.rerun()
 
-            df_display["Market Cap (₹ Cr)"] = (df_display["market_cap_basic"] / 10_000_000).round(2)
             vol_display_label = f"{vol_period_days}D Close×AvgVol (₹ Cr)"
-            df_display[vol_display_label] = (df_display["val_traded_inr"] / 10_000_000).round(2)
-            df_display["Close"] = df_display["close"].round(2)
-            df_display["Change %"] = df_display["change"].round(2)
+            if vol_display_label not in df_display.columns and "val_traded_inr" in df_display.columns:
+                df_display[vol_display_label] = (df_display["val_traded_inr"] / 10_000_000).round(2)
+
+            if "Market Cap (₹ Cr)" not in df_display.columns:
+                df_display["Market Cap (₹ Cr)"] = (df_display["market_cap_basic"] / 10_000_000).round(2)
+            if "Close" not in df_display.columns:
+                df_display["Close"] = df_display["close"].round(2)
+            if "Change %" not in df_display.columns:
+                df_display["Change %"] = df_display["change"].round(2)
             df_display["ADR %"] = df_display["ADR_pct"].round(2)
 
-            if "relative_volume_10d_calc" in df_display.columns:
-                df_display["Rel Vol"] = pd.to_numeric(df_display["relative_volume_10d_calc"], errors="coerce").round(2)
-            else:
-                df_display["Rel Vol"] = "N/A"
+            if "Rel Vol" not in df_display.columns:
+                if "relative_volume_10d_calc" in df_display.columns:
+                    df_display["Rel Vol"] = pd.to_numeric(df_display["relative_volume_10d_calc"], errors="coerce").round(2)
+                else:
+                    df_display["Rel Vol"] = "N/A"
 
-            df_display["TV_Symbol"] = df_display["exchange"] + ":" + df_display["name"]
-            df_display["TV_Link"] = "https://www.tradingview.com/chart/?symbol=" + df_display["TV_Symbol"]
-            df_display["Screener_Link"] = build_screener_url_series(df_display["name"])
+            if "TV_Symbol" not in df_display.columns:
+                df_display["TV_Symbol"] = df_display["exchange"] + ":" + df_display["name"]
+            if "TV_Link" not in df_display.columns:
+                df_display["TV_Link"] = "https://www.tradingview.com/chart/?symbol=" + df_display["TV_Symbol"]
+            if "Screener_Link" not in df_display.columns:
+                df_display["Screener_Link"] = build_screener_url_series(df_display["name"])
 
             wl_dot_map = {}
             for wl_name, sym_list in st.session_state.watchlists.items():
@@ -679,11 +636,8 @@ def render_screener_tab():
             df_display["_clean_name"] = df_display["name"].astype(str).str.upper()
             df_display["WL_Dots"] = df_display["_clean_name"].map(wl_dot_map).fillna("")
 
-            df_display["_in_band"] = df_display["_clean_name"].map(nse_bands_map)
-            cond1 = df_display["_in_band"].isin(["2", "5", "10"])
-            cond2 = ((df_display["high"] == df_display["low"]) & (df_display["high"] > 0) & (df_display["change"].abs() > 1.5))
-            df_display["_is_circuit_badge"] = cond1 | cond2
-            df_display["name"] = df_display["name"].where(~df_display["_is_circuit_badge"], df_display["name"] + " 🚨")
+            is_circuit_badge = get_circuit_badge_series(df_display, nse_bands_map)
+            df_display["name"] = df_display["name"].where(~is_circuit_badge, df_display["name"] + " 🚨")
 
             def format_v(v_str):
                 if v_str == "PASS 🟢": return "🟢 PASS"
@@ -696,14 +650,14 @@ def render_screener_tab():
 
             canonical_perf_order = ["Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M", "Perf % YTD", "Perf % 1Y"]
             for label, (tv_col, disp_label) in perf_options.items():
-                if tv_col in df_display.columns:
+                if disp_label not in df_display.columns and tv_col in df_display.columns:
                     df_display[disp_label] = pd.to_numeric(df_display[tv_col], errors="coerce").round(2)
 
             active_perf_labels = [p for p in canonical_perf_order if p in [perf_options[lbl][1] for lbl in selected_perf_labels] and p in df_display.columns]
             active_ma_labels = []
             for ma in ma_filters:
                 if ma["enabled"] and ma["col_name"] in df_display.columns:
-                    df_display[ma["label"]] = df_display[ma["col_name"]].round(2)
+                    df_display[ma["label"]] = pd.to_numeric(df_display[ma["col_name"]], errors="coerce").round(2)
                     active_ma_labels.append(ma["label"])
 
             table_columns = (
@@ -820,8 +774,12 @@ def render_screener_tab():
             else:
                 results_heading = f"📋 Scan Results ({len(df_display)} Stocks Found)"
 
-            df_display["S.No._num"] = range(1, len(df_display) + 1)
-            df_display["S.No."] = df_display.apply(lambda r: f"{r['S.No._num']} {r['WL_Dots']}".strip() if r["WL_Dots"] else str(r["S.No._num"]), axis=1)
+            sno_nums = list(range(1, len(df_display) + 1))
+            df_display["S.No._num"] = sno_nums
+            df_display["S.No."] = [
+                f"{n} {d}".strip() if d else str(n)
+                for n, d in zip(sno_nums, df_display["WL_Dots"].tolist())
+            ]
 
             # Results Header + Table / Chart View Switch
             rh1, rh2 = st.columns([2.8, 1.2])
