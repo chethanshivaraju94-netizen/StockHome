@@ -1,8 +1,9 @@
+import inspect
 import streamlit as st
 import streamlit.components.v1 as components
 from modules.config import TABLE_CUSTOM_CSS, EXHAUSTIVE_INDICES
 from modules.state import init_session_state, save_filter_presets
-from modules.data import get_classification_hierarchy
+from modules.data import get_classification_hierarchy, clear_live_market_caches
 
 # ==========================================
 # PAGE CONFIGURATION
@@ -21,11 +22,11 @@ except AttributeError:
 
 st.markdown(TABLE_CUSTOM_CSS, unsafe_allow_html=True)
 
-# Initialize all Session State variables from Firestore / GitHub Gists
+# Initialize all Session State variables via single-batch Firestore read
 init_session_state()
 
-# Build dynamic official NSE 4-tier hierarchy from nse_stock_master.csv + Firestore overrides
-nse_hierarchy = get_classification_hierarchy(st.session_state.get("sector_overrides"))
+# Use session-memoized official NSE 4-tier hierarchy (O(1) on reruns)
+nse_hierarchy = get_classification_hierarchy()
 
 st.title("🏡 StockHome")
 st.markdown(
@@ -41,6 +42,16 @@ try:
     st.sidebar.image("StockHome Logo.png", use_container_width=True)
 except Exception:
     pass
+
+if st.sidebar.button(
+    "🔄 Refresh Live Market Data",
+    use_container_width=True,
+    help="Clears cached NSE scanner & chart OHLCV snapshots to pull fresh live prices.",
+):
+    clear_live_market_caches()
+    st.session_state.rs_rating_map = {}
+    st.toast("🔄 Live market caches refreshed!", icon="⚡")
+    st.rerun()
 
 st.sidebar.markdown("### 💾 Saved Filter Presets")
 preset_names = list(st.session_state.filter_presets.keys())
@@ -452,39 +463,66 @@ st.sidebar.header("6. Display Settings")
 st.sidebar.slider("Max Results to Fetch:", min_value=1000, max_value=5000, value=st.session_state.get("f_max_res", 4000), step=250, key="f_max_res")
 
 # ==========================================
-# RENDER MAIN TABS (5 TABS)
+# RENDER MAIN TABS (LAZY EXECUTION WHEN SUPPORTED)
 # ==========================================
-tab_screener, tab_industry, tab_search, tab_watchlists, tab_tradebook = st.tabs([
+_TAB_LABELS = [
     "🔎 Screener",
     "🔥 Sector & Industry Analysis",
     "🔍 Stock Research & Peers",
     "⭐ Watchlists",
     "📓 Tradebook",
-])
+]
+_RESEARCH_TAB_LABEL = _TAB_LABELS[2]
 
-from tabs.screener_tab import render_screener_tab
-from tabs.industry_analytics_tab import render_industry_analytics_tab
-from tabs.search_tab import render_search_tab
-from tabs.watchlist_tab import render_watchlist_tab
-from tabs.tradebook_tab import render_tradebook_tab
+_tabs_params = inspect.signature(st.tabs).parameters
+_supports_lazy_tabs = "on_change" in _tabs_params and "key" in _tabs_params
 
-with tab_screener:
-    render_screener_tab()
+_pending_tab_switch = st.session_state.pop("_switch_to_research_tab", False)
+if _supports_lazy_tabs:
+    if _pending_tab_switch:
+        st.session_state["main_nav_tab"] = _RESEARCH_TAB_LABEL
+        st.session_state["_research_scroll_top"] = True
+    tab_screener, tab_industry, tab_search, tab_watchlists, tab_tradebook = st.tabs(
+        _TAB_LABELS,
+        on_change="rerun",
+        key="main_nav_tab",
+    )
+else:
+    tab_screener, tab_industry, tab_search, tab_watchlists, tab_tradebook = st.tabs(_TAB_LABELS)
 
-with tab_industry:
-    render_industry_analytics_tab()
 
-with tab_search:
-    render_search_tab()
+def _is_tab_active(tab_container):
+    """Returns True if the tab is selected (or if running on older Streamlit without .open)."""
+    return getattr(tab_container, "open", None) is not False
 
-with tab_watchlists:
-    render_watchlist_tab()
 
-with tab_tradebook:
-    render_tradebook_tab()
+if _is_tab_active(tab_screener):
+    with tab_screener:
+        from tabs.screener_tab import render_screener_tab
+        render_screener_tab()
 
-# Auto-switch directly to Stock Research & Peers when triggered from another tab
-if st.session_state.pop("_switch_to_research_tab", False):
+if _is_tab_active(tab_industry):
+    with tab_industry:
+        from tabs.industry_analytics_tab import render_industry_analytics_tab
+        render_industry_analytics_tab()
+
+if _is_tab_active(tab_search):
+    with tab_search:
+        from tabs.search_tab import render_search_tab
+        render_search_tab()
+
+if _is_tab_active(tab_watchlists):
+    with tab_watchlists:
+        from tabs.watchlist_tab import render_watchlist_tab
+        render_watchlist_tab()
+
+if _is_tab_active(tab_tradebook):
+    with tab_tradebook:
+        from tabs.tradebook_tab import render_tradebook_tab
+        render_tradebook_tab()
+
+# Fallback JS tab switcher ONLY for older Streamlit versions without stateful st.tabs
+if _pending_tab_switch and not _supports_lazy_tabs:
     components.html(
         """
         <script>
