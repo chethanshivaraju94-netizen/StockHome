@@ -14,7 +14,7 @@ from modules.data import (
     build_screener_url,
     get_nse_rs_rating_map,
 )
-from modules.state import DEFAULT_CHART_SETTINGS, save_watchlists
+from modules.state import DEFAULT_CHART_SETTINGS, save_chart_settings, save_watchlists
 
 
 def _safe_num(val):
@@ -31,6 +31,20 @@ def _extract_clean_symbol(raw_val):
     s = str(raw_val).split(":")[-1].strip().upper()
     m = re.search(r"[A-Z0-9][A-Z0-9&._-]*", s)
     return m.group(0) if m else ""
+
+
+def _on_grid_pref_change(setting_key, widget_key, page_key=None):
+    """Auto-persists any Chart View toolbar option to chart_settings (Firestore/DB) and syncs all tabs."""
+    val = st.session_state.get(widget_key)
+    if "chart_settings" not in st.session_state or not isinstance(st.session_state.chart_settings, dict):
+        st.session_state.chart_settings = dict(DEFAULT_CHART_SETTINGS)
+
+    if st.session_state.chart_settings.get(setting_key) != val:
+        st.session_state.chart_settings[setting_key] = val
+        save_chart_settings(st.session_state.chart_settings)
+
+    if page_key and setting_key == "grid_per_page":
+        st.session_state[page_key] = 1
 
 
 def render_mini_lightweight_chart(
@@ -602,62 +616,110 @@ def render_chart_grid_view(
 ):
     """
     Renders a paginated, interactive TradingView Lightweight Charts grid for any stock table.
-    Shares saved Chart Settings from st.session_state.chart_settings and supports 1-click
-    Research jump, Watchlist add, Daily/Weekly switch, and optional Tradebook price lines.
+    Remembers all toolbar choices (Interval, Range, Columns, Per Page, RS Line, Wheel Zoom,
+    Quick-Add Watchlist) across tabs and browser sessions via save_chart_settings().
     """
     if df_source is None or df_source.empty:
         st.info("No stocks available to display in Chart View.")
         return
 
-    cfg = st.session_state.get("chart_settings") or dict(DEFAULT_CHART_SETTINGS)
-    rs_map = st.session_state.get("rs_rating_map") or get_nse_rs_rating_map()
+    if "chart_settings" not in st.session_state or not isinstance(st.session_state.chart_settings, dict):
+        st.session_state.chart_settings = dict(DEFAULT_CHART_SETTINGS)
 
-    # Grid Controls Bar
+    cfg = st.session_state.chart_settings
+    rs_map = st.session_state.get("rs_rating_map") or get_nse_rs_rating_map()
+    page_state_key = f"{key_prefix}_cg_page_num"
+
+    # Grid Controls Bar (auto-synced & auto-saved on every change)
     c1, c2, c3, c4, c5, c6, c7 = st.columns([0.95, 0.85, 0.85, 0.85, 0.8, 0.85, 1.35])
+
     with c1:
+        tf_opts = ["1 Day", "1 Week"]
+        saved_tf = cfg.get("grid_interval", cfg.get("interval", "1 Day"))
+        if saved_tf not in tf_opts:
+            saved_tf = "1 Day"
+        tf_key = f"{key_prefix}_cg_tf"
+        st.session_state[tf_key] = saved_tf
         grid_tf = st.selectbox(
             "Interval",
-            options=["1 Day", "1 Week"],
-            index=0 if cfg.get("interval", "1 Day") == "1 Day" else 1,
-            key=f"{key_prefix}_cg_tf",
+            options=tf_opts,
+            key=tf_key,
+            on_change=_on_grid_pref_change,
+            args=("grid_interval", tf_key),
         )
+
     with c2:
         range_opts = ["3M", "6M", "1Y", "2Y"]
-        def_rng = cfg.get("date_range", "6M")
-        if def_rng not in range_opts:
-            def_rng = "6M"
+        saved_rng = cfg.get("grid_range", cfg.get("date_range", "6M"))
+        if saved_rng not in range_opts:
+            saved_rng = "6M"
+        rng_key = f"{key_prefix}_cg_range"
+        st.session_state[rng_key] = saved_rng
         grid_range = st.selectbox(
             "Range",
             options=range_opts,
-            index=range_opts.index(def_rng),
-            key=f"{key_prefix}_cg_range",
+            key=rng_key,
+            on_change=_on_grid_pref_change,
+            args=("grid_range", rng_key),
         )
+
     with c3:
         col_opts = [1, 2, 3]
+        try:
+            saved_cols = int(cfg.get("grid_cols", default_cols))
+        except Exception:
+            saved_cols = default_cols
+        if saved_cols not in col_opts:
+            saved_cols = 2
+        cols_key = f"{key_prefix}_cg_cols"
+        st.session_state[cols_key] = saved_cols
         n_cols = st.selectbox(
             "Columns",
             options=col_opts,
-            index=col_opts.index(default_cols) if default_cols in col_opts else 1,
             format_func=lambda x: f"{x} Col" if x == 1 else f"{x} Cols",
-            key=f"{key_prefix}_cg_cols",
+            key=cols_key,
+            on_change=_on_grid_pref_change,
+            args=("grid_cols", cols_key),
         )
+
     with c4:
         pp_opts = [6, 8, 12, 16]
+        try:
+            saved_pp = int(cfg.get("grid_per_page", default_per_page))
+        except Exception:
+            saved_pp = default_per_page
+        if saved_pp not in pp_opts:
+            saved_pp = 8
+        pp_key = f"{key_prefix}_cg_pp"
+        st.session_state[pp_key] = saved_pp
         per_page = st.selectbox(
             "Per Page",
             options=pp_opts,
-            index=pp_opts.index(default_per_page) if default_per_page in pp_opts else 1,
-            key=f"{key_prefix}_cg_pp",
+            key=pp_key,
+            on_change=_on_grid_pref_change,
+            args=("grid_per_page", pp_key, page_state_key),
         )
+
     with c5:
         st.markdown("<div style='height: 26px;'></div>", unsafe_allow_html=True)
-        show_rs = st.checkbox("RS Line", value=True, key=f"{key_prefix}_cg_rs")
+        rs_key = f"{key_prefix}_cg_rs"
+        st.session_state[rs_key] = bool(cfg.get("grid_show_rs", True))
+        show_rs = st.checkbox(
+            "RS Line",
+            key=rs_key,
+            on_change=_on_grid_pref_change,
+            args=("grid_show_rs", rs_key),
+        )
+
     with c6:
         st.markdown("<div style='height: 26px;'></div>", unsafe_allow_html=True)
+        wheel_key = f"{key_prefix}_cg_wheel"
+        st.session_state[wheel_key] = bool(cfg.get("grid_wheel_zoom", False))
         wheel_zoom = st.checkbox(
             "Wheel Zoom",
-            value=False,
-            key=f"{key_prefix}_cg_wheel",
+            key=wheel_key,
+            on_change=_on_grid_pref_change,
+            args=("grid_wheel_zoom", wheel_key),
             help="Off by default so page scrolling stays smooth; drag chart or price axis to pan/zoom.",
         )
 
@@ -665,19 +727,24 @@ def render_chart_grid_view(
     target_wl = wl_names[0] if wl_names else None
     with c7:
         if show_watchlist_add and wl_names:
-            def_wl = st.session_state.get("active_watchlist_name", wl_names[0])
+            saved_wl = cfg.get("grid_target_wl")
+            if saved_wl not in wl_names:
+                active_wl = st.session_state.get("active_watchlist_name")
+                saved_wl = active_wl if active_wl in wl_names else wl_names[0]
+            wl_key = f"{key_prefix}_cg_wl"
+            st.session_state[wl_key] = saved_wl
             target_wl = st.selectbox(
                 "Quick-Add Watchlist",
                 options=wl_names,
-                index=wl_names.index(def_wl) if def_wl in wl_names else 0,
-                key=f"{key_prefix}_cg_wl",
+                key=wl_key,
+                on_change=_on_grid_pref_change,
+                args=("grid_target_wl", wl_key),
             )
         else:
             st.caption("Uses saved **Chart Settings** from Stock Research tab.")
 
     total_rows = len(df_source)
     total_pages = max(1, math.ceil(total_rows / per_page))
-    page_state_key = f"{key_prefix}_cg_page_num"
     if page_state_key not in st.session_state:
         st.session_state[page_state_key] = 1
     if st.session_state[page_state_key] > total_pages:
