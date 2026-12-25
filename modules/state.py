@@ -76,6 +76,22 @@ def get_db():
     return None
 
 
+def _preload_all_firestore_docs():
+    """Fetches all StockHome documents from Firestore in a single batch stream on cold start."""
+    db = get_db()
+    if not db:
+        return None
+    try:
+        docs_map = {}
+        for doc in db.collection("stockhome_data").stream():
+            raw = doc.to_dict() or {}
+            docs_map[doc.id] = raw.get("data", raw)
+        return docs_map
+    except Exception as e:
+        st.warning(f"Batch Firestore read failed, falling back to per-document load: {e}")
+        return None
+
+
 def fetch_from_gist(filename):
     if GITHUB_TOKEN and GIST_ID:
         try:
@@ -95,10 +111,14 @@ def fetch_from_gist(filename):
     return None
 
 
-def load_data_from_db(doc_name, filename, default_data):
+def load_data_from_db(doc_name, filename, default_data, preloaded_docs=None):
     db = get_db()
 
-    if db:
+    # Fast path: reuse single-stream batch snapshot on cold start
+    if preloaded_docs is not None:
+        if doc_name in preloaded_docs:
+            return preloaded_docs[doc_name]
+    elif db:
         try:
             doc_ref = db.collection("stockhome_data").document(doc_name)
             doc = doc_ref.get()
@@ -152,7 +172,7 @@ def save_data_to_db(doc_name, data_dict, filename):
 # DATA GETTERS & SETTERS
 # ==========================================
 
-def load_watchlists():
+def load_watchlists(preloaded_docs=None):
     default_wl = {
         "Post Breakout Monitor": ["NSE:ETERNAL", "NSE:CDSL", "NSE:TITAGARH"],
         "Focus List": ["NSE:JINDWORLD", "NSE:TRENT", "NSE:HAL", "NSE:RECLTD"],
@@ -160,14 +180,14 @@ def load_watchlists():
         "Scan Bulk": [],
         "Sold Stocks": [],
     }
-    return load_data_from_db("watchlists", WATCHLIST_FILE, default_wl)
+    return load_data_from_db("watchlists", WATCHLIST_FILE, default_wl, preloaded_docs=preloaded_docs)
 
 
 def save_watchlists(watchlists_dict):
     save_data_to_db("watchlists", watchlists_dict, WATCHLIST_FILE)
 
 
-def load_filter_presets():
+def load_filter_presets(preloaded_docs=None):
     default_ma_configs = [
         {"en": True, "type": "EMA", "len": 21},
         {"en": True, "type": "SMA", "len": 50},
@@ -235,56 +255,71 @@ def load_filter_presets():
             "f_new_high_period_val": "1 month",
         },
     }
-    return load_data_from_db("filter_presets", PRESETS_FILE, default_presets)
+    return load_data_from_db("filter_presets", PRESETS_FILE, default_presets, preloaded_docs=preloaded_docs)
 
 
 def save_filter_presets(presets_dict):
     save_data_to_db("filter_presets", presets_dict, PRESETS_FILE)
 
 
-def load_fundamental_reports():
-    return load_data_from_db("fundamental_reports", REPORTS_FILE, {})
+def load_fundamental_reports(preloaded_docs=None):
+    return load_data_from_db("fundamental_reports", REPORTS_FILE, {}, preloaded_docs=preloaded_docs)
 
 
 def save_fundamental_reports(reports_dict):
     save_data_to_db("fundamental_reports", reports_dict, REPORTS_FILE)
 
 
-def load_market_briefings():
-    return load_data_from_db("market_briefings", BRIEFINGS_FILE, {})
+def load_market_briefings(preloaded_docs=None):
+    return load_data_from_db("market_briefings", BRIEFINGS_FILE, {}, preloaded_docs=preloaded_docs)
 
 
 def save_market_briefings(briefings_dict):
     save_data_to_db("market_briefings", briefings_dict, BRIEFINGS_FILE)
 
 
-def load_tradebook():
+def load_tradebook(preloaded_docs=None):
     default_tb = {"config": {"starting_capital": 500000.0}, "trades": []}
-    return load_data_from_db("tradebook", TRADEBOOK_FILE, default_tb)
+    return load_data_from_db("tradebook", TRADEBOOK_FILE, default_tb, preloaded_docs=preloaded_docs)
 
 
 def save_tradebook(tb_dict):
     save_data_to_db("tradebook", tb_dict, TRADEBOOK_FILE)
 
 
-def load_catalyst_reports():
-    return load_data_from_db("catalyst_reports", CATALYSTS_FILE, {})
+def load_catalyst_reports(preloaded_docs=None):
+    return load_data_from_db("catalyst_reports", CATALYSTS_FILE, {}, preloaded_docs=preloaded_docs)
 
 
 def save_catalyst_reports(catalysts_dict):
     save_data_to_db("catalyst_reports", catalysts_dict, CATALYSTS_FILE)
 
 
-def load_sector_overrides():
-    return load_data_from_db("sector_master_overrides", SECTOR_OVERRIDES_FILE, {})
+def load_sector_overrides(preloaded_docs=None):
+    return load_data_from_db("sector_master_overrides", SECTOR_OVERRIDES_FILE, {}, preloaded_docs=preloaded_docs)
 
 
 def save_sector_overrides(overrides_dict):
     save_data_to_db("sector_master_overrides", overrides_dict, SECTOR_OVERRIDES_FILE)
+    st.session_state["_sector_overrides_ver"] = st.session_state.get("_sector_overrides_ver", 0) + 1
 
 
-def load_chart_settings():
-    saved = load_data_from_db("chart_settings", CHART_SETTINGS_FILE, {})
+def get_overrides_signature(overrides_dict=None):
+    """Fast deterministic cache key for NSE sector overrides."""
+    if overrides_dict is None:
+        overrides_dict = st.session_state.get("sector_overrides") or {}
+    ver = st.session_state.get("_sector_overrides_ver", 0)
+    if not isinstance(overrides_dict, dict):
+        return (ver, 0, 0)
+    resolved_cnt = sum(
+        1 for v in overrides_dict.values()
+        if isinstance(v, dict) and v.get("Sector") and v.get("Sector") != "Unclassified"
+    )
+    return (ver, len(overrides_dict), resolved_cnt)
+
+
+def load_chart_settings(preloaded_docs=None):
+    saved = load_data_from_db("chart_settings", CHART_SETTINGS_FILE, {}, preloaded_docs=preloaded_docs)
     merged = dict(DEFAULT_CHART_SETTINGS)
     if isinstance(saved, dict):
         merged.update(saved)
@@ -300,25 +335,45 @@ def save_chart_settings(settings_dict):
 # ==========================================
 
 def init_session_state():
+    core_keys = (
+        "watchlists",
+        "filter_presets",
+        "fundamental_reports",
+        "market_briefings",
+        "tradebook",
+        "catalyst_reports",
+        "sector_overrides",
+        "chart_settings",
+    )
+
+    # Single Firestore batch query on cold start instead of 8 sequential reads
+    preloaded_docs = (
+        _preload_all_firestore_docs()
+        if any(k not in st.session_state for k in core_keys)
+        else None
+    )
+
     if "watchlists" not in st.session_state:
-        st.session_state.watchlists = load_watchlists()
+        st.session_state.watchlists = load_watchlists(preloaded_docs=preloaded_docs)
     if "active_watchlist_name" not in st.session_state:
         st.session_state.active_watchlist_name = list(st.session_state.watchlists.keys())[0]
     if "filter_presets" not in st.session_state:
-        st.session_state.filter_presets = load_filter_presets()
+        st.session_state.filter_presets = load_filter_presets(preloaded_docs=preloaded_docs)
     if "fundamental_reports" not in st.session_state:
-        st.session_state.fundamental_reports = load_fundamental_reports()
+        st.session_state.fundamental_reports = load_fundamental_reports(preloaded_docs=preloaded_docs)
     if "market_briefings" not in st.session_state:
-        st.session_state.market_briefings = load_market_briefings()
+        st.session_state.market_briefings = load_market_briefings(preloaded_docs=preloaded_docs)
     if "tradebook" not in st.session_state:
-        st.session_state.tradebook = load_tradebook()
+        st.session_state.tradebook = load_tradebook(preloaded_docs=preloaded_docs)
     if "catalyst_reports" not in st.session_state:
-        st.session_state.catalyst_reports = load_catalyst_reports()
+        st.session_state.catalyst_reports = load_catalyst_reports(preloaded_docs=preloaded_docs)
     if "sector_overrides" not in st.session_state:
-        st.session_state.sector_overrides = load_sector_overrides()
+        st.session_state.sector_overrides = load_sector_overrides(preloaded_docs=preloaded_docs)
     if "chart_settings" not in st.session_state:
-        st.session_state.chart_settings = load_chart_settings()
+        st.session_state.chart_settings = load_chart_settings(preloaded_docs=preloaded_docs)
 
+    if "_sector_overrides_ver" not in st.session_state:
+        st.session_state._sector_overrides_ver = 0
     if "active_scan_summary" not in st.session_state:
         st.session_state.active_scan_summary = {}
     if "rs_rating_map" not in st.session_state:
