@@ -41,6 +41,14 @@ DEFAULT_CHART_SETTINGS = {
     "body_down_color": "#F23645",
     "wick_up_color": "#089981",
     "wick_down_color": "#F23645",
+    # Persistent Chart View Grid Toolbar Defaults (synced across all tabs)
+    "grid_interval": "1 Day",
+    "grid_range": "6M",
+    "grid_cols": 2,
+    "grid_per_page": 8,
+    "grid_show_rs": True,
+    "grid_wheel_zoom": False,
+    "grid_target_wl": "",
 }
 
 GITHUB_TOKEN = st.secrets.get("GITHUB_TOKEN", None)
