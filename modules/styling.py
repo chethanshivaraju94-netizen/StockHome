@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 import streamlit as st
 
@@ -286,6 +287,78 @@ def is_circuit_stock_badge(row, bands_map):
         return True
 
     return False
+
+
+def get_circuit_badge_series(df, bands_map):
+    """Vectorized equivalent of is_circuit_stock_badge() across an entire DataFrame (~50-100x faster)."""
+    if df is None or df.empty:
+        return pd.Series(False, index=df.index if df is not None else None, dtype=bool)
+
+    idx = df.index
+    if "name" in df.columns:
+        syms = df["name"].astype(str).str.replace("🚨", "", regex=False).str.strip().str.upper()
+    else:
+        syms = pd.Series("", index=idx)
+
+    band_hit = syms.map(bands_map).isin(["2", "5", "10"]).fillna(False) if bands_map else pd.Series(False, index=idx)
+
+    high = pd.to_numeric(df["high"], errors="coerce") if "high" in df.columns else pd.Series(np.nan, index=idx)
+    low = pd.to_numeric(df["low"], errors="coerce") if "low" in df.columns else pd.Series(np.nan, index=idx)
+    open_p = pd.to_numeric(df["open"], errors="coerce") if "open" in df.columns else pd.Series(np.nan, index=idx)
+    close_p = pd.to_numeric(df["close"], errors="coerce") if "close" in df.columns else pd.Series(np.nan, index=idx)
+    change_abs = (
+        pd.to_numeric(df["change"], errors="coerce").abs()
+        if "change" in df.columns
+        else pd.Series(np.nan, index=idx)
+    )
+
+    freeze_hit = (high == low) & (high > 0) & (change_abs > 1.5)
+    is_locked = (
+        close_p.notna() & high.notna() & low.notna()
+        & ((close_p == high) | (close_p == low))
+        & (high != open_p)
+    )
+    band_chg_hit = (
+        change_abs.between(1.97, 2.00)
+        | change_abs.between(4.97, 5.00)
+        | change_abs.between(9.97, 10.00)
+    )
+
+    return (band_hit | freeze_hit | (is_locked & band_chg_hit)).fillna(False)
+
+
+def get_circuit_exclude_mask(df, bands_map, circuit_choice):
+    """Vectorized Screener circuit-limit exclusion mask (matches 2%/5%/10% band + full-day freeze)."""
+    if df is None or df.empty or not circuit_choice:
+        return pd.Series(False, index=df.index if df is not None else None, dtype=bool)
+
+    idx = df.index
+    selected_band_nums = [str(b).replace("%", "").strip() for b in circuit_choice]
+
+    syms = df["name"].astype(str).str.strip().str.upper() if "name" in df.columns else pd.Series("", index=idx)
+    high = pd.to_numeric(df["high"], errors="coerce") if "high" in df.columns else pd.Series(np.nan, index=idx)
+    low = pd.to_numeric(df["low"], errors="coerce") if "low" in df.columns else pd.Series(np.nan, index=idx)
+    open_p = pd.to_numeric(df["open"], errors="coerce") if "open" in df.columns else pd.Series(np.nan, index=idx)
+    close_p = pd.to_numeric(df["close"], errors="coerce") if "close" in df.columns else pd.Series(np.nan, index=idx)
+    change_abs = (
+        pd.to_numeric(df["change"], errors="coerce").abs()
+        if "change" in df.columns
+        else pd.Series(np.nan, index=idx)
+    )
+
+    is_full_day_freeze = high == low
+    band_hit = syms.map(bands_map).isin(selected_band_nums).fillna(False) if bands_map else pd.Series(False, index=idx)
+    is_locked = is_full_day_freeze | (((close_p == high) | (close_p == low)) & (high != open_p))
+
+    chg_hit = pd.Series(False, index=idx)
+    if "2" in selected_band_nums:
+        chg_hit = chg_hit | change_abs.between(1.97, 2.00)
+    if "5" in selected_band_nums:
+        chg_hit = chg_hit | change_abs.between(4.97, 5.00)
+    if "10" in selected_band_nums:
+        chg_hit = chg_hit | change_abs.between(9.97, 10.00)
+
+    return (band_hit | (is_locked & chg_hit) | is_full_day_freeze).fillna(False)
 
 
 def render_fundamentals_html_table(df, header_meta_text=""):
