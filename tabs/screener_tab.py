@@ -9,6 +9,7 @@ from modules.data import (
     get_nse_rs_rating_map,
     get_nse_circuit_bands,
     resolve_index_filter_symbols,
+    resolve_official_nse_symbol,
     normalize_ticker_key,
     coalesce_columns,
     add_clean_ipo_date_col,
@@ -19,6 +20,7 @@ from modules.data import (
     SALES_Q_ALIASES,
 )
 from modules.styling import get_left_aligned_column_config
+from modules.chart_grid import render_chart_grid_view
 from modules.ai_analyst import show_fundamental_modal, run_gemini_fundamental_analysis
 from modules.state import save_watchlists
 
@@ -459,7 +461,6 @@ def render_screener_tab():
             # 📊 3-LEVEL HIERARCHICAL SUMMARY (SECTOR -> INDUSTRY -> BASIC INDUSTRY)
             # =========================================================
 
-            # --- Level 1: Sector (22) ---
             sec_counts = df["Sector"].value_counts().reset_index()
             sec_counts.columns = ["Sector", "Stocks Passed"]
             sec_counts["% Share"] = ((sec_counts["Stocks Passed"] / total_passed) * 100).round(1)
@@ -483,7 +484,6 @@ def render_screener_tab():
                         extracted = [p.get("label", "") for p in pts if "label" in p]
                         active_sectors = [s for s in extracted if s in sec_counts["Sector"].values]
 
-            # --- Level 2: Industry (59) ---
             df_ind_source = df[df["Sector"].isin(active_sectors)] if active_sectors else df
             ind_total_passed = len(df_ind_source)
 
@@ -512,7 +512,6 @@ def render_screener_tab():
                         extracted = [p.get("label", "") for p in pts if "label" in p]
                         active_industries = [s for s in extracted if s in ind_counts["Industry"].values]
 
-            # --- Level 3: Basic Industry (197) ---
             df_basic_source = df_ind_source[df_ind_source["Industry"].isin(active_industries)] if active_industries else df_ind_source
             basic_total_passed = len(df_basic_source)
 
@@ -542,7 +541,6 @@ def render_screener_tab():
                         extracted = [p.get("label", "") for p in pts if "label" in p]
                         active_basic_industries = [s for s in extracted if s in basic_counts["Basic Industry"].values]
 
-            # --- Render 3 Summary Tabs ---
             st.subheader("📊 Scan Summary & Market Rotation (Official NSE 3-Tier)")
             tab_sector_sum, tab_industry_sum, tab_basic_sum = st.tabs([
                 f"🛠️ Sector ({len(sec_counts)})",
@@ -660,7 +658,6 @@ def render_screener_tab():
             wl_dot_map = {}
             for wl_name, sym_list in st.session_state.watchlists.items():
                 wl_lower = wl_name.lower()
-
                 if "breakout" in wl_lower:
                     dot = "🔵"
                 elif "weekly" in wl_lower:
@@ -721,7 +718,7 @@ def render_screener_tab():
             sc = st.session_state.scan_sel_counter
             wl_names = list(st.session_state.watchlists.keys())
 
-            # --- UNIFIED CONTROL BAR DIRECTLY ABOVE TABLE ---
+            # --- UNIFIED CONTROL BAR DIRECTLY ABOVE RESULTS ---
             col_inc, col_exc = st.columns(2)
             with col_inc:
                 cross_filter_wls = st.multiselect(
@@ -826,77 +823,116 @@ def render_screener_tab():
             df_display["S.No._num"] = range(1, len(df_display) + 1)
             df_display["S.No."] = df_display.apply(lambda r: f"{r['S.No._num']} {r['WL_Dots']}".strip() if r["WL_Dots"] else str(r["S.No._num"]), axis=1)
 
-            st.subheader(results_heading)
+            # Results Header + Table / Chart View Switch
+            rh1, rh2 = st.columns([2.8, 1.2])
+            with rh1:
+                st.subheader(results_heading)
+            with rh2:
+                st.write("")
+                scan_view_mode = st.radio(
+                    "Display Mode",
+                    options=["📋 Table View", "📈 Chart View"],
+                    horizontal=True,
+                    key=f"scan_view_mode_{rc}_{sc}",
+                    label_visibility="collapsed",
+                )
+
             st.caption("💡 **RS Rating:** Full-NSE 1–99 Percentile (de-overlapped IBD 40/20/20/20 quarterly weighting across all active NSE stocks, independent of sidebar filters).")
 
-            table_ev_scan = st.dataframe(
-                df_display[table_columns], use_container_width=True, hide_index=True, on_select="rerun",
-                selection_mode="multi-row", column_config=get_left_aligned_column_config(table_columns), key=f"scan_table_{rc}_{sc}",
-            )
+            selected_rows = []
+            if scan_view_mode == "📈 Chart View":
+                render_chart_grid_view(
+                    df_display,
+                    key_prefix=f"scan_{rc}_{sc}",
+                    symbol_col="TV_Symbol",
+                    fallback_symbol_col="name",
+                    rs_col="RS Rating",
+                    chg_col="Change %",
+                    close_col="Close",
+                    subtitle_col="Basic Industry",
+                    default_per_page=8,
+                    default_cols=2,
+                    show_watchlist_add=True,
+                )
+            else:
+                table_ev_scan = st.dataframe(
+                    df_display[table_columns], use_container_width=True, hide_index=True, on_select="rerun",
+                    selection_mode="multi-row", column_config=get_left_aligned_column_config(table_columns), key=f"scan_table_{rc}_{sc}",
+                )
 
-            selected_rows = parse_table_selection_multi(table_ev_scan, df_display, "TV_Symbol")
+                selected_rows = parse_table_selection_multi(table_ev_scan, df_display, "TV_Symbol")
 
-            st.markdown("---")
-            f_col1, f_col2, f_col3 = st.columns([2.0, 1.3, 1.7])
-            with f_col1:
-                if len(selected_rows) == 1:
-                    active_sym = selected_rows[0]
-                    clean_sym_name = active_sym.split(":")[-1].strip().upper()
-                    if st.button(f"📖 Open Saved Report Modal ({clean_sym_name})", type="primary", use_container_width=True, key=f"fund_btn_view_scan_{rc}_{sc}"):
-                        show_fundamental_modal(active_sym)
-                else:
-                    st.button("📖 Select a Single Stock Row to Open Report", type="secondary", disabled=True, use_container_width=True, key=f"fund_btn_view_scan_dis_{rc}_{sc}")
-            with f_col2:
-                force_reanalyze_scan = st.checkbox("Force Re-Analyze Existing", value=False, key=f"force_scan_{rc}_{sc}", help="If checked, AI will re-fetch data even if a report already exists.")
-            with f_col3:
-                run_batch_scan = st.button(f"⚡ Analyze Selected ({len(selected_rows)})", type="primary", use_container_width=True, disabled=len(selected_rows) == 0, key=f"fund_btn_run_scan_{rc}_{sc}")
+                st.markdown("---")
+                f_col0, f_col1, f_col2, f_col3 = st.columns([1.3, 1.8, 1.2, 1.5])
+                with f_col0:
+                    if len(selected_rows) == 1:
+                        jump_sym = resolve_official_nse_symbol(selected_rows[0])
+                        if st.button(f"🔍 Research {jump_sym}", type="primary", use_container_width=True, key=f"scan_jump_res_{rc}_{sc}"):
+                            st.session_state._pending_research_sym = jump_sym
+                            st.session_state._switch_to_research_tab = True
+                            st.session_state._research_scroll_top = True
+                            st.rerun()
+                    else:
+                        st.button("🔍 Research (Select 1)", disabled=True, use_container_width=True, key=f"scan_jump_res_dis_{rc}_{sc}")
+                with f_col1:
+                    if len(selected_rows) == 1:
+                        active_sym = selected_rows[0]
+                        clean_sym_name = active_sym.split(":")[-1].strip().upper()
+                        if st.button(f"📖 Saved Report ({clean_sym_name})", type="primary", use_container_width=True, key=f"fund_btn_view_scan_{rc}_{sc}"):
+                            show_fundamental_modal(active_sym)
+                    else:
+                        st.button("📖 Saved Report (Select 1)", type="secondary", disabled=True, use_container_width=True, key=f"fund_btn_view_scan_dis_{rc}_{sc}")
+                with f_col2:
+                    force_reanalyze_scan = st.checkbox("Force Re-Analyze", value=False, key=f"force_scan_{rc}_{sc}", help="If checked, AI will re-fetch data even if a report already exists.")
+                with f_col3:
+                    run_batch_scan = st.button(f"⚡ Analyze Selected ({len(selected_rows)})", type="primary", use_container_width=True, disabled=len(selected_rows) == 0, key=f"fund_btn_run_scan_{rc}_{sc}")
 
-            if run_batch_scan and len(selected_rows) > 0:
-                with st.status("🧠 Minervini Fundamental AI Analyst — Active Queue", expanded=True) as status_box:
-                    p_bar = st.progress(0.0)
-                    for idx, sym in enumerate(selected_rows):
-                        clean_sym = sym.split(":")[-1].strip().upper()
-                        if clean_sym in st.session_state.fundamental_reports and not force_reanalyze_scan:
-                            status_box.write(f"⏩ **[{idx + 1}/{len(selected_rows)}] {clean_sym}:** Report already exists in Database.")
-                        else:
-                            status_box.write(f"⚙️ **[{idx + 1}/{len(selected_rows)}] {clean_sym}:** Extracting live data & Running AI...")
-                            run_gemini_fundamental_analysis(clean_sym, st.session_state.fundamental_reports, status_log=status_box)
-                        p_bar.progress((idx + 1) / len(selected_rows))
-                    status_box.update(label="✅ Batch AI Analysis Complete! Updating Table...", state="complete", expanded=True)
-                    time.sleep(1.5)
-                    st.rerun()
+                if run_batch_scan and len(selected_rows) > 0:
+                    with st.status("🧠 Minervini Fundamental AI Analyst — Active Queue", expanded=True) as status_box:
+                        p_bar = st.progress(0.0)
+                        for idx, sym in enumerate(selected_rows):
+                            clean_sym = sym.split(":")[-1].strip().upper()
+                            if clean_sym in st.session_state.fundamental_reports and not force_reanalyze_scan:
+                                status_box.write(f"⏩ **[{idx + 1}/{len(selected_rows)}] {clean_sym}:** Report already exists in Database.")
+                            else:
+                                status_box.write(f"⚙️ **[{idx + 1}/{len(selected_rows)}] {clean_sym}:** Extracting live data & Running AI...")
+                                run_gemini_fundamental_analysis(clean_sym, st.session_state.fundamental_reports, status_log=status_box)
+                            p_bar.progress((idx + 1) / len(selected_rows))
+                        status_box.update(label="✅ Batch AI Analysis Complete! Updating Table...", state="complete", expanded=True)
+                        time.sleep(1.5)
+                        st.rerun()
 
-            st.markdown("---")
-            cw1, cw2, cw3, cw4 = st.columns([1.8, 1.5, 2.0, 0.9])
-            with cw1:
-                target_wl = st.selectbox("Select Target Watchlist to Add Setups:", options=wl_names, index=(wl_names.index(st.session_state.active_watchlist_name) if st.session_state.active_watchlist_name in wl_names else 0), key="wl_table_target_select")
-            with cw2:
-                st.markdown("<br>", unsafe_allow_html=True)
-                if st.button(f"➕ Add Selected ({len(selected_rows)}) to Watchlist", type="primary", use_container_width=True, disabled=len(selected_rows) == 0):
-                    current_list = st.session_state.watchlists[target_wl]
-                    added_cnt = 0
-                    for sym in selected_rows:
-                        if sym not in current_list:
-                            current_list.append(sym)
-                            added_cnt += 1
-                    save_watchlists(st.session_state.watchlists)
-                    st.success(f"✅ Successfully added {added_cnt} new stocks to **{target_wl}**!")
-            with cw3:
-                st.caption("➕ Create New Watchlist:")
-                with st.form("create_wl_scan_form", clear_on_submit=True):
-                    fc1, fc2 = st.columns([1.7, 1.0])
-                    with fc1: new_scan_wl = st.text_input("Create New Watchlist", placeholder="e.g., Telecom Breakout", label_visibility="collapsed")
-                    with fc2:
-                        if st.form_submit_button("➕ Create", use_container_width=True):
-                            if new_scan_wl and new_scan_wl not in st.session_state.watchlists:
-                                st.session_state.watchlists[new_scan_wl] = []
-                                st.session_state.active_watchlist_name = new_scan_wl
-                                save_watchlists(st.session_state.watchlists)
-                                st.success(f"Created '{new_scan_wl}'!")
-                                st.rerun()
-            with cw4:
-                st.markdown("<br>", unsafe_allow_html=True)
-                st.caption("💡 Check rows above to enable actions.")
+                st.markdown("---")
+                cw1, cw2, cw3, cw4 = st.columns([1.8, 1.5, 2.0, 0.9])
+                with cw1:
+                    target_wl = st.selectbox("Select Target Watchlist to Add Setups:", options=wl_names, index=(wl_names.index(st.session_state.active_watchlist_name) if st.session_state.active_watchlist_name in wl_names else 0), key="wl_table_target_select")
+                with cw2:
+                    st.markdown("<br>", unsafe_allow_html=True)
+                    if st.button(f"➕ Add Selected ({len(selected_rows)}) to Watchlist", type="primary", use_container_width=True, disabled=len(selected_rows) == 0):
+                        current_list = st.session_state.watchlists[target_wl]
+                        added_cnt = 0
+                        for sym in selected_rows:
+                            if sym not in current_list:
+                                current_list.append(sym)
+                                added_cnt += 1
+                        save_watchlists(st.session_state.watchlists)
+                        st.success(f"✅ Successfully added {added_cnt} new stocks to **{target_wl}**!")
+                with cw3:
+                    st.caption("➕ Create New Watchlist:")
+                    with st.form("create_wl_scan_form", clear_on_submit=True):
+                        fc1, fc2 = st.columns([1.7, 1.0])
+                        with fc1: new_scan_wl = st.text_input("Create New Watchlist", placeholder="e.g., Telecom Breakout", label_visibility="collapsed")
+                        with fc2:
+                            if st.form_submit_button("➕ Create", use_container_width=True):
+                                if new_scan_wl and new_scan_wl not in st.session_state.watchlists:
+                                    st.session_state.watchlists[new_scan_wl] = []
+                                    st.session_state.active_watchlist_name = new_scan_wl
+                                    save_watchlists(st.session_state.watchlists)
+                                    st.success(f"Created '{new_scan_wl}'!")
+                                    st.rerun()
+                with cw4:
+                    st.markdown("<br>", unsafe_allow_html=True)
+                    st.caption("💡 Check rows above to enable actions.")
 
             st.markdown("---")
             if len(selected_rows) > 0:
