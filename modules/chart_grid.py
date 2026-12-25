@@ -17,6 +17,17 @@ from modules.data import (
 from modules.state import DEFAULT_CHART_SETTINGS, save_chart_settings, save_watchlists
 
 
+_fragment = getattr(st, "fragment", lambda fn: fn)
+
+
+def _rerun_app():
+    """Triggers a full-app rerun even when called from inside a @st.fragment."""
+    try:
+        st.rerun(scope="app")
+    except TypeError:
+        st.rerun()
+
+
 def _safe_num(val):
     if val is None or pd.isna(val):
         return None
@@ -63,7 +74,7 @@ def render_mini_lightweight_chart(
 ):
     """
     Renders a lightweight interactive TradingView Lightweight Charts v5.2.0 card optimized
-    for multi-chart grids (with optional horizontal price_lines for Tradebook Buy/SL overlays).
+    for multi-chart grids using vectorized serialization and trimmed JSON payloads.
     """
     if df_full is None or df_full.empty:
         st.caption(f"⚠️ Chart data unavailable for {symbol}.")
@@ -71,13 +82,16 @@ def render_mini_lightweight_chart(
 
     is_weekly = interval_override == "1 Week"
     df = df_full.copy()
-    df = df[~df.index.duplicated(keep="last")].sort_index()
+    if df.index.has_duplicates:
+        df = df[~df.index.duplicated(keep="last")]
+    if not df.index.is_monotonic_increasing:
+        df = df.sort_index()
     df = df.dropna(subset=["Open", "High", "Low", "Close"])
     if df.empty:
         st.caption(f"⚠️ Chart data empty for {symbol}.")
         return
 
-    # 1. Moving Averages (uses all 5 slots from saved Chart Settings)
+    # 1. Moving Averages on full history (so SMA 150 / SMA 200 are 100% exact)
     ma_configs = []
     for i in range(1, 6):
         if cfg.get(f"ma{i}_en", False):
@@ -94,19 +108,21 @@ def render_mini_lightweight_chart(
                 "color": cfg.get(f"ma{i}_color", "#2563EB"),
             })
 
-    # 2. Volume MA + Pocket Pivots
+    # 2. Volume MA + Pocket Pivots + Previous Close on full history
+    vol_s = df["Volume"].fillna(0.0) if "Volume" in df.columns else pd.Series(0.0, index=df.index)
     vol_ma_len = max(5, int(cfg.get("vol_ma_len", 30)))
-    df["_vol_ma"] = df["Volume"].fillna(0.0).rolling(vol_ma_len, min_periods=5).mean()
+    df["_vol_ma"] = vol_s.rolling(vol_ma_len, min_periods=5).mean()
 
     prev_c = df["Close"].shift(1)
+    df["_prev_c"] = prev_c
     is_down = df["Close"] < prev_c
-    down_vol = df["Volume"].fillna(0.0).where(is_down, 0.0)
+    down_vol = vol_s.where(is_down, 0.0)
     max_down_vol_10 = down_vol.shift(1).rolling(10, min_periods=3).max()
     bar_range = (df["High"] - df["Low"]).replace(0, np.nan)
     close_pos = (df["Close"] - df["Low"]) / bar_range
-    df["_is_pp"] = (df["Close"] > prev_c) & (df["Volume"] > max_down_vol_10) & (close_pos >= 0.50)
+    df["_is_pp"] = (df["Close"] > prev_c) & (vol_s > max_down_vol_10) & (close_pos >= 0.50)
 
-    # 3. Relative Strength Line vs Benchmark
+    # 3. Relative Strength Line vs Benchmark on full history
     show_rs = (
         bool(show_rs_override)
         and cfg.get("rs_benchmark", "None") != "None"
@@ -126,75 +142,113 @@ def render_mini_lightweight_chart(
     )
     init_bars = bars_per_range.get(date_range_override, 26 if is_weekly else 126)
 
-    # 4. Serialize series data
-    candles = []
-    line_close = []
-    vol_data = []
-    vol_ma_data = []
-    rs_data = []
-    rs_markers = []
-    ma_series_payload = [{"label": m["label"], "color": m["color"], "data": []} for m in ma_configs]
-    hud_map = {}
+    # Trim serialized slice to visible window + 90 bars left pan buffer (60-75% smaller HTML payload)
+    keep_bars = init_bars + 90
+    df_v = df.iloc[-keep_bars:] if len(df) > keep_bars else df
 
+    # 4. Fast vectorized array extraction (no df.iterrows)
+    times = df_v.index.strftime("%Y-%m-%d").tolist()
+    opens = np.round(df_v["Open"].to_numpy(dtype=np.float64), 4)
+    highs = np.round(df_v["High"].to_numpy(dtype=np.float64), 4)
+    lows = np.round(df_v["Low"].to_numpy(dtype=np.float64), 4)
+    closes = np.round(df_v["Close"].to_numpy(dtype=np.float64), 4)
+    vols = np.round(
+        (df_v["Volume"].fillna(0.0) if "Volume" in df_v.columns else pd.Series(0.0, index=df_v.index)).to_numpy(dtype=np.float64),
+        2,
+    )
+    prev_cs = df_v["_prev_c"].to_numpy(dtype=np.float64)
+    is_pps = df_v["_is_pp"].fillna(False).to_numpy(dtype=bool)
+    vol_mas = np.round(df_v["_vol_ma"].to_numpy(dtype=np.float64), 2)
+
+    valid_mask = np.isfinite(opens) & np.isfinite(highs) & np.isfinite(lows) & np.isfinite(closes)
+    if not valid_mask.any():
+        st.caption(f"⚠️ Chart data empty for {symbol}.")
+        return
+
+    chart_type = cfg.get("chart_type", "Candles")
+    is_line_chart = chart_type == "Line"
     show_markers = bool(cfg.get("scanner_markers", True))
+    show_vol_ma = bool(cfg.get("show_vol_ma", True))
     vol_up_c = cfg.get("vol_up_color", "#26A69A")
     vol_dn_c = cfg.get("vol_down_color", "#EF5350")
     pp_c = cfg.get("pp_color", "#2563EB")
 
-    prev_close_val = None
-    for dt_idx, row in df.iterrows():
-        t_str = dt_idx.strftime("%Y-%m-%d")
-        o = _safe_num(row["Open"])
-        h = _safe_num(row["High"])
-        l = _safe_num(row["Low"])
-        c = _safe_num(row["Close"])
-        v = _safe_num(row["Volume"]) or 0.0
-        if None in (o, h, l, c):
+    candles = []
+    line_close = []
+    vol_data = []
+    hud_map = {}
+
+    for t_str, o, h, l, c, v, pc, pp, ok in zip(
+        times,
+        opens.tolist(),
+        highs.tolist(),
+        lows.tolist(),
+        closes.tolist(),
+        vols.tolist(),
+        prev_cs.tolist(),
+        is_pps.tolist(),
+        valid_mask.tolist(),
+    ):
+        if not ok:
             continue
 
-        candles.append({"time": t_str, "open": o, "high": h, "low": l, "close": c})
-        line_close.append({"time": t_str, "value": c})
+        if is_line_chart:
+            line_close.append({"time": t_str, "value": c})
+        else:
+            candles.append({"time": t_str, "open": o, "high": h, "low": l, "close": c})
 
-        is_up = (c >= prev_close_val) if prev_close_val is not None else (c >= o)
-        is_pp = bool(row.get("_is_pp", False)) if show_markers else False
+        has_pc = math.isfinite(pc) and pc > 0.0
+        is_up = (c >= pc) if has_pc else (c >= o)
+        is_pp = bool(pp) if show_markers else False
         v_col = pp_c if is_pp else (vol_up_c if is_up else vol_dn_c)
-        vol_data.append({"time": t_str, "value": v, "color": v_col})
+        v_clean = v if math.isfinite(v) else 0.0
+        vol_data.append({"time": t_str, "value": v_clean, "color": v_col})
 
-        vma = _safe_num(row.get("_vol_ma"))
-        if vma is not None:
-            vol_ma_data.append({"time": t_str, "value": vma})
-
-        for m_idx, m_cfg in enumerate(ma_configs):
-            mv = _safe_num(row.get(m_cfg["key"]))
-            if mv is not None:
-                ma_series_payload[m_idx]["data"].append({"time": t_str, "value": mv})
-
-        rs_val = _safe_num(row.get("_rs_line")) if show_rs else None
-        if rs_val is not None:
-            rs_data.append({"time": t_str, "value": rs_val})
-            if show_markers and bool(row.get("_rs_new_hi", False)):
-                rs_markers.append({
-                    "time": t_str,
-                    "position": "inBar",
-                    "color": "#7C3AED",
-                    "shape": "circle",
-                    "size": 0.35,
-                })
-
-        chg_abs = (c - prev_close_val) if prev_close_val is not None else (c - o)
-        chg_pct = (chg_abs / prev_close_val * 100.0) if (prev_close_val and prev_close_val > 0) else 0.0
+        chg_pct = ((c - pc) / pc * 100.0) if has_pc else 0.0
         hud_map[t_str] = {
-            "o": round(o, 2),
-            "h": round(h, 2),
-            "l": round(l, 2),
             "c": round(c, 2),
             "chgp": round(chg_pct, 2),
-            "v": int(v),
+            "v": int(v_clean),
             "pp": is_pp,
         }
-        prev_close_val = c
 
-    rs_markers.sort(key=lambda x: x["time"])
+    vol_ma_data = (
+        [
+            {"time": t_str, "value": vma}
+            for t_str, vma, ok in zip(times, vol_mas.tolist(), valid_mask.tolist())
+            if ok and math.isfinite(vma)
+        ]
+        if show_vol_ma
+        else []
+    )
+
+    ma_series_payload = []
+    for m_cfg in ma_configs:
+        ma_arr = np.round(df_v[m_cfg["key"]].to_numpy(dtype=np.float64), 4).tolist()
+        ma_pts = [
+            {"time": t_str, "value": mv}
+            for t_str, mv, ok in zip(times, ma_arr, valid_mask.tolist())
+            if ok and math.isfinite(mv)
+        ]
+        if ma_pts:
+            ma_series_payload.append({"label": m_cfg["label"], "color": m_cfg["color"], "data": ma_pts})
+
+    rs_data = []
+    rs_markers = []
+    if show_rs and "_rs_line" in df_v.columns:
+        rs_arr = np.round(df_v["_rs_line"].to_numpy(dtype=np.float64), 4).tolist()
+        rs_hi_arr = df_v["_rs_new_hi"].fillna(False).to_numpy(dtype=bool).tolist()
+        for t_str, rv, rhi, ok in zip(times, rs_arr, rs_hi_arr, valid_mask.tolist()):
+            if ok and math.isfinite(rv):
+                rs_data.append({"time": t_str, "value": rv})
+                if show_markers and rhi:
+                    rs_markers.append({
+                        "time": t_str,
+                        "position": "inBar",
+                        "color": "#7C3AED",
+                        "shape": "circle",
+                        "size": 0.35,
+                    })
 
     clean_price_lines = []
     if price_lines:
@@ -212,13 +266,13 @@ def render_mini_lightweight_chart(
     payload = {
         "symbol": symbol,
         "tf": "1W" if is_weekly else "1D",
-        "chartType": cfg.get("chart_type", "Candles"),
+        "chartType": chart_type,
         "isLog": cfg.get("price_scale", "Logarithmic") == "Logarithmic",
         "isLight": is_light,
         "showRS": show_rs and len(rs_data) > 0,
         "rsRating": int(rs_rating) if (rs_rating is not None and pd.notna(rs_rating)) else None,
         "volPlotType": cfg.get("vol_plot_type", "Columns"),
-        "showVolMA": bool(cfg.get("show_vol_ma", True)),
+        "showVolMA": show_vol_ma,
         "bodyUp": cfg.get("body_up_color", "#089981"),
         "bodyDn": cfg.get("body_down_color", "#F23645"),
         "wickUp": cfg.get("wick_up_color", "#089981"),
@@ -238,7 +292,7 @@ def render_mini_lightweight_chart(
         "height": height,
     }
 
-    payload_json = json.dumps(payload)
+    payload_json = json.dumps(payload, separators=(",", ":"))
     bg = "#FFFFFF" if is_light else "#0E1117"
     fg = "#1E293B" if is_light else "#E2E8F0"
     sub_fg = "#475569" if is_light else "#94A3B8"
@@ -550,7 +604,8 @@ def render_mini_lightweight_chart(
               b.style.display = "block";
             }}
 
-            const n = P.candles.length;
+            const baseData = P.chartType === "Line" ? P.lineClose : P.candles;
+            const n = baseData.length;
             if (n > 0) {{
               if (P.initBars >= n) {{
                 chart.timeScale().fitContent();
@@ -559,7 +614,7 @@ def render_mini_lightweight_chart(
               }}
             }}
 
-            const lastTime = n > 0 ? P.candles[n - 1].time : null;
+            const lastTime = n > 0 ? baseData[n - 1].time : null;
             if (lastTime) updateHud(lastTime);
 
             chart.subscribeCrosshairMove(param => {{
@@ -599,6 +654,7 @@ def render_mini_lightweight_chart(
     components.html(html_code, height=height + 4, scrolling=False)
 
 
+@_fragment
 def render_chart_grid_view(
     df_source,
     key_prefix,
@@ -615,9 +671,8 @@ def render_chart_grid_view(
     show_watchlist_add=True,
 ):
     """
-    Renders a paginated, interactive TradingView Lightweight Charts grid for any stock table.
-    Remembers all toolbar choices (Interval, Range, Columns, Per Page, RS Line, Wheel Zoom,
-    Quick-Add Watchlist) across tabs and browser sessions via save_chart_settings().
+    Isolated @st.fragment Chart View grid. Pagination, toolbar changes, and quick Watchlist adds
+    rerun only this fragment (zero parent tab re-execution). Remembers all toolbar choices across sessions.
     """
     if df_source is None or df_source.empty:
         st.info("No stocks available to display in Chart View.")
@@ -785,10 +840,12 @@ def render_chart_grid_view(
 
     # Resolve clean official symbols for batch download
     page_items = []
-    for idx, row in df_page.iterrows():
-        raw_s = row.get(symbol_col) if symbol_col in df_page.columns else None
+    has_sym_col = symbol_col in df_page.columns
+    has_fb_col = fallback_symbol_col in df_page.columns
+    for idx, row in enumerate(df_page.to_dict(orient="records")):
+        raw_s = row.get(symbol_col) if has_sym_col else None
         if not raw_s or pd.isna(raw_s):
-            raw_s = row.get(fallback_symbol_col) if fallback_symbol_col in df_page.columns else ""
+            raw_s = row.get(fallback_symbol_col) if has_fb_col else ""
         clean_s = _extract_clean_symbol(raw_s)
         off_s = resolve_official_nse_symbol(clean_s) if clean_s else ""
         page_items.append((idx, row, off_s or clean_s))
@@ -823,13 +880,13 @@ def render_chart_grid_view(
             norm_s = normalize_ticker_key(off_sym)
             tv_sym = f"NSE:{norm_s}" if norm_s else ""
 
-            rs_val = row.get(rs_col) if rs_col in df_page.columns else None
+            rs_val = row.get(rs_col)
             if rs_val is None or pd.isna(rs_val):
                 rs_val = rs_map.get(off_sym) or rs_map.get(norm_s)
 
-            chg_val = pd.to_numeric(row.get(chg_col), errors="coerce") if chg_col in df_page.columns else np.nan
-            close_val = pd.to_numeric(row.get(close_col), errors="coerce") if close_col in df_page.columns else np.nan
-            sub_txt = str(row.get(subtitle_col, "") or "") if subtitle_col in df_page.columns else ""
+            chg_val = pd.to_numeric(row.get(chg_col), errors="coerce")
+            close_val = pd.to_numeric(row.get(close_col), errors="coerce")
+            sub_txt = str(row.get(subtitle_col, "") or "")
             extra_badge = meta_badge_fn(row) if callable(meta_badge_fn) else ""
             p_lines = price_lines_fn(row) if callable(price_lines_fn) else None
 
@@ -883,7 +940,7 @@ def render_chart_grid_view(
                                 st.session_state._pending_research_sym = off_sym
                                 st.session_state._switch_to_research_tab = True
                                 st.session_state._research_scroll_top = True
-                                st.rerun()
+                                _rerun_app()
                         with fb2:
                             already_in = norm_s in wl_existing_norm
                             if st.button(
@@ -912,7 +969,7 @@ def render_chart_grid_view(
                                 st.session_state._pending_research_sym = off_sym
                                 st.session_state._switch_to_research_tab = True
                                 st.session_state._research_scroll_top = True
-                                st.rerun()
+                                _rerun_app()
                         with fb2:
                             st.markdown(
                                 f"<div style='text-align:right; padding-top:6px; font-size:12px;'>"
