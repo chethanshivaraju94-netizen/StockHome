@@ -1,4 +1,5 @@
 import streamlit as st
+import streamlit.components.v1 as components
 from modules.config import TABLE_CUSTOM_CSS, EXHAUSTIVE_INDICES
 from modules.state import init_session_state, save_filter_presets
 from modules.data import get_classification_hierarchy
@@ -28,8 +29,8 @@ nse_hierarchy = get_classification_hierarchy(st.session_state.get("sector_overri
 
 st.title("🏡 StockHome")
 st.markdown(
-    "Professional **CAN SLIM Screener**, **Hierarchical Sector Rotation**, "
-    "**Multi-Watchlist Studio**, and **Tradebook Risk Journal**."
+    "Professional **CAN SLIM Screener**, **Sector & Industry Analytics**, "
+    "**Stock Research Studio**, **Multi-Watchlist Bridge**, and **Tradebook Risk Journal**."
 )
 
 # ==========================================
@@ -453,8 +454,9 @@ st.sidebar.slider("Max Results to Fetch:", min_value=1000, max_value=5000, value
 # ==========================================
 # RENDER MAIN TABS
 # ==========================================
-tab_screener, tab_search, tab_watchlists, tab_tradebook, tab_market_health = st.tabs([
+tab_screener, tab_analytics, tab_search, tab_watchlists, tab_tradebook, tab_market_health = st.tabs([
     "🔎 CAN SLIM Screener & Rotation",
+    "🔥 Sector & Industry Analytics",
     "🔍 Stock Research & Peers",
     "⭐ Multi-Watchlist Studio & TV Free-Tier Bridge",
     "📓 Tradebook & Portfolio Journal",
@@ -462,6 +464,7 @@ tab_screener, tab_search, tab_watchlists, tab_tradebook, tab_market_health = st.
 ])
 
 from tabs.screener_tab import render_screener_tab
+from tabs.sector_analytics_tab import render_sector_analytics_tab
 from tabs.search_tab import render_search_tab
 from tabs.watchlist_tab import render_watchlist_tab
 from tabs.tradebook_tab import render_tradebook_tab
@@ -469,6 +472,9 @@ from tabs.market_health_tab import render_market_health_tab
 
 with tab_screener:
     render_screener_tab()
+
+with tab_analytics:
+    render_sector_analytics_tab()
 
 with tab_search:
     render_search_tab()
@@ -481,3 +487,27 @@ with tab_tradebook:
 
 with tab_market_health:
     render_market_health_tab()
+
+# Auto-switch tab to "🔍 Stock Research & Peers" when triggered from Analytics / Watchlists
+if st.session_state.pop("_switch_to_research_tab", False):
+    components.html(
+        """
+        <script>
+          setTimeout(() => {
+            try {
+              const tabs = window.parent.document.querySelectorAll('button[data-baseweb="tab"]');
+              for (const t of tabs) {
+                if (t.innerText && t.innerText.includes('Stock Research')) {
+                  t.click();
+                  const mainSec = window.parent.document.querySelector('section.main')
+                               || window.parent.document.querySelector('[data-testid="stAppViewContainer"]');
+                  if (mainSec) mainSec.scrollTo({ top: 0, behavior: 'smooth' });
+                  break;
+                }
+              }
+            } catch (e) {}
+          }, 80);
+        </script>
+        """,
+        height=0,
+    )
