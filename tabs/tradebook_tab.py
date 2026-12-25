@@ -20,6 +20,7 @@ from modules.data import (
 )
 from modules.state import save_tradebook
 from modules.styling import get_left_aligned_column_config
+from modules.chart_grid import render_chart_grid_view
 
 
 def format_currency_cal(val):
@@ -58,6 +59,43 @@ def get_nifty500_price_fallback(date_str, df_mm_tb):
         pass
 
     return 22438.0
+
+
+def _tb_chart_price_lines(row):
+    """Builds Buy Price, Initial SL, and Exit Price horizontal overlays for Tradebook Chart View."""
+    lines = []
+    buy_p = pd.to_numeric(row.get("Buy Price (₹)"), errors="coerce")
+    sl_p = pd.to_numeric(row.get("Initial SL (₹)"), errors="coerce")
+
+    if pd.notna(buy_p) and buy_p > 0:
+        lines.append({"price": float(buy_p), "color": "#22C55E", "title": "Buy", "lineStyle": 2})
+    if pd.notna(sl_p) and sl_p > 0:
+        lines.append({"price": float(sl_p), "color": "#EF4444", "title": "SL", "lineStyle": 2})
+
+    exit_prices = row.get("_exit_prices") or []
+    for idx_ex, ex_p in enumerate(exit_prices[:3], 1):
+        if ex_p is not None and pd.notna(ex_p) and float(ex_p) > 0:
+            lbl = "Exit" if len(exit_prices) == 1 else f"Exit {idx_ex}"
+            lines.append({"price": float(ex_p), "color": "#38BDF8", "title": lbl, "lineStyle": 1})
+
+    return lines
+
+
+def _tb_chart_meta_badge(row):
+    """Builds a compact status + Risk/R-Multiple badge for Tradebook Chart View cards."""
+    status = str(row.get("Status", "")).strip()
+    parts = [status] if status else []
+
+    if "OPEN" in status:
+        pr = pd.to_numeric(row.get("Portfolio Risk %"), errors="coerce")
+        if pd.notna(pr):
+            parts.append("Free Roll" if pr == 0 else f"Risk {pr:.2f}%")
+    else:
+        r_txt = str(row.get("Realized R", "")).strip()
+        if r_txt and r_txt != "0.00R":
+            parts.append(r_txt)
+
+    return " · ".join(parts)
 
 
 def send_tradebook_backup_email(df_export, tb_dict, starting_cap, nav, realized_pnl, win_rate):
@@ -876,19 +914,79 @@ def render_tradebook_tab():
             "Current Value (₹)", "Allocation %", "Portfolio Risk %", "Avg Ret %", "Total Ret (₹)",
         ]
 
-        st.subheader(f"📋 Tradebook ({len(df_tb_display)} Rows)")
-        st.caption("💡 Select a row to Edit, Delete, Log an Exit, or Review your charts.")
+        # Tradebook Header + Table / Chart View Switch
+        tbh1, tbh2 = st.columns([2.8, 1.2])
+        with tbh1:
+            st.subheader(f"📋 Tradebook ({len(df_tb_display)} Rows)")
+        with tbh2:
+            st.write("")
+            tb_view_mode = st.radio(
+                "Tradebook Display Mode",
+                options=["📋 Table View", "📈 Chart View"],
+                horizontal=True,
+                key="tb_view_mode",
+                label_visibility="collapsed",
+            )
 
-        st.dataframe(
-            df_tb_display[tb_table_columns],
-            use_container_width=True,
-            hide_index=True,
-            height=400,
-            on_select="rerun",
-            selection_mode="single-row",
-            key="tb_manage_table",
-            column_config=get_left_aligned_column_config(tb_table_columns),
-        )
+        if tb_view_mode == "📈 Chart View":
+            # Collect closed/partial exit prices per setup so split exits also overlay cleanly
+            exit_prices_by_sig = {}
+            for _, r_ex in df_tb_display.iterrows():
+                if r_ex.get("raw_status") == "CLOSED":
+                    sp = pd.to_numeric(r_ex.get("Current / Sold Price (₹)"), errors="coerce")
+                    if pd.notna(sp) and sp > 0:
+                        sig_k = r_ex["Signature"]
+                        exit_prices_by_sig.setdefault(sig_k, [])
+                        if round(float(sp), 2) not in exit_prices_by_sig[sig_k]:
+                            exit_prices_by_sig[sig_k].append(round(float(sp), 2))
+
+            df_tb_charts = df_tb_display.drop_duplicates(subset=["Signature"], keep="first").copy().reset_index(drop=True)
+            df_tb_charts["_exit_prices"] = df_tb_charts["Signature"].map(lambda s: exit_prices_by_sig.get(s, []))
+            df_tb_charts["_card_ret_pct"] = pd.to_numeric(df_tb_charts["Avg Ret %"], errors="coerce").fillna(
+                pd.to_numeric(df_tb_charts["Abs Return %"], errors="coerce")
+            )
+            df_tb_charts["_chart_subtitle"] = df_tb_charts.apply(
+                lambda r: (
+                    f"Bought {r['Date Bought']}"
+                    if r.get("Date Sold", "N/A") == "N/A"
+                    else f"{r['Date Bought']} → {r['Date Sold']}"
+                ),
+                axis=1,
+            )
+
+            st.caption(
+                f"📈 Showing **{len(df_tb_charts)}** unique setup(s) · "
+                "**Overlay Legend:** 🟢 Green dashed = **Buy Price** · 🔴 Red dashed = **Initial SL** · 🔵 Blue dotted = **Exit Price(s)**."
+            )
+
+            render_chart_grid_view(
+                df_tb_charts,
+                key_prefix=f"tb_{tb_filter.lower().replace(' ', '_')}",
+                symbol_col="Ticker",
+                fallback_symbol_col="Ticker",
+                rs_col="RS Rating",
+                chg_col="_card_ret_pct",
+                close_col="Current / Sold Price (₹)",
+                subtitle_col="_chart_subtitle",
+                price_lines_fn=_tb_chart_price_lines,
+                meta_badge_fn=_tb_chart_meta_badge,
+                default_per_page=8,
+                default_cols=2,
+                show_watchlist_add=False,
+            )
+        else:
+            st.caption("💡 Select a row to Edit, Delete, Log an Exit, or Review your charts.")
+
+            st.dataframe(
+                df_tb_display[tb_table_columns],
+                use_container_width=True,
+                hide_index=True,
+                height=400,
+                on_select="rerun",
+                selection_mode="single-row",
+                key="tb_manage_table",
+                column_config=get_left_aligned_column_config(tb_table_columns),
+            )
 
         # =========================================================================
         # 📈 INSTITUTIONAL PERFORMANCE STUDIO & MULTI-YEAR MONTHLY ANALYTICS
