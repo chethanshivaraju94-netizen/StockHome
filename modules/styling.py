@@ -15,13 +15,31 @@ def get_left_aligned_column_config(col_list):
             )
         elif col in ["S.No.", "S.No._num"]:
             cfg[col] = st.column_config.Column(col, alignment="left", width=75)
-        elif col == "Peer Rank":
+        elif col == "Rank":
             cfg[col] = st.column_config.NumberColumn(
-                "Peer Rank", alignment="left", format="#%d", width=95
+                "Rank", alignment="left", format="#%d", width=70
             )
-        elif col == "Peer Score":
+        elif col == "Group":
+            cfg[col] = st.column_config.Column("Group", alignment="left", width=230)
+        elif col == "Parent Sector":
+            cfg[col] = st.column_config.Column("Parent Sector", alignment="left", width=185)
+        elif col == "Top Leader":
+            cfg[col] = st.column_config.Column("Top Leader", alignment="left", width=165)
+        elif col == "Rank Jump":
             cfg[col] = st.column_config.NumberColumn(
-                "Peer Score", alignment="left", format="%d", width=95
+                "6M→1M Jump", alignment="left", format="%+d", width=105
+            )
+        elif col in ["Stocks", "Median RS"]:
+            cfg[col] = st.column_config.NumberColumn(
+                col, alignment="left", format="%d", width=85
+            )
+        elif col in ["%>21E", "%>50S", "%>200S", "Near 52H %", "RS≥80 %", "Pct Below 52W High"]:
+            cfg[col] = st.column_config.NumberColumn(
+                col, alignment="left", format="%.1f%%", width=95
+            )
+        elif col in ["1W %", "1M %", "3M %", "6M %"]:
+            cfg[col] = st.column_config.NumberColumn(
+                col, alignment="left", format="%+.1f%%", width=85
             )
         elif col in ["TV_Symbol", "Ticker"]:
             cfg[col] = st.column_config.Column(col, alignment="left", width=135)
