@@ -13,7 +13,7 @@ from modules.data import (
     resolve_official_nse_symbol,
     normalize_ticker_key,
 )
-from modules.styling import get_left_aligned_column_config, is_circuit_stock_badge
+from modules.styling import get_left_aligned_column_config, get_circuit_badge_series
 from modules.chart_grid import render_chart_grid_view
 from modules.state import save_watchlists
 from modules.ai_analyst import (
@@ -241,51 +241,68 @@ def render_watchlist_tab():
         with st.spinner(f"📡 Enriching {len(current_symbols)} Tickers with Live Price & ADR%..."):
             enriched_df = fetch_watchlist_enrichMENT(current_symbols)
 
+        bare_names = [s.split(":")[-1].strip().upper() for s in current_symbols]
         ordered_df = pd.DataFrame({
             "TV_Symbol": current_symbols,
-            "name": [s.split(":")[-1].strip().upper() for s in current_symbols],
+            "name": bare_names,
+            "_norm_name": [normalize_ticker_key(s) for s in bare_names],
         })
 
         if not enriched_df.empty:
-            merged_df = ordered_df.merge(enriched_df, on="name", how="left", suffixes=("", "_tv"))
-            if "TV_Symbol_tv" in merged_df.columns:
-                merged_df["TV_Symbol"] = merged_df["TV_Symbol_tv"].fillna(merged_df["TV_Symbol"])
+            enr = enriched_df.copy()
+            if "_norm_name" not in enr.columns:
+                enr["_norm_name"] = [normalize_ticker_key(x) for x in enr["name"].tolist()]
+            enr = enr.drop_duplicates(subset=["_norm_name"], keep="first")
+            merged_df = ordered_df.merge(enr, on="_norm_name", how="left", suffixes=("", "_tv"))
         else:
             merged_df = ordered_df.copy()
-            for col_name in [
-                "Close", "Change %", "ADR_pct", "EPS Q YoY %", "Sales Q YoY %",
-                "Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M",
-                "Market Cap (₹ Cr)", "IPO Date",
-            ]:
-                merged_df[col_name] = "N/A"
 
-        # Ensure official 4-tier NSE mapping covers every watchlist symbol even if TV quote was skipped
+        # Ensure official 4-tier NSE mapping covers every watchlist symbol (O(1) dict lookup)
         merged_df = apply_sector_industry_mapping(merged_df)
 
         # Ensure exchange column exists for pattern engine compatibility
-        fallback_exchanges = merged_df["TV_Symbol"].apply(lambda s: str(s).split(":")[0] if ":" in str(s) else "NSE")
+        fallback_exchanges = [
+            str(s).split(":")[0] if ":" in str(s) else "NSE"
+            for s in merged_df["TV_Symbol"].tolist()
+        ]
         if "exchange" not in merged_df.columns:
             merged_df["exchange"] = fallback_exchanges
         else:
-            merged_df["exchange"] = merged_df["exchange"].fillna(fallback_exchanges)
+            merged_df["exchange"] = merged_df["exchange"].fillna(pd.Series(fallback_exchanges, index=merged_df.index))
 
-        merged_df["Close"] = merged_df.get("Close", pd.Series()).fillna("N/A")
-        merged_df["Change %"] = merged_df.get("Change %", pd.Series()).fillna("N/A")
-        merged_df["ADR %"] = merged_df.get("ADR_pct", pd.Series()).fillna("N/A")
-        merged_df["EPS Q YoY %"] = merged_df.get("EPS Q YoY %", pd.Series()).fillna("N/A")
-        merged_df["Sales Q YoY %"] = merged_df.get("Sales Q YoY %", pd.Series()).fillna("N/A")
-        merged_df["Perf % 1W"] = merged_df.get("Perf % 1W", pd.Series()).fillna("N/A")
-        merged_df["Perf % 1M"] = merged_df.get("Perf % 1M", pd.Series()).fillna("N/A")
-        merged_df["Perf % 3M"] = merged_df.get("Perf % 3M", pd.Series()).fillna("N/A")
-        merged_df["Perf % 6M"] = merged_df.get("Perf % 6M", pd.Series()).fillna("N/A")
-        merged_df["Market Cap (₹ Cr)"] = merged_df.get("Market Cap (₹ Cr)", pd.Series()).fillna("N/A")
-        merged_df["IPO Date"] = merged_df.get("IPO Date", pd.Series()).fillna("N/A")
-        merged_df["Sector"] = merged_df.get("Sector", pd.Series()).fillna("Unclassified")
-        merged_df["Industry"] = merged_df.get("Industry", pd.Series()).fillna("Unclassified")
-        merged_df["Basic Industry"] = merged_df.get("Basic Industry", pd.Series()).fillna("Unclassified")
+        na_fill_cols = [
+            "Close", "Change %", "EPS Q YoY %", "Sales Q YoY %",
+            "Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M",
+            "Market Cap (₹ Cr)", "IPO Date",
+        ]
+        for col_name in na_fill_cols:
+            if col_name in merged_df.columns:
+                merged_df[col_name] = merged_df[col_name].fillna("N/A")
+            else:
+                merged_df[col_name] = "N/A"
 
-        merged_df["S.No._num"] = range(1, len(merged_df) + 1)
-        merged_df["TV_Link"] = "https://www.tradingview.com/chart/?symbol=" + merged_df["TV_Symbol"]
+        if "ADR_pct" in merged_df.columns:
+            merged_df["ADR %"] = merged_df["ADR_pct"].fillna("N/A")
+        elif "ADR %" in merged_df.columns:
+            merged_df["ADR %"] = merged_df["ADR %"].fillna("N/A")
+        else:
+            merged_df["ADR %"] = "N/A"
+
+        for cls_col in ("Sector", "Industry", "Basic Industry"):
+            if cls_col in merged_df.columns:
+                merged_df[cls_col] = merged_df[cls_col].fillna("Unclassified")
+            else:
+                merged_df[cls_col] = "Unclassified"
+
+        sno_nums = list(range(1, len(merged_df) + 1))
+        merged_df["S.No._num"] = sno_nums
+
+        tv_link_syms = (
+            merged_df["TV_Symbol_tv"].fillna(merged_df["TV_Symbol"])
+            if "TV_Symbol_tv" in merged_df.columns
+            else merged_df["TV_Symbol"]
+        )
+        merged_df["TV_Link"] = "https://www.tradingview.com/chart/?symbol=" + tv_link_syms.astype(str)
         merged_df["Screener_Link"] = build_screener_url_series(merged_df["name"])
 
         # --- DEDUPLICATED WL DOT LOGIC ---
@@ -307,39 +324,55 @@ def render_watchlist_tab():
                 dot = "🟣"
 
             for s in sym_list:
-                bare_s = s.split(":")[-1].strip().upper()
+                bare_s = normalize_ticker_key(s)
                 if dot not in wl_dot_map_wl.get(bare_s, ""):
                     wl_dot_map_wl[bare_s] = wl_dot_map_wl.get(bare_s, "") + dot
 
         merged_df["_clean_name"] = merged_df["name"].astype(str).str.upper()
-        merged_df["WL_Dots"] = merged_df["_clean_name"].map(wl_dot_map_wl).fillna("")
-        merged_df["S.No."] = merged_df.apply(
-            lambda r: f"{r['S.No._num']} {r['WL_Dots']}".strip() if r["WL_Dots"] else str(r["S.No._num"]),
-            axis=1,
-        )
+        wl_dots_list = [wl_dot_map_wl.get(nn, "") for nn in merged_df["_norm_name"].tolist()]
+        merged_df["WL_Dots"] = wl_dots_list
+        merged_df["S.No."] = [
+            f"{n} {d}".strip() if d else str(n)
+            for n, d in zip(sno_nums, wl_dots_list)
+        ]
 
         nse_bands_map = get_nse_circuit_bands()
-        merged_df["_is_circuit_badge"] = merged_df.apply(lambda r: is_circuit_stock_badge(r, nse_bands_map), axis=1)
-        merged_df["name"] = merged_df["name"].where(~merged_df["_is_circuit_badge"], merged_df["name"] + " 🚨")
+        is_circuit = get_circuit_badge_series(merged_df, nse_bands_map)
+        merged_df["_is_circuit_badge"] = is_circuit
+        merged_df["name"] = merged_df["name"].where(~is_circuit, merged_df["name"] + " 🚨")
 
         rs_map = st.session_state.get("rs_rating_map") or get_nse_rs_rating_map()
         st.session_state.rs_rating_map = rs_map
         merged_df["RS Rating"] = (
             merged_df["_clean_name"].map(rs_map)
-            .fillna(merged_df["_clean_name"].apply(normalize_ticker_key).map(rs_map))
+            .fillna(merged_df["_norm_name"].map(rs_map))
             .astype("Int64")
         )
 
-        # Fundamental Mapping
-        merged_df["Fundamental"] = merged_df["_clean_name"].map(
-            {k: f"{v.get('verdict')} ({v.get('date', '')})" for k, v in st.session_state.fundamental_reports.items()}
-        ).fillna("⚪ Not Analyzed")
+        # Fundamental Mapping (exact + normalized fallback)
+        fund_map_wl = {}
+        for k, v in st.session_state.fundamental_reports.items():
+            lbl = f"{v.get('verdict')} ({v.get('date', '')})"
+            fund_map_wl[str(k).strip().upper()] = lbl
+            fund_map_wl.setdefault(normalize_ticker_key(k), lbl)
+        merged_df["Fundamental"] = (
+            merged_df["_clean_name"].map(fund_map_wl)
+            .fillna(merged_df["_norm_name"].map(fund_map_wl))
+            .fillna("⚪ Not Analyzed")
+        )
 
-        # Catalyst Mapping
+        # Catalyst Mapping (exact + normalized fallback)
         cat_vault = st.session_state.get("catalyst_reports", {})
-        merged_df["Catalyst"] = merged_df["_clean_name"].map(
-            {k: f"💎 Available ({v.get('date', '')})" for k, v in cat_vault.items()}
-        ).fillna("⚪ No Catalyst")
+        cat_map_wl = {}
+        for k, v in cat_vault.items():
+            lbl = f"💎 Available ({v.get('date', '')})"
+            cat_map_wl[str(k).strip().upper()] = lbl
+            cat_map_wl.setdefault(normalize_ticker_key(k), lbl)
+        merged_df["Catalyst"] = (
+            merged_df["_clean_name"].map(cat_map_wl)
+            .fillna(merged_df["_norm_name"].map(cat_map_wl))
+            .fillna("⚪ No Catalyst")
+        )
 
         wl_cols = [
             "S.No.", "TV_Symbol", "name", "RS Rating", "Fundamental", "Catalyst",
@@ -393,16 +426,16 @@ def render_watchlist_tab():
         if cross_filter_wls:
             valid_symbols = set()
             for f_wl in cross_filter_wls:
-                valid_symbols.update([s.split(":")[-1].strip().upper() for s in st.session_state.watchlists.get(f_wl, [])])
-            merged_df = merged_df[merged_df["_clean_name"].isin(valid_symbols)]
+                valid_symbols.update([normalize_ticker_key(s) for s in st.session_state.watchlists.get(f_wl, [])])
+            merged_df = merged_df[merged_df["_norm_name"].isin(valid_symbols)]
 
         if exclude_wls:
             exclude_symbols = set()
             wls_to_check = cross_filter_options if "[ALL WATCHLISTS]" in exclude_wls else exclude_wls
             for f_wl in wls_to_check:
                 if f_wl in st.session_state.watchlists:
-                    exclude_symbols.update([s.split(":")[-1].strip().upper() for s in st.session_state.watchlists[f_wl]])
-            merged_df = merged_df[~merged_df["_clean_name"].isin(exclude_symbols)]
+                    exclude_symbols.update([normalize_ticker_key(s) for s in st.session_state.watchlists[f_wl]])
+            merged_df = merged_df[~merged_df["_norm_name"].isin(exclude_symbols)]
 
         # 3-Tier Cascading Sector -> Industry -> Basic Industry Filters
         col_sec, col_ind, col_basic = st.columns(3)
