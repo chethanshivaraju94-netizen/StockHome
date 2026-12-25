@@ -497,7 +497,6 @@ def _render_lightweight_chart(
             const grid = P.isLight ? "#F1F5F9" : "#1E222D";
             const border = P.isLight ? "#CBD5E1" : "#2B2F3E";
 
-            // Keep top-level default rightPriceScale strictly Normal (Linear) so Volume & RS never inherit Log mode
             const chart = LightweightCharts.createChart(container, {{
               width: container.clientWidth || 900,
               height: P.height - 2,
@@ -674,7 +673,7 @@ def _render_lightweight_chart(
               vmaSeries.setData(P.volMaData);
             }}
 
-            // Apply independent per-pane PriceScaleMode (Logarithmic ONLY on Pane 0; Linear on RS & Volume)
+            // Independent per-pane PriceScaleMode (Log ONLY on Pane 0; Linear on RS & Volume)
             try {{
               chart.priceScale("right", 0).applyOptions({{
                 mode: P.isLog ? LightweightCharts.PriceScaleMode.Logarithmic : LightweightCharts.PriceScaleMode.Normal,
@@ -715,7 +714,6 @@ def _render_lightweight_chart(
               badge.style.display = "inline-block";
             }}
 
-            // Helper to snap visible range while keeping full multi-year pan history
             function setVisibleBars(count) {{
               const n = P.candles.length;
               if (n === 0) return;
@@ -728,7 +726,6 @@ def _render_lightweight_chart(
 
             setVisibleBars(P.initBars);
 
-            // Wire quick range buttons
             document.querySelectorAll("#tb_{chart_uid} .tb-btn").forEach(btn => {{
               btn.addEventListener("click", () => {{
                 const r = btn.getAttribute("data-range");
@@ -742,7 +739,6 @@ def _render_lightweight_chart(
               }});
             }});
 
-            // Initialize HUD to latest bar & bind live crosshair readout
             const lastTime = P.candles.length > 0 ? P.candles[P.candles.length - 1].time : null;
             if (lastTime) updateHud(lastTime);
 
@@ -760,7 +756,6 @@ def _render_lightweight_chart(
               }}
             }});
 
-            // Responsive resize observer
             if (typeof ResizeObserver !== "undefined") {{
               const ro = new ResizeObserver(entries => {{
                 for (const entry of entries) {{
@@ -903,7 +898,7 @@ def render_search_tab():
     options = [f"{s} — {directory.get(s, s)}" for s in all_syms]
     sym_to_opt = {s: f"{s} — {directory.get(s, s)}" for s in all_syms}
 
-    # Handle pending 1-click peer selection BEFORE the selectbox widget is instantiated
+    # Handle pending 1-click selection (from Peer table or Sector & Industry Analytics tab)
     pending_sym = st.session_state.pop("_pending_research_sym", None)
     if pending_sym:
         p_clean = resolve_official_nse_symbol(pending_sym)
@@ -960,15 +955,14 @@ def render_search_tab():
     vol_period_days = st.session_state.get("f_vol_period", 60)
 
     peer_level = st.session_state.get("research_peer_level", "Basic Industry")
-    peer_rank_by = st.session_state.get("research_peer_rank_by", "Composite")
 
-    with st.spinner(f"📡 Loading live chart, fundamentals & peer rankings for {official_sym}..."):
+    with st.spinner(f"📡 Loading live chart, fundamentals & peer group for {official_sym}..."):
         df_daily, df_bench_d, earnings_dates = fetch_stock_chart_data(
             official_sym, period=cfg.get("date_range", "1Y"), interval="1d", benchmark_ticker=bench_ticker
         )
         fund_data = fetch_stock_company_and_fundamentals(official_sym)
-        peer_df, target_class, group_name, target_rank, total_peers = fetch_peer_group_table(
-            official_sym, peer_level=peer_level, vol_period_days=vol_period_days, rank_by=peer_rank_by
+        peer_df, target_class, group_name, total_peers = fetch_peer_group_table(
+            official_sym, peer_level=peer_level, vol_period_days=vol_period_days
         )
 
     stock_rs = rs_map.get(official_sym) or rs_map.get(normalize_ticker_key(official_sym))
@@ -986,18 +980,17 @@ def render_search_tab():
         f"**{target_class.get('Basic Industry', 'Unclassified')}**"
     )
 
-    # Swing Trading Telemetry Bar
+    # Swing Trading Telemetry Bar (6 focused metrics)
     if telemetry:
-        m1, m2, m3, m4, m5, m6, m7 = st.columns(7)
+        m1, m2, m3, m4, m5, m6 = st.columns(6)
         m1.metric("Last Close", f"₹{telemetry['close']:,.2f}", f"{telemetry['chg_pct']:+.2f}%")
         m2.metric("RS Rating", f"{stock_rs}" if stock_rs else "N/A")
-        m3.metric("Peer Rank", f"#{target_rank} / {total_peers}" if target_rank else "N/A", f"{peer_rank_by} · {peer_level}")
-        m4.metric("20D ADR %", f"{telemetry['adr_20']:.2f}%")
-        m5.metric("From 52W High", f"{telemetry['pct_off_52h']:+.1f}%" if pd.notna(telemetry["pct_off_52h"]) else "N/A")
+        m3.metric("20D ADR %", f"{telemetry['adr_20']:.2f}%")
+        m4.metric("From 52W High", f"{telemetry['pct_off_52h']:+.1f}%" if pd.notna(telemetry["pct_off_52h"]) else "N/A")
         ext_str = f"{telemetry['dist_50_atr']:+.1f}x ATR" if pd.notna(telemetry["dist_50_atr"]) else ""
-        m6.metric("vs 50 SMA", f"{telemetry['dist_50_pct']:+.1f}%" if pd.notna(telemetry["dist_50_pct"]) else "N/A", ext_str)
+        m5.metric("vs 50 SMA", f"{telemetry['dist_50_pct']:+.1f}%" if pd.notna(telemetry["dist_50_pct"]) else "N/A", ext_str)
         s2_score = telemetry["stage2_score"]
-        m7.metric("Stage 2 Score", f"{s2_score} / 8", "🟢 PASS" if s2_score >= 7 else ("🟡 WATCH" if s2_score >= 5 else "🔴 WEAK"))
+        m6.metric("Stage 2 Score", f"{s2_score} / 8", "🟢 PASS" if s2_score >= 7 else ("🟡 WATCH" if s2_score >= 5 else "🔴 WEAK"))
 
         with st.expander("📋 Minervini 8-Point Stage 2 Checklist", expanded=False):
             chk_cols = st.columns(4)
@@ -1208,9 +1201,9 @@ def render_search_tab():
     st.markdown("---")
 
     # ==========================================
-    # 3. PEER GROUP TABLE (COMPOSITE RANK + 1-CLICK SAME-TAB OPEN)
+    # 3. PEER GROUP TABLE (SORTED BY FULL-NSE RS RATING + 1-CLICK SAME-TAB OPEN)
     # ==========================================
-    ph1, ph2, ph3, ph4 = st.columns([2.0, 1.3, 1.15, 1.25])
+    ph1, ph2, ph3 = st.columns([2.2, 1.35, 1.25])
     with ph1:
         st.markdown(f"#### 🏆 Peer Group — **{group_name}** ({total_peers} Stocks)")
     with ph2:
@@ -1222,14 +1215,6 @@ def render_search_tab():
             label_visibility="collapsed",
         )
     with ph3:
-        st.selectbox(
-            "Rank By:",
-            options=["Composite", "RS Rating", "EPS Growth", "Market Cap"],
-            key="research_peer_rank_by",
-            label_visibility="collapsed",
-            help="Composite = 45% RS + 30% EPS/Sales Growth + 15% 1M/3M Momentum + 10% Market Cap.",
-        )
-    with ph4:
         peer_click_mode = st.radio(
             "Click Mode:",
             options=["🖱️ 1-Click Open", "☑️ Multi-Select"],
@@ -1245,13 +1230,20 @@ def render_search_tab():
         med_rs = int(valid_rs.median()) if not valid_rs.empty else "N/A"
         above_50 = int((peer_df["Close"] > peer_df["SMA50"]).sum()) if "SMA50" in peer_df.columns else 0
         pct_above_50 = round((above_50 / max(len(peer_df), 1)) * 100.0, 1)
-        leader_row = peer_df[peer_df["Peer Rank"] == 1]
-        leader_txt = f"{leader_row.iloc[0]['name']} (RS {leader_row.iloc[0]['RS Rating']}, Score {leader_row.iloc[0]['Peer Score']})" if not leader_row.empty else "N/A"
+
+        df_rs_ranked = peer_df.assign(
+            _rs_s=pd.to_numeric(peer_df["RS Rating"], errors="coerce").fillna(-1),
+            _mc_s=peer_df["Market Cap (₹ Cr)"].fillna(-1),
+        ).sort_values(by=["_rs_s", "_mc_s"], ascending=[False, False])
+        leader_row = df_rs_ranked.iloc[0] if not df_rs_ranked.empty else None
+        leader_rs = int(leader_row["RS Rating"]) if (leader_row is not None and pd.notna(leader_row["RS Rating"])) else "N/A"
+        leader_txt = f"{leader_row['name']} (RS {leader_rs})" if leader_row is not None else "N/A"
+
         st.caption(
-            f"📊 **Group Health:** #1 Leader ({peer_rank_by}): **{leader_txt}** &nbsp;|&nbsp; "
+            f"📊 **Group Health:** #1 RS Leader: **{leader_txt}** &nbsp;|&nbsp; "
             f"Median RS: **{med_rs}** &nbsp;|&nbsp; "
             f"Peers > 50 SMA: **{above_50}/{len(peer_df)} ({pct_above_50}%)** &nbsp;|&nbsp; "
-            f"{'🖱️ Click any peer row to open it immediately above.' if peer_click_mode.startswith('🖱️') else '☑️ Check rows to bulk-add to Watchlist or copy to TradingView.'}"
+            f"{'🖱️ Sorted by RS Rating (searched stock pinned at Row 1). Click any row to open it above.' if peer_click_mode.startswith('🖱️') else '☑️ Check rows to bulk-add to Watchlist or copy to TradingView.'}"
         )
 
         df_p = peer_df.copy()
@@ -1296,7 +1288,7 @@ def render_search_tab():
 
         vol_display_label = f"{vol_period_days}D Close×AvgVol (₹ Cr)"
         peer_cols = [
-            "Peer Rank", "Peer Score", "TV_Symbol", "name", "RS Rating", "Fundamental",
+            "TV_Symbol", "name", "RS Rating", "Fundamental",
             "Close", "Change %", "ADR %", "EPS Q YoY %", "Sales Q YoY %",
             "Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M",
             vol_display_label, "Rel Vol", "Market Cap (₹ Cr)", "IPO Date",
@@ -1315,7 +1307,7 @@ def render_search_tab():
             on_select="rerun",
             selection_mode=sel_mode,
             column_config=get_left_aligned_column_config(peer_cols),
-            key=f"research_peer_tbl_{official_sym}_{peer_level}_{peer_rank_by}_{sel_mode}",
+            key=f"research_peer_tbl_{official_sym}_{peer_level}_{sel_mode}",
         )
 
         sel_peers = parse_table_selection_multi(peer_event, df_p, "TV_Symbol")
