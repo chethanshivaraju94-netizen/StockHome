@@ -1665,6 +1665,83 @@ def _fetch_midsmallcap400_df(dl_period="5y", interval="1d"):
     return pd.DataFrame()
 
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_benchmark_ohlcv(benchmark_ticker="^CRSLDX", period="2y", interval="1d"):
+    """Cached standalone benchmark fetcher shared by Chart View grids across all tabs."""
+    if not benchmark_ticker:
+        return pd.DataFrame()
+    dl_period = "5y" if interval == "1wk" else ("3y" if period in ("2Y", "3Y") else "2y")
+    if benchmark_ticker == "NIFTYMIDSML400_AUTO":
+        return _fetch_midsmallcap400_df(dl_period=dl_period, interval=interval)
+    try:
+        raw_b = yf.download(benchmark_ticker, period=dl_period, interval=interval, progress=False, auto_adjust=True)
+        return _flatten_yf_df(raw_b)
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_batch_chart_ohlcv(symbols_tuple, period="2y", interval="1d"):
+    """
+    Batch-downloads OHLCV for a page of NSE stocks in a single yfinance call for fast Chart View grids.
+    Returns {OFFICIAL_SYMBOL: df_ohlcv}.
+    """
+    if not symbols_tuple:
+        return {}
+
+    dl_period = "5y" if interval == "1wk" else ("3y" if period in ("2Y", "3Y") else "2y")
+    yf_to_off = {}
+    yf_tickers = []
+    for raw_s in symbols_tuple:
+        off = resolve_official_nse_symbol(raw_s)
+        if not off:
+            continue
+        yf_t = f"{off}.NS"
+        if yf_t not in yf_to_off:
+            yf_to_off[yf_t] = off
+            yf_tickers.append(yf_t)
+
+    if not yf_tickers:
+        return {}
+
+    try:
+        raw = yf.download(
+            yf_tickers,
+            period=dl_period,
+            interval=interval,
+            progress=False,
+            auto_adjust=True,
+            group_by="ticker",
+        )
+    except Exception:
+        return {}
+
+    if raw is None or raw.empty:
+        return {}
+
+    out = {}
+    if len(yf_tickers) == 1:
+        t0 = yf_tickers[0]
+        if isinstance(raw.columns, pd.MultiIndex) and t0 in raw.columns.get_level_values(0):
+            df_one = _flatten_yf_df(raw[t0])
+        else:
+            df_one = _flatten_yf_df(raw)
+        if not df_one.empty:
+            out[yf_to_off[t0]] = df_one
+    else:
+        lvl0 = set(raw.columns.get_level_values(0)) if isinstance(raw.columns, pd.MultiIndex) else set()
+        for yf_t, off in yf_to_off.items():
+            try:
+                if yf_t in lvl0:
+                    df_t = _flatten_yf_df(raw[yf_t])
+                    if not df_t.empty:
+                        out[off] = df_t
+            except Exception:
+                continue
+
+    return out
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def fetch_stock_chart_data(symbol, period="5y", interval="1d", benchmark_ticker="^CRSLDX"):
     """
@@ -2248,7 +2325,6 @@ def fetch_peer_group_table(symbol, peer_level="Basic Industry", vol_period_days=
     df["_rs_sort"] = df["RS Rating"].fillna(-1).astype(float)
     df["_mcap_sort"] = df["Market Cap (₹ Cr)"].fillna(-1).astype(float)
 
-    # Sort strictly by full-NSE RS Rating (searched stock pinned to Row 1)
     df = df.sort_values(
         by=["_is_target", "_rs_sort", "_mcap_sort"],
         ascending=[False, False, False],
@@ -2269,8 +2345,8 @@ def fetch_peer_group_table(symbol, peer_level="Basic Industry", vol_period_days=
 def get_full_nse_analytics_universe(overrides_sig=0):
     """
     Fetches all active NSE stocks in a single TradingView scan with 52W High distance,
-    Moving Averages (21 EMA / 20 SMA / 50 SMA / 200 SMA), 1W/1M/3M/6M/1Y Performance,
-    full-NSE RS Ratings, and official 4-tier NSE classification for Sector & Industry Analytics.
+    Moving Averages (21 EMA / 20 SMA / 50 SMA / 200 SMA), 30D & 60D Turnover,
+    1W/1M/3M/6M/1Y Performance, full-NSE RS Ratings, and official 4-tier NSE classification.
     """
     select_cols = (
         ["name", "close", "change", "high", "low", "open", "volume", "market_cap_basic",
@@ -2334,6 +2410,7 @@ def get_full_nse_analytics_universe(overrides_sig=0):
     df["Change %"] = df["change"].round(2)
     df["ADR %"] = ((df["ADR"] / df["close"]) * 100.0).round(2)
     df["Market Cap (₹ Cr)"] = (df["market_cap_basic"] / 10_000_000).round(2)
+    df["30D Close×AvgVol (₹ Cr)"] = ((df["close"] * df["average_volume_30d_calc"]) / 10_000_000).round(2)
     df["60D Close×AvgVol (₹ Cr)"] = ((df["close"] * df["average_volume_60d_calc"]) / 10_000_000).round(2)
     df["Rel Vol"] = df["relative_volume_10d_calc"].round(2)
     df["EPS Q YoY %"] = coalesce_columns(df, EPS_Q_ALIASES).round(2)
@@ -2347,11 +2424,9 @@ def get_full_nse_analytics_universe(overrides_sig=0):
     ]:
         df[disp_c] = df[tv_c].round(2) if tv_c in df.columns else np.nan
 
-    # Positive % distance below 52-week high (0.0 = at 52W high; 12.5 = 12.5% below 52W high)
     hi52 = df["price_52_week_high"].where(df["price_52_week_high"] > 0)
     df["Pct_Below_52WH"] = (((hi52 - df["close"]) / hi52) * 100.0).clip(lower=0.0).round(2)
 
-    # Moving Average boolean flags (coalesce EMA21 -> EMA20 so 21 EMA never breaks on TV schema)
     ema21_ref = df["EMA21"].fillna(df["EMA20"]) if "EMA21" in df.columns else df.get("EMA20")
     df["Above_21EMA"] = (df["close"] > ema21_ref) & ema21_ref.notna()
     df["Above_20SMA"] = (df["close"] > df["SMA20"]) & df["SMA20"].notna()
@@ -2370,7 +2445,6 @@ def fetch_group_synthetic_chart_data(symbols_tuple, period="2y", interval="1d", 
     """
     Constructs an Equal-Weighted Synthetic OHLCV Index (rebased to 100) from up to 15 liquid
     constituents of any Sector / Industry / Basic Industry, plus benchmark closes for RS Line.
-    Uses daily cross-sectional mean returns so newer IPOs join smoothly without price jumps.
     Returns (df_synth, df_bench, constituent_count_used).
     """
     if not symbols_tuple:
@@ -2453,7 +2527,6 @@ def fetch_group_synthetic_chart_data(symbols_tuple, period="2y", interval="1d", 
         idx_high = np.maximum.reduce([idx_prev * (1.0 + mean_h), idx_open, idx_close])
         idx_low = np.minimum.reduce([idx_prev * (1.0 + mean_l), idx_open, idx_close])
 
-        # Aggregate daily rupee turnover (₹ Cr) across constituents
         agg_turnover_cr = (closes * vols).sum(axis=1) / 1e7
 
         df_synth = pd.DataFrame({
@@ -2467,13 +2540,6 @@ def fetch_group_synthetic_chart_data(symbols_tuple, period="2y", interval="1d", 
 
     df_bench = pd.DataFrame()
     if benchmark_ticker and not df_synth.empty:
-        if benchmark_ticker == "NIFTYMIDSML400_AUTO":
-            df_bench = _fetch_midsmallcap400_df(dl_period=dl_period, interval=interval)
-        else:
-            try:
-                raw_b = yf.download(benchmark_ticker, period=dl_period, interval=interval, progress=False, auto_adjust=True)
-                df_bench = _flatten_yf_df(raw_b)
-            except Exception:
-                df_bench = pd.DataFrame()
+        df_bench = fetch_benchmark_ohlcv(benchmark_ticker=benchmark_ticker, period=period, interval=interval)
 
     return df_synth, df_bench, used_cnt
