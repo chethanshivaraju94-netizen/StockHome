@@ -11,12 +11,11 @@ from datetime import datetime, date, timezone, timedelta
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 import streamlit as st
 from modules.data import (
     load_market_monitor_data,
     fetch_nifty500_close_on_date,
-    fetch_tv_scanner,
+    get_live_prices_for_tickers,
 )
 from modules.state import save_tradebook
 from modules.styling import get_left_aligned_column_config
@@ -41,24 +40,50 @@ def format_currency_cal(val):
         return f"{sign}₹{abs_val:.0f}"
 
 
-def get_nifty500_price_fallback(date_str, df_mm_tb):
-    val = fetch_nifty500_close_on_date(date_str, df_mm_tb)
+def _build_mm_date_map(df_mm_tb):
+    """Builds an O(1) {YYYY-MM-DD: Nifty 500 Close} dict once per render."""
+    if df_mm_tb is None or df_mm_tb.empty:
+        return {}
+    if "Date" not in df_mm_tb.columns or "Nifty 500 Close" not in df_mm_tb.columns:
+        return {}
+    closes = pd.to_numeric(df_mm_tb["Nifty 500 Close"], errors="coerce")
+    date_map = {}
+    for d_str, val in zip(df_mm_tb["Date"].astype(str).tolist(), closes.tolist()):
+        if pd.notna(val) and val > 0 and d_str not in date_map:
+            date_map[d_str] = float(val)
+    return date_map
+
+
+def get_nifty500_price_fallback(date_str, df_mm_tb, mm_date_map=None, local_cache=None):
+    key = str(date_str or "").strip()
+    if local_cache is not None and key in local_cache:
+        return local_cache[key]
+
+    val = None
+    if mm_date_map is not None and key in mm_date_map:
+        val = mm_date_map[key]
+    else:
+        val = fetch_nifty500_close_on_date(key, None if mm_date_map is not None else df_mm_tb)
+
+    resolved = 22438.0
     if val is not None and float(val) > 18000:
-        return float(val)
+        resolved = float(val)
+    else:
+        try:
+            dt = pd.to_datetime(key)
+            if dt.year == 2026:
+                if dt.month <= 6:
+                    resolved = 22438.0
+                elif dt.month == 7:
+                    resolved = 23150.0 if dt.day <= 15 else 23350.0
+                elif dt.month >= 8:
+                    resolved = 23681.15
+        except Exception:
+            pass
 
-    try:
-        dt = pd.to_datetime(date_str)
-        if dt.year == 2026:
-            if dt.month <= 6:
-                return 22438.0
-            elif dt.month == 7:
-                return 23150.0 if dt.day <= 15 else 23350.0
-            elif dt.month >= 8:
-                return 23681.15
-    except Exception:
-        pass
-
-    return 22438.0
+    if local_cache is not None:
+        local_cache[key] = resolved
+    return resolved
 
 
 def _tb_chart_price_lines(row):
@@ -185,37 +210,13 @@ def render_tradebook_tab():
     )
 
     df_mm_tb = load_market_monitor_data()
+    mm_date_map = _build_mm_date_map(df_mm_tb)
+    nifty_date_cache = {}
 
     open_trade_tickers = [
         t["ticker"] for t in all_trades if t.get("status") == "OPEN"
     ]
-    live_price_map = {}
-    if open_trade_tickers:
-        tv_tickers = []
-        for t in open_trade_tickers:
-            t_clean = str(t).strip().upper()
-            if ":" in t_clean:
-                tv_tickers.append(t_clean)
-            elif t_clean:
-                tv_tickers.extend([f"NSE:{t_clean}", f"BSE:{t_clean}"])
-        try:
-            df_live = fetch_tv_scanner(
-                columns=["name", "close", "exchange"],
-                tickers=tv_tickers,
-                limit=max(len(tv_tickers) * 2, 500),
-                market="india",
-            )
-            if not df_live.empty:
-                for _, r in df_live.iterrows():
-                    sym = str(r.get("name", "")).strip().upper()
-                    exc = str(r.get("exchange", "")).strip().upper()
-                    p = r.get("close")
-                    if pd.notna(p) and p > 0:
-                        live_price_map[f"{exc}:{sym}"] = float(p)
-                        if sym not in live_price_map:
-                            live_price_map[sym] = float(p)
-        except Exception:
-            pass
+    live_price_map = get_live_prices_for_tickers(open_trade_tickers)
 
     cash_balance = starting_cap
     realized_pnl_total = 0.0
@@ -261,7 +262,9 @@ def render_tradebook_tab():
         sl_num_shared = trade_signatures[sig]
 
         unit_risk = max(0.01, b_price - sl_price)
-        nifty_buy_close = get_nifty500_price_fallback(date_b, df_mm_tb)
+        nifty_buy_close = get_nifty500_price_fallback(
+            date_b, df_mm_tb, mm_date_map=mm_date_map, local_cache=nifty_date_cache
+        )
 
         if status == "OPEN":
             curr_price = float(
@@ -313,7 +316,9 @@ def render_tradebook_tab():
             realized_pnl_total += realized_pnl
             cash_balance += (booked_val - capital_invested)
 
-            nifty_sell_close = get_nifty500_price_fallback(date_s, df_mm_tb)
+            nifty_sell_close = get_nifty500_price_fallback(
+                date_s, df_mm_tb, mm_date_map=mm_date_map, local_cache=nifty_date_cache
+            )
             bench_lot_pnl = capital_invested * ((nifty_sell_close - nifty_buy_close) / nifty_buy_close) if nifty_buy_close > 0 else 0.0
             bench_realized_pnl_total += bench_lot_pnl
 
@@ -576,7 +581,9 @@ def render_tradebook_tab():
             if st.form_submit_button("💾 Save Position Entry", use_container_width=True):
                 if final_ticker and b_price > 0:
                     date_s_str = b_date.strftime("%Y-%m-%d")
-                    nifty_close_buy = get_nifty500_price_fallback(date_s_str, df_mm_tb)
+                    nifty_close_buy = get_nifty500_price_fallback(
+                        date_s_str, df_mm_tb, mm_date_map=mm_date_map, local_cache=nifty_date_cache
+                    )
 
                     new_trade = {
                         "id": f"TRD_{int(time.time()*1000)}",
@@ -627,7 +634,9 @@ def render_tradebook_tab():
 
             if st.form_submit_button("💾 Execute Exit / Partial Sell", use_container_width=True):
                 date_s_str = s_date.strftime("%Y-%m-%d")
-                nifty_close_sell = get_nifty500_price_fallback(date_s_str, df_mm_tb)
+                nifty_close_sell = get_nifty500_price_fallback(
+                    date_s_str, df_mm_tb, mm_date_map=mm_date_map, local_cache=nifty_date_cache
+                )
 
                 final_notes = sel_lot.get("trade_notes", "")
                 if new_exit_notes.strip():
@@ -654,7 +663,12 @@ def render_tradebook_tab():
                         "buy_price": sel_lot["buy_price"],
                         "sell_price": float(s_price),
                         "initial_sl": sel_lot["initial_sl"],
-                        "nifty500_buy_close": sel_lot.get("nifty500_buy_close", get_nifty500_price_fallback(sel_lot["date_bought"], df_mm_tb)),
+                        "nifty500_buy_close": sel_lot.get(
+                            "nifty500_buy_close",
+                            get_nifty500_price_fallback(
+                                sel_lot["date_bought"], df_mm_tb, mm_date_map=mm_date_map, local_cache=nifty_date_cache
+                            ),
+                        ),
                         "nifty500_sell_close": nifty_close_sell,
                         "entry_chart_url": sel_lot.get("entry_chart_url", ""),
                         "exit_chart_url": exit_chart_url,
@@ -866,9 +880,8 @@ def render_tradebook_tab():
         st.info("Your Tradebook is empty! Click **'➕ Log New Buy'** above to record your first position.")
     else:
         if total_portfolio_nav > 0:
-            df_tb_display["Allocation %"] = df_tb_display["Current Value (₹)"].apply(
-                lambda v: (v / total_portfolio_nav) * 100 if v > 0 else 0.0
-            )
+            curr_val_num = pd.to_numeric(df_tb_display["Current Value (₹)"], errors="coerce").fillna(0.0)
+            df_tb_display["Allocation %"] = np.where(curr_val_num > 0, (curr_val_num / total_portfolio_nav) * 100.0, 0.0)
         else:
             df_tb_display["Allocation %"] = 0.0
 
@@ -887,14 +900,19 @@ def render_tradebook_tab():
         avg_ret_list = []
         tot_ret_list = []
         port_risk_list = []
-        for idx, row in df_tb_display.iterrows():
-            sig = row["Signature"]
+        for sig, sno_n, a_ret, t_ret, p_risk in zip(
+            df_tb_display["Signature"].tolist(),
+            df_tb_display["S.No._num"].tolist(),
+            df_tb_display["Avg Ret %"].tolist(),
+            df_tb_display["Total Ret (₹)"].tolist(),
+            df_tb_display["Portfolio Risk %"].tolist(),
+        ):
             if sig not in seen_sigs:
                 seen_sigs.add(sig)
-                sno_display_list.append(str(row["S.No._num"]))
-                avg_ret_list.append(row["Avg Ret %"])
-                tot_ret_list.append(row["Total Ret (₹)"])
-                port_risk_list.append(row["Portfolio Risk %"])
+                sno_display_list.append(str(sno_n))
+                avg_ret_list.append(a_ret)
+                tot_ret_list.append(t_ret)
+                port_risk_list.append(p_risk)
             else:
                 sno_display_list.append("")
                 avg_ret_list.append(None)
@@ -931,28 +949,28 @@ def render_tradebook_tab():
         if tb_view_mode == "📈 Chart View":
             # Collect closed/partial exit prices per setup so split exits also overlay cleanly
             exit_prices_by_sig = {}
-            for _, r_ex in df_tb_display.iterrows():
-                if r_ex.get("raw_status") == "CLOSED":
-                    sp = pd.to_numeric(r_ex.get("Current / Sold Price (₹)"), errors="coerce")
+            for sig_k, r_stat, sp_raw in zip(
+                df_tb_display["Signature"].tolist(),
+                df_tb_display["raw_status"].tolist(),
+                df_tb_display["Current / Sold Price (₹)"].tolist(),
+            ):
+                if r_stat == "CLOSED":
+                    sp = pd.to_numeric(sp_raw, errors="coerce")
                     if pd.notna(sp) and sp > 0:
-                        sig_k = r_ex["Signature"]
                         exit_prices_by_sig.setdefault(sig_k, [])
-                        if round(float(sp), 2) not in exit_prices_by_sig[sig_k]:
-                            exit_prices_by_sig[sig_k].append(round(float(sp), 2))
+                        sp_r = round(float(sp), 2)
+                        if sp_r not in exit_prices_by_sig[sig_k]:
+                            exit_prices_by_sig[sig_k].append(sp_r)
 
             df_tb_charts = df_tb_display.drop_duplicates(subset=["Signature"], keep="first").copy().reset_index(drop=True)
-            df_tb_charts["_exit_prices"] = df_tb_charts["Signature"].map(lambda s: exit_prices_by_sig.get(s, []))
+            df_tb_charts["_exit_prices"] = [exit_prices_by_sig.get(s, []) for s in df_tb_charts["Signature"].tolist()]
             df_tb_charts["_card_ret_pct"] = pd.to_numeric(df_tb_charts["Avg Ret %"], errors="coerce").fillna(
                 pd.to_numeric(df_tb_charts["Abs Return %"], errors="coerce")
             )
-            df_tb_charts["_chart_subtitle"] = df_tb_charts.apply(
-                lambda r: (
-                    f"Bought {r['Date Bought']}"
-                    if r.get("Date Sold", "N/A") == "N/A"
-                    else f"{r['Date Bought']} → {r['Date Sold']}"
-                ),
-                axis=1,
-            )
+            df_tb_charts["_chart_subtitle"] = [
+                f"Bought {db}" if ds == "N/A" else f"{db} → {ds}"
+                for db, ds in zip(df_tb_charts["Date Bought"].tolist(), df_tb_charts["Date Sold"].tolist())
+            ]
 
             st.caption(
                 f"📈 Showing **{len(df_tb_charts)}** unique setup(s) · "
@@ -1000,17 +1018,10 @@ def render_tradebook_tab():
         if all_closed_lots:
             df_perf_raw = pd.DataFrame(all_closed_lots)
             df_perf_raw["Date_DT"] = pd.to_datetime(df_perf_raw["Date Sold"], errors="coerce")
-            df_perf_raw = df_perf_raw.dropna(subset=["Date_DT"])
+            df_perf_raw = df_perf_raw.dropna(subset=["Date_DT"]).copy()
 
-            def get_holding_days(row):
-                try:
-                    d1 = datetime.strptime(row["Date Bought"], "%Y-%m-%d")
-                    d2 = datetime.strptime(row["Date Sold"], "%Y-%m-%d")
-                    return max(1, (d2 - d1).days)
-                except Exception:
-                    return 1
-
-            df_perf_raw["Holding_Days"] = df_perf_raw.apply(get_holding_days, axis=1)
+            bought_dt = pd.to_datetime(df_perf_raw["Date Bought"], errors="coerce")
+            df_perf_raw["Holding_Days"] = (df_perf_raw["Date_DT"] - bought_dt).dt.days.fillna(1).clip(lower=1).astype(int)
             df_perf_raw["Year"] = df_perf_raw["Date_DT"].dt.year
             df_perf_raw["Month"] = df_perf_raw["Date_DT"].dt.month
 
