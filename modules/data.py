@@ -6,11 +6,13 @@ import json
 import os
 import random
 import re
+import threading
 import time
 from datetime import datetime, timedelta
 from urllib.parse import quote
 import numpy as np
 import requests
+from requests.adapters import HTTPAdapter
 import pandas as pd
 import streamlit as st
 import yfinance as yf
@@ -130,6 +132,39 @@ _BASIC_INDUSTRY_ALIAS_KEYS = {
 }
 
 _INDEX_CACHE_TTL_SEC = 21600  # 6 hours
+_OHLCV_STOCK_TTL_SEC = 900    # 15 minutes
+_OHLCV_BENCH_TTL_SEC = 1800   # 30 minutes
+_OHLCV_MAX_ENTRIES = 1600
+
+_THREAD_LOCAL = threading.local()
+
+
+def _get_yf_http_session():
+    """Returns a per-thread pooled requests.Session for fast concurrent Yahoo v8 fetches."""
+    sess = getattr(_THREAD_LOCAL, "yf_session", None)
+    if sess is None:
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12)
+        sess.mount("https://", adapter)
+        sess.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "application/json,text/plain,*/*",
+        })
+        _THREAD_LOCAL.yf_session = sess
+    return sess
+
+
+@st.cache_resource
+def _get_ohlcv_ram_cache():
+    """
+    Thread-safe shared per-symbol OHLCV cache with in-flight Event deduplication.
+    Eliminates duplicate downloads across tabs, re-sorts, range switches, and prefetching.
+    """
+    return {
+        "lock": threading.Lock(),
+        "store": {},     # (cache_sym, dl_period, interval) -> (ts, df)
+        "inflight": {},  # (cache_sym, dl_period, interval) -> threading.Event
+    }
 
 
 def _norm_sym(sym):
@@ -970,7 +1005,6 @@ def get_classification_hierarchy(overrides_dict=None):
 def apply_sector_industry_mapping(df):
     """
     Ultra-fast O(1) dictionary mapper for official 4-tier NSE classification (Macro, Sector, Industry, Basic Industry).
-    Replaces df.iterrows() (~400ms) with flat dict lookup (~2ms for 4,000+ rows).
     """
     if df.empty or "name" not in df.columns:
         return df
@@ -1023,7 +1057,6 @@ def get_master_nse_snapshot():
     """
     Single unified full-NSE TradingView scan shared across Screener, Sector & Industry Analysis,
     Stock Research & Peers, Watchlists, and Tradebook live prices.
-    Eliminates duplicate 5,000-row scans and uncached per-rerun HTTP requests.
     Returns (df_snapshot, rs_rating_map).
     """
     try:
@@ -1249,13 +1282,18 @@ def get_live_prices_for_tickers(tickers_list):
 
 
 def clear_live_market_caches():
-    """Clears live TradingView & OHLCV caches when the user clicks Refresh Live Data."""
+    """Clears live TradingView, per-symbol OHLCV RAM cache, and Streamlit caches."""
+    try:
+        ram = _get_ohlcv_ram_cache()
+        with ram["lock"]:
+            ram["store"].clear()
+    except Exception:
+        pass
+
     for fn in (
         get_master_nse_snapshot,
         _fetch_extra_nse_columns,
         _fetch_tv_tickers_cached,
-        fetch_batch_chart_ohlcv,
-        fetch_benchmark_ohlcv,
         fetch_stock_chart_data,
         fetch_group_synthetic_chart_data,
     ):
@@ -1654,7 +1692,6 @@ def fetch_screener_data(exchanges, min_mcap, vol_period_days, ma_columns_to_fetc
     min_mcap_inr = float(min_mcap) * 10_000_000
     df = df_snap[df_snap["market_cap_basic"].fillna(0) >= min_mcap_inr].copy()
 
-    # Check if any custom MA column isn't already in the unified snapshot
     missing_cols = [c for c in (ma_columns_to_fetch or []) if c and c not in df.columns]
     if missing_cols:
         df_ex = _fetch_extra_nse_columns(tuple(sorted(set(missing_cols))))
@@ -1746,7 +1783,7 @@ def _fetch_nifty500_yf_on_date(date_str):
         p_start = int(dt_obj.timestamp())
         p_end = p_start + 86400 * 4
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/^CRSLDX?period1={p_start}&period2={p_end}&interval=1d"
-        res = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
+        res = _get_yf_http_session().get(url, timeout=5)
         if res.status_code == 200:
             data = res.json()
             quotes = data["chart"]["result"][0]["indicators"]["quote"][0]["close"]
@@ -1814,7 +1851,7 @@ def fetch_historical_data_yf_v7(symbols_tuple, period="3mo"):
 
 
 # ==========================================
-# STOCK RESEARCH, FUNDAMENTALS & PEER ENGINE
+# STOCK RESEARCH, OHLCV CACHE & PEER ENGINE
 # ==========================================
 
 BENCHMARK_TICKER_MAP = {
@@ -1870,6 +1907,162 @@ def _flatten_yf_df(df):
     return out
 
 
+def _normalize_dl_period(period, interval):
+    """Maps UI range strings (3M/6M/1Y -> 2y, 2Y/3Y -> 3y) so range toggles hit the same RAM cache."""
+    p = str(period or "1Y").upper()
+    if interval == "1wk":
+        return "10y" if p == "5Y" else "5y"
+    if p == "5Y":
+        return "10y"
+    if p in ("2Y", "3Y"):
+        return "3y"
+    return "2y"
+
+
+def _fetch_yf_v8_ohlcv(yf_ticker, dl_period="2y", interval="1d"):
+    """
+    Fast direct Yahoo Finance v8 JSON chart fetcher with split/dividend auto-adjustment
+    and IST calendar-date alignment. Falls back to yfinance.download() if unavailable.
+    """
+    sess = _get_yf_http_session()
+    enc_t = quote(str(yf_ticker), safe="")
+
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        url = f"https://{host}/v8/finance/chart/{enc_t}?range={dl_period}&interval={interval}&includePrePost=false"
+        try:
+            res = sess.get(url, timeout=6)
+            if res.status_code != 200:
+                continue
+            payload = res.json()
+            results = (payload.get("chart") or {}).get("result") or []
+            if not results:
+                continue
+            r0 = results[0]
+            timestamps = r0.get("timestamp") or []
+            if not timestamps:
+                continue
+            ind = r0.get("indicators") or {}
+            q_list = ind.get("quote") or []
+            if not q_list:
+                continue
+            q0 = q_list[0]
+
+            closes = np.asarray(q0.get("close") or [], dtype=np.float64)
+            opens = np.asarray(q0.get("open") or [], dtype=np.float64)
+            highs = np.asarray(q0.get("high") or [], dtype=np.float64)
+            lows = np.asarray(q0.get("low") or [], dtype=np.float64)
+            vols = np.asarray(q0.get("volume") or [], dtype=np.float64)
+
+            n = len(timestamps)
+            if len(closes) != n or n == 0:
+                continue
+
+            # Apply split/dividend adjustment ratio to match yf.download(..., auto_adjust=True)
+            adj_list = (ind.get("adjclose") or [{}])[0].get("adjclose")
+            if adj_list is not None and len(adj_list) == n:
+                adj = np.asarray(adj_list, dtype=np.float64)
+                valid_ratio = np.isfinite(closes) & (closes > 0) & np.isfinite(adj) & (adj > 0)
+                ratio = np.where(valid_ratio, adj / np.where(valid_ratio, closes, 1.0), 1.0)
+                opens = opens * ratio
+                highs = highs * ratio
+                lows = lows * ratio
+                closes = np.where(valid_ratio, adj, closes)
+
+            idx = (
+                pd.to_datetime(timestamps, unit="s", utc=True)
+                .tz_convert("Asia/Kolkata")
+                .tz_localize(None)
+                .normalize()
+            )
+
+            df = pd.DataFrame(
+                {
+                    "Open": opens,
+                    "High": highs,
+                    "Low": lows,
+                    "Close": closes,
+                    "Volume": np.where(np.isfinite(vols), vols, 0.0),
+                },
+                index=idx,
+            )
+            df = df.dropna(subset=["Close"])
+            if df.empty:
+                continue
+            df["Open"] = df["Open"].fillna(df["Close"])
+            df["High"] = np.maximum.reduce([df["High"].fillna(df["Close"]).to_numpy(), df["Open"].to_numpy(), df["Close"].to_numpy()])
+            df["Low"] = np.minimum.reduce([df["Low"].fillna(df["Close"]).to_numpy(), df["Open"].to_numpy(), df["Close"].to_numpy()])
+            df = df[~df.index.duplicated(keep="last")].sort_index()
+            if not df.empty:
+                return df
+        except Exception:
+            continue
+
+    # Reliable fallback to yfinance if direct v8 fails
+    try:
+        raw = yf.download(yf_ticker, period=dl_period, interval=interval, progress=False, auto_adjust=True)
+        return _flatten_yf_df(raw)
+    except Exception:
+        return pd.DataFrame()
+
+
+def _get_or_fetch_ohlcv_ram(cache_key, fetch_fn, ttl_sec):
+    """
+    Thread-safe per-symbol RAM cache lookup with in-flight Event deduplication.
+    Never holds the lock during network I/O.
+    """
+    ram = _get_ohlcv_ram_cache()
+    now = time.time()
+
+    with ram["lock"]:
+        hit = ram["store"].get(cache_key)
+        if hit is not None and (now - hit[0]) < ttl_sec:
+            return hit[1]
+        wait_ev = ram["inflight"].get(cache_key)
+        if wait_ev is None:
+            my_ev = threading.Event()
+            ram["inflight"][cache_key] = my_ev
+        else:
+            my_ev = None
+
+    # Another thread (e.g., background prefetcher) is already fetching this exact symbol
+    if wait_ev is not None:
+        wait_ev.wait(timeout=12.0)
+        with ram["lock"]:
+            hit = ram["store"].get(cache_key)
+            if hit is not None:
+                return hit[1]
+        # If the other thread failed, try once directly
+        try:
+            df_retry = fetch_fn()
+        except Exception:
+            df_retry = pd.DataFrame()
+        if df_retry is not None and not df_retry.empty:
+            with ram["lock"]:
+                ram["store"][cache_key] = (time.time(), df_retry)
+        return df_retry if df_retry is not None else pd.DataFrame()
+
+    # We own the fetch for this key
+    df_res = pd.DataFrame()
+    try:
+        df_res = fetch_fn()
+        if df_res is None:
+            df_res = pd.DataFrame()
+    except Exception:
+        df_res = pd.DataFrame()
+    finally:
+        with ram["lock"]:
+            if not df_res.empty:
+                ram["store"][cache_key] = (time.time(), df_res)
+                if len(ram["store"]) > _OHLCV_MAX_ENTRIES:
+                    oldest = sorted(ram["store"].items(), key=lambda kv: kv[1][0])[:300]
+                    for old_k, _ in oldest:
+                        ram["store"].pop(old_k, None)
+            ram["inflight"].pop(cache_key, None)
+            my_ev.set()
+
+    return df_res
+
+
 def _fetch_midsmallcap400_df(dl_period="5y", interval="1d"):
     """
     3-layer resolver for Nifty MidSmallcap 400 benchmark closes:
@@ -1878,13 +2071,9 @@ def _fetch_midsmallcap400_df(dl_period="5y", interval="1d"):
       3. Guaranteed 66/34 Midcap 150 + Smallcap 250 ETF composite
     """
     for cand in ("NIFTYMIDSML400.NS", "^NIFTYMIDSML400", "NIFTY_MIDSML_400.NS"):
-        try:
-            raw = yf.download(cand, period=dl_period, interval=interval, progress=False, auto_adjust=True)
-            df_c = _flatten_yf_df(raw)
-            if len(df_c) >= 40:
-                return df_c
-        except Exception:
-            continue
+        df_c = _fetch_yf_v8_ohlcv(cand, dl_period=dl_period, interval=interval)
+        if len(df_c) >= 40:
+            return df_c
 
     try:
         years_back = 10 if dl_period == "10y" else 5
@@ -1896,11 +2085,10 @@ def _fetch_midsmallcap400_df(dl_period="5y", interval="1d"):
             "endDate": end_dt.strftime("%d-%b-%Y"),
             "indexName": "NIFTY MIDSMALLCAP 400",
         })
-        r = requests.post(
+        r = _get_yf_http_session().post(
             "https://www.niftyindices.com/Backpage.aspx/getHistoricaldatatabletoString",
             json={"cinfo": cinfo},
             headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
                 "Content-Type": "application/json; charset=UTF-8",
                 "Referer": "https://www.niftyindices.com/reports/historical-data",
             },
@@ -1926,8 +2114,8 @@ def _fetch_midsmallcap400_df(dl_period="5y", interval="1d"):
         pass
 
     try:
-        df_mid = _flatten_yf_df(yf.download("MID150BEES.NS", period=dl_period, interval=interval, progress=False, auto_adjust=True))
-        df_sml = _flatten_yf_df(yf.download("HDFCSML250.NS", period=dl_period, interval=interval, progress=False, auto_adjust=True))
+        df_mid = _fetch_yf_v8_ohlcv("MID150BEES.NS", dl_period=dl_period, interval=interval)
+        df_sml = _fetch_yf_v8_ohlcv("HDFCSML250.NS", dl_period=dl_period, interval=interval)
         if not df_mid.empty and not df_sml.empty:
             mid_ret = df_mid["Close"].pct_change().fillna(0.0)
             sml_ret = df_sml["Close"].pct_change().reindex(mid_ret.index)
@@ -1943,90 +2131,229 @@ def _fetch_midsmallcap400_df(dl_period="5y", interval="1d"):
 
 
 def _fetch_benchmark_ohlcv_raw(benchmark_ticker, dl_period, interval):
-    """Thread-safe benchmark OHLCV fetcher (no Streamlit calls inside worker threads)."""
+    """Thread-safe benchmark OHLCV fetcher backed by the shared per-symbol RAM cache."""
     if not benchmark_ticker:
         return pd.DataFrame()
-    if benchmark_ticker == "NIFTYMIDSML400_AUTO":
-        return _fetch_midsmallcap400_df(dl_period=dl_period, interval=interval)
-    try:
-        raw_b = yf.download(benchmark_ticker, period=dl_period, interval=interval, progress=False, auto_adjust=True)
-        return _flatten_yf_df(raw_b)
-    except Exception:
+    cache_key = (f"BENCH:{benchmark_ticker}", dl_period, interval)
+
+    def _loader():
+        if benchmark_ticker == "NIFTYMIDSML400_AUTO":
+            return _fetch_midsmallcap400_df(dl_period=dl_period, interval=interval)
+        return _fetch_yf_v8_ohlcv(benchmark_ticker, dl_period=dl_period, interval=interval)
+
+    return _get_or_fetch_ohlcv_ram(cache_key, _loader, ttl_sec=_OHLCV_BENCH_TTL_SEC)
+
+
+def _fetch_single_nse_stock_ram(official_sym, dl_period, interval):
+    """Thread-safe single-stock OHLCV lookup backed by the shared per-symbol RAM cache."""
+    if not official_sym:
+        return pd.DataFrame()
+    cache_key = (f"SYM:{official_sym}", dl_period, interval)
+
+    def _loader():
+        yf_primary = f"{official_sym}.NS"
+        df_s = _fetch_yf_v8_ohlcv(yf_primary, dl_period=dl_period, interval=interval)
+        if not df_s.empty:
+            return df_s
+        yf_fb = f"{_norm_sym(official_sym)}.NS"
+        if yf_fb != yf_primary:
+            return _fetch_yf_v8_ohlcv(yf_fb, dl_period=dl_period, interval=interval)
         return pd.DataFrame()
 
+    return _get_or_fetch_ohlcv_ram(cache_key, _loader, ttl_sec=_OHLCV_STOCK_TTL_SEC)
 
-@st.cache_data(ttl=1800, show_spinner=False)
+
 def fetch_benchmark_ohlcv(benchmark_ticker="^CRSLDX", period="2y", interval="1d"):
-    """Cached standalone benchmark fetcher shared by Chart View grids and Research charts."""
+    """Shared per-symbol RAM-cached benchmark fetcher for Chart View grids and Research charts."""
     if not benchmark_ticker:
         return pd.DataFrame()
-    if interval == "1wk":
-        dl_period = "10y" if period == "5Y" else "5y"
-    else:
-        dl_period = "10y" if period == "5Y" else ("5y" if period in ("3Y", "5y") else ("3y" if period == "2Y" else "2y"))
+    dl_period = _normalize_dl_period(period, interval)
     return _fetch_benchmark_ohlcv_raw(benchmark_ticker, dl_period, interval)
 
 
-@st.cache_data(ttl=900, show_spinner=False)
 def fetch_batch_chart_ohlcv(symbols_tuple, period="2y", interval="1d"):
     """
-    Batch-downloads OHLCV for a page of NSE stocks in a single yfinance call for fast Chart View grids.
-    Returns {OFFICIAL_SYMBOL: df_ohlcv}.
+    Fetches OHLCV for a page of NSE stocks using the shared per-symbol RAM cache.
+    Only uncached tickers hit the network (concurrently via pooled Yahoo v8 JSON).
     """
     if not symbols_tuple:
         return {}
 
-    dl_period = "5y" if interval == "1wk" else ("3y" if period in ("2Y", "3Y") else "2y")
-    yf_to_off = {}
-    yf_tickers = []
-    for raw_s in symbols_tuple:
-        off = resolve_official_nse_symbol(raw_s)
-        if not off:
-            continue
-        yf_t = f"{off}.NS"
-        if yf_t not in yf_to_off:
-            yf_to_off[yf_t] = off
-            yf_tickers.append(yf_t)
-
-    if not yf_tickers:
+    dl_period = _normalize_dl_period(period, interval)
+    official_syms = list(dict.fromkeys([
+        resolve_official_nse_symbol(s) for s in symbols_tuple if s
+    ]))
+    official_syms = [s for s in official_syms if s]
+    if not official_syms:
         return {}
 
-    try:
-        raw = yf.download(
-            yf_tickers,
-            period=dl_period,
-            interval=interval,
-            progress=False,
-            auto_adjust=True,
-            group_by="ticker",
-        )
-    except Exception:
-        return {}
-
-    if raw is None or raw.empty:
-        return {}
-
+    # Fast RAM pass first
+    ram = _get_ohlcv_ram_cache()
+    now = time.time()
     out = {}
-    if len(yf_tickers) == 1:
-        t0 = yf_tickers[0]
-        if isinstance(raw.columns, pd.MultiIndex) and t0 in raw.columns.get_level_values(0):
-            df_one = _flatten_yf_df(raw[t0])
-        else:
-            df_one = _flatten_yf_df(raw)
-        if not df_one.empty:
-            out[yf_to_off[t0]] = df_one
-    else:
-        lvl0 = set(raw.columns.get_level_values(0)) if isinstance(raw.columns, pd.MultiIndex) else set()
-        for yf_t, off in yf_to_off.items():
+    missing = []
+    with ram["lock"]:
+        for sym in official_syms:
+            hit = ram["store"].get((f"SYM:{sym}", dl_period, interval))
+            if hit is not None and (now - hit[0]) < _OHLCV_STOCK_TTL_SEC:
+                out[sym] = hit[1]
+            else:
+                missing.append(sym)
+
+    if not missing:
+        return out
+
+    workers = min(8, len(missing))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {
+            pool.submit(_fetch_single_nse_stock_ram, sym, dl_period, interval): sym
+            for sym in missing
+        }
+        for fut, sym in futs.items():
             try:
-                if yf_t in lvl0:
-                    df_t = _flatten_yf_df(raw[yf_t])
-                    if not df_t.empty:
-                        out[off] = df_t
+                df_s = fut.result()
+                if df_s is not None and not df_s.empty:
+                    out[sym] = df_s
             except Exception:
                 continue
 
     return out
+
+
+def fetch_grid_page_data(
+    symbols_tuple,
+    period="6M",
+    interval="1d",
+    benchmark_ticker="^CRSLDX",
+    include_benchmark=True,
+):
+    """
+    Simultaneously retrieves page stocks AND the active RS benchmark from the shared
+    per-symbol RAM cache, fetching any uncached symbols + benchmark concurrently in one pool.
+    Returns (ohlcv_map, df_bench, cache_misses_count).
+    """
+    dl_period = _normalize_dl_period(period, interval)
+    official_syms = list(dict.fromkeys([
+        resolve_official_nse_symbol(s) for s in (symbols_tuple or ()) if s
+    ]))
+    official_syms = [s for s in official_syms if s]
+
+    ram = _get_ohlcv_ram_cache()
+    now = time.time()
+    out = {}
+    missing_syms = []
+    bench_cached = None
+    need_bench = bool(include_benchmark and benchmark_ticker)
+
+    with ram["lock"]:
+        for sym in official_syms:
+            hit = ram["store"].get((f"SYM:{sym}", dl_period, interval))
+            if hit is not None and (now - hit[0]) < _OHLCV_STOCK_TTL_SEC:
+                out[sym] = hit[1]
+            else:
+                missing_syms.append(sym)
+
+        if need_bench:
+            b_hit = ram["store"].get((f"BENCH:{benchmark_ticker}", dl_period, interval))
+            if b_hit is not None and (now - b_hit[0]) < _OHLCV_BENCH_TTL_SEC:
+                bench_cached = b_hit[1]
+                need_bench = False
+
+    total_misses = len(missing_syms) + (1 if need_bench else 0)
+    if total_misses == 0:
+        return out, (bench_cached if bench_cached is not None else pd.DataFrame()), 0
+
+    workers = min(8, total_misses)
+    df_bench = bench_cached if bench_cached is not None else pd.DataFrame()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        stock_futs = {
+            pool.submit(_fetch_single_nse_stock_ram, sym, dl_period, interval): sym
+            for sym in missing_syms
+        }
+        bench_fut = (
+            pool.submit(_fetch_benchmark_ohlcv_raw, benchmark_ticker, dl_period, interval)
+            if need_bench
+            else None
+        )
+
+        for fut, sym in stock_futs.items():
+            try:
+                df_s = fut.result()
+                if df_s is not None and not df_s.empty:
+                    out[sym] = df_s
+            except Exception:
+                continue
+
+        if bench_fut is not None:
+            try:
+                df_bench = bench_fut.result()
+            except Exception:
+                df_bench = pd.DataFrame()
+
+    return out, df_bench, total_misses
+
+
+def prefetch_chart_ohlcv_async(
+    symbols,
+    period="6M",
+    interval="1d",
+    benchmark_ticker="^CRSLDX",
+    include_benchmark=True,
+    max_symbols=16,
+):
+    """
+    Non-blocking silent background prefetcher that warms the shared per-symbol OHLCV RAM cache
+    while the user is reading Table View (Page 1) or Chart View (Next Page).
+    Skips symbols already fresh in cache or already in-flight.
+    """
+    if not symbols:
+        return
+
+    dl_period = _normalize_dl_period(period, interval)
+    official_syms = []
+    for raw_s in list(symbols)[:max_symbols]:
+        if not raw_s:
+            continue
+        off = resolve_official_nse_symbol(raw_s)
+        if off and off not in official_syms:
+            official_syms.append(off)
+
+    if not official_syms and not (include_benchmark and benchmark_ticker):
+        return
+
+    ram = _get_ohlcv_ram_cache()
+    now = time.time()
+    to_warm = []
+    warm_bench = False
+
+    with ram["lock"]:
+        for sym in official_syms:
+            k = (f"SYM:{sym}", dl_period, interval)
+            hit = ram["store"].get(k)
+            if (hit is None or (now - hit[0]) >= _OHLCV_STOCK_TTL_SEC) and k not in ram["inflight"]:
+                to_warm.append(sym)
+        if include_benchmark and benchmark_ticker:
+            bk = (f"BENCH:{benchmark_ticker}", dl_period, interval)
+            bh = ram["store"].get(bk)
+            if (bh is None or (now - bh[0]) >= _OHLCV_BENCH_TTL_SEC) and bk not in ram["inflight"]:
+                warm_bench = True
+
+    if not to_warm and not warm_bench:
+        return
+
+    def _bg_worker():
+        try:
+            workers = min(6, len(to_warm) + (1 if warm_bench else 0))
+            with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+                if warm_bench:
+                    pool.submit(_fetch_benchmark_ohlcv_raw, benchmark_ticker, dl_period, interval)
+                for sym in to_warm:
+                    pool.submit(_fetch_single_nse_stock_ram, sym, dl_period, interval)
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_bg_worker, daemon=True)
+    t.start()
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -2043,19 +2370,10 @@ def fetch_stock_chart_data(
     """
     official_sym = resolve_official_nse_symbol(symbol)
     yf_sym = f"{official_sym}.NS"
-    fallback_yf = f"{_norm_sym(symbol)}.NS"
     dl_period = "10y" if interval == "1wk" else ("10y" if period == "5Y" else "5y")
 
     def _job_stock():
-        for candidate in dict.fromkeys([yf_sym, fallback_yf]):
-            try:
-                raw = yf.download(candidate, period=dl_period, interval=interval, progress=False, auto_adjust=True)
-                df_s = _flatten_yf_df(raw)
-                if not df_s.empty:
-                    return df_s, candidate
-            except Exception:
-                continue
-        return pd.DataFrame(), yf_sym
+        return _fetch_single_nse_stock_ram(official_sym, dl_period, interval)
 
     def _job_earnings():
         if not include_earnings:
@@ -2082,7 +2400,7 @@ def fetch_stock_chart_data(
         fut_bench = pool.submit(_job_bench)
         fut_earn = pool.submit(_job_earnings)
 
-        df_stock, _ = fut_stock.result()
+        df_stock = fut_stock.result()
         df_bench = fut_bench.result() if not df_stock.empty else pd.DataFrame()
         earnings_dates = fut_earn.result() if not df_stock.empty else []
 
@@ -2677,47 +2995,26 @@ def fetch_group_synthetic_chart_data(symbols_tuple, period="2y", interval="1d", 
     """
     Constructs an Equal-Weighted Synthetic OHLCV Index (rebased to 100) from up to 15 liquid
     constituents of any Sector / Industry / Basic Industry, plus benchmark closes for RS Line.
-    Returns (df_synth, df_bench, constituent_count_used).
+    Uses the shared per-symbol OHLCV RAM cache so constituent history is reused across Chart View!
     """
     if not symbols_tuple:
         return pd.DataFrame(), pd.DataFrame(), 0
 
-    dl_period = "5y" if interval == "1wk" else ("3y" if period in ("2Y", "3Y") else "2y")
-    yf_tickers = []
-    for s in list(symbols_tuple)[:15]:
-        off = resolve_official_nse_symbol(s)
-        if off:
-            t = f"{off}.NS"
-            if t not in yf_tickers:
-                yf_tickers.append(t)
+    top_syms = tuple(list(symbols_tuple)[:15])
+    ohlcv_map, df_bench, _ = fetch_grid_page_data(
+        top_syms,
+        period=period,
+        interval=interval,
+        benchmark_ticker=benchmark_ticker,
+        include_benchmark=bool(benchmark_ticker),
+    )
 
-    if not yf_tickers:
-        return pd.DataFrame(), pd.DataFrame(), 0
+    valid_dfs = {sym: df for sym, df in ohlcv_map.items() if df is not None and len(df) >= 25}
+    if not valid_dfs:
+        return pd.DataFrame(), df_bench, 0
 
-    def _job_constituents():
-        try:
-            return yf.download(yf_tickers, period=dl_period, interval=interval, progress=False, auto_adjust=True)
-        except Exception:
-            return pd.DataFrame()
-
-    def _job_bench():
-        if not benchmark_ticker:
-            return pd.DataFrame()
-        return _fetch_benchmark_ohlcv_raw(benchmark_ticker, dl_period, interval)
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        fut_raw = pool.submit(_job_constituents)
-        fut_bench = pool.submit(_job_bench)
-        raw = fut_raw.result()
-        df_bench = fut_bench.result()
-
-    if raw is None or raw.empty:
-        return pd.DataFrame(), pd.DataFrame(), 0
-
-    if len(yf_tickers) == 1:
-        df_one = _flatten_yf_df(raw)
-        if df_one.empty:
-            return pd.DataFrame(), pd.DataFrame(), 0
+    if len(valid_dfs) == 1:
+        df_one = next(iter(valid_dfs.values()))
         base_c = float(df_one["Close"].iloc[0])
         scale = 100.0 / base_c if base_c > 0 else 1.0
         df_synth = pd.DataFrame(index=df_one.index)
@@ -2726,60 +3023,45 @@ def fetch_group_synthetic_chart_data(symbols_tuple, period="2y", interval="1d", 
         df_synth["Low"] = df_one["Low"] * scale
         df_synth["Close"] = df_one["Close"] * scale
         df_synth["Volume"] = (df_one["Close"] * df_one["Volume"].fillna(0.0)) / 1e7
-        used_cnt = 1
-    else:
-        try:
-            closes = raw["Close"].copy()
-            opens = raw["Open"].copy()
-            highs = raw["High"].copy()
-            lows = raw["Low"].copy()
-            vols = raw["Volume"].copy()
-        except Exception:
-            return pd.DataFrame(), pd.DataFrame(), 0
+        return df_synth, df_bench, 1
 
-        if closes.index.tz is not None:
-            closes.index = closes.index.tz_localize(None)
-            opens.index = opens.index.tz_localize(None)
-            highs.index = highs.index.tz_localize(None)
-            lows.index = lows.index.tz_localize(None)
-            vols.index = vols.index.tz_localize(None)
+    closes = pd.concat({k: v["Close"] for k, v in valid_dfs.items()}, axis=1).sort_index()
+    opens = pd.concat({k: v["Open"] for k, v in valid_dfs.items()}, axis=1).reindex(closes.index)
+    highs = pd.concat({k: v["High"] for k, v in valid_dfs.items()}, axis=1).reindex(closes.index)
+    lows = pd.concat({k: v["Low"] for k, v in valid_dfs.items()}, axis=1).reindex(closes.index)
+    vols = pd.concat({k: v["Volume"] for k, v in valid_dfs.items()}, axis=1).reindex(closes.index)
 
-        valid_cols = [c for c in closes.columns if closes[c].notna().sum() >= 25]
-        if not valid_cols:
-            return pd.DataFrame(), pd.DataFrame(), 0
+    closes = closes.ffill(limit=3)
+    opens = opens.fillna(closes)
+    highs = highs.fillna(closes)
+    lows = lows.fillna(closes)
+    vols = vols.fillna(0.0)
 
-        closes = closes[valid_cols].ffill(limit=3)
-        opens = opens[valid_cols].fillna(closes)
-        highs = highs[valid_cols].fillna(closes)
-        lows = lows[valid_cols].fillna(closes)
-        vols = vols[valid_cols].fillna(0.0)
+    prev_c = closes.shift(1)
+    ret_c = ((closes / prev_c) - 1.0).clip(-0.22, 0.22)
+    ret_o = ((opens / prev_c) - 1.0).clip(-0.22, 0.22)
+    ret_h = ((highs / prev_c) - 1.0).clip(-0.22, 0.25)
+    ret_l = ((lows / prev_c) - 1.0).clip(-0.25, 0.22)
 
-        prev_c = closes.shift(1)
-        ret_c = ((closes / prev_c) - 1.0).clip(-0.22, 0.22)
-        ret_o = ((opens / prev_c) - 1.0).clip(-0.22, 0.22)
-        ret_h = ((highs / prev_c) - 1.0).clip(-0.22, 0.25)
-        ret_l = ((lows / prev_c) - 1.0).clip(-0.25, 0.22)
+    mean_c = ret_c.mean(axis=1).fillna(0.0)
+    mean_o = ret_o.mean(axis=1).fillna(0.0)
+    mean_h = ret_h.mean(axis=1).fillna(mean_c)
+    mean_l = ret_l.mean(axis=1).fillna(mean_c)
 
-        mean_c = ret_c.mean(axis=1).fillna(0.0)
-        mean_o = ret_o.mean(axis=1).fillna(0.0)
-        mean_h = ret_h.mean(axis=1).fillna(mean_c)
-        mean_l = ret_l.mean(axis=1).fillna(mean_c)
+    idx_close = 100.0 * (1.0 + mean_c).cumprod()
+    idx_prev = idx_close.shift(1).fillna(100.0)
+    idx_open = idx_prev * (1.0 + mean_o)
+    idx_high = np.maximum.reduce([idx_prev * (1.0 + mean_h), idx_open, idx_close])
+    idx_low = np.minimum.reduce([idx_prev * (1.0 + mean_l), idx_open, idx_close])
 
-        idx_close = 100.0 * (1.0 + mean_c).cumprod()
-        idx_prev = idx_close.shift(1).fillna(100.0)
-        idx_open = idx_prev * (1.0 + mean_o)
-        idx_high = np.maximum.reduce([idx_prev * (1.0 + mean_h), idx_open, idx_close])
-        idx_low = np.minimum.reduce([idx_prev * (1.0 + mean_l), idx_open, idx_close])
+    agg_turnover_cr = (closes * vols).sum(axis=1) / 1e7
 
-        agg_turnover_cr = (closes * vols).sum(axis=1) / 1e7
+    df_synth = pd.DataFrame({
+        "Open": idx_open,
+        "High": idx_high,
+        "Low": idx_low,
+        "Close": idx_close,
+        "Volume": agg_turnover_cr,
+    }, index=closes.index).dropna(subset=["Close"])
 
-        df_synth = pd.DataFrame({
-            "Open": idx_open,
-            "High": idx_high,
-            "Low": idx_low,
-            "Close": idx_close,
-            "Volume": agg_turnover_cr,
-        }, index=closes.index).dropna(subset=["Close"])
-        used_cnt = len(valid_cols)
-
-    return df_synth, df_bench, used_cnt
+    return df_synth, df_bench, len(valid_dfs)
