@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import html as _html
 import json
 import math
 import threading
@@ -31,7 +32,11 @@ from modules.styling import (
     get_circuit_badge_series,
     render_fundamentals_html_table,
 )
-from modules.chart_grid import render_chart_grid_body, prefetch_table_top_charts
+from modules.chart_grid import (
+    render_chart_grid_body,
+    prefetch_table_top_charts,
+    snap_pattern_overlay_to_bars,
+)
 from modules.ai_analyst import (
     show_fundamental_modal,
     run_gemini_fundamental_analysis,
@@ -144,11 +149,12 @@ def _render_lightweight_chart(
     interval_override=None,
     height=590,
     chart_uid="main",
+    pattern_overlay=None,
 ):
     """
     Renders a native interactive TradingView Lightweight Charts v5.2.0 widget with
     vectorized NumPy/zip serialization, per-pane price scales, 5 MAs, AVWAP, RS New High dots,
-    Pocket Pivots, and Earnings markers.
+    Pocket Pivots, Earnings markers, and optional Pattern Engine trendlines/trigger markers.
     """
     if df_full is None or df_full.empty:
         st.warning("Chart OHLCV data is currently unavailable on Yahoo Finance for this symbol.")
@@ -349,7 +355,7 @@ def _render_lightweight_chart(
                         "size": 0.4,
                     })
 
-    # 7. Earnings markers (binary-search snapped to nearest trading bar, sorted ascending)
+    # 7. Earnings markers (binary-search snapped to nearest trading bar)
     earnings_markers = []
     if show_markers and earnings_dates and len(times) > 0:
         bar_ts_ns = df.index.normalize().asi8
@@ -379,7 +385,12 @@ def _render_lightweight_chart(
                         "text": "E",
                         "size": 1,
                     })
-        earnings_markers.sort(key=lambda x: x["time"])
+
+    # 8. Pattern Engine trendlines & trigger markers (merged cleanly with Earnings markers)
+    pattern_lines, pattern_markers = snap_pattern_overlay_to_bars(
+        pattern_overlay, df.index, times, valid_l, is_weekly=is_weekly
+    )
+    pane0_markers = sorted(earnings_markers + pattern_markers, key=lambda x: x["time"])
 
     is_light = cfg.get("theme", "Light") == "Light"
     payload = {
@@ -405,11 +416,12 @@ def _render_lightweight_chart(
         "lineClose": line_close,
         "maSeries": ma_series_payload,
         "avwap": avwap_data,
+        "patternLines": pattern_lines,
         "rsData": rs_data,
         "rsMarkers": rs_markers,
         "volData": vol_data,
         "volMaData": vol_ma_data,
-        "earningsMarkers": earnings_markers,
+        "pane0Markers": pane0_markers,
         "hudMap": hud_map,
         "height": height,
     }
@@ -659,13 +671,13 @@ def _render_lightweight_chart(
               mainSeries.setData(P.candles);
             }}
 
-            // Earnings markers on Pane 0
-            if (P.earningsMarkers && P.earningsMarkers.length > 0) {{
+            // Earnings + Pattern Engine trigger markers on Pane 0
+            if (P.pane0Markers && P.pane0Markers.length > 0) {{
               try {{
                 if (typeof LightweightCharts.createSeriesMarkers === "function") {{
-                  LightweightCharts.createSeriesMarkers(mainSeries, P.earningsMarkers);
+                  LightweightCharts.createSeriesMarkers(mainSeries, P.pane0Markers);
                 }} else if (typeof mainSeries.setMarkers === "function") {{
-                  mainSeries.setMarkers(P.earningsMarkers);
+                  mainSeries.setMarkers(P.pane0Markers);
                 }}
               }} catch (e) {{}}
             }}
@@ -694,6 +706,22 @@ def _render_lightweight_chart(
                 crosshairMarkerVisible: false,
               }}, 0);
               av.setData(P.avwap);
+            }}
+
+            // Pattern Engine Trendlines & Base Channels on Pane 0
+            if (P.patternLines && P.patternLines.length > 0) {{
+              for (const pl of P.patternLines) {{
+                if (!pl.data || pl.data.length < 2) continue;
+                const ps = chart.addSeries(LightweightCharts.LineSeries, {{
+                  color: pl.color || "#F59E0B",
+                  lineWidth: pl.lineWidth || 1.8,
+                  lineStyle: pl.lineStyle !== undefined ? pl.lineStyle : 2,
+                  priceLineVisible: false,
+                  lastValueVisible: false,
+                  crosshairMarkerVisible: false,
+                }}, 0);
+                ps.setData(pl.data);
+              }}
             }}
 
             // Pane 1 (optional): Relative Strength Line + 52W RS New High Dots
@@ -1200,7 +1228,8 @@ def render_search_tab():
         st.session_state.research_selected_sym = selected_sym
 
     official_sym = resolve_official_nse_symbol(selected_sym)
-    tv_sym_clean = f"NSE:{normalize_ticker_key(official_sym)}"
+    norm_official = normalize_ticker_key(official_sym)
+    tv_sym_clean = f"NSE:{norm_official}"
     screener_url = build_screener_url(official_sym)
     tv_url = f"https://www.tradingview.com/chart/?symbol={tv_sym_clean}"
 
@@ -1278,7 +1307,7 @@ def render_search_tab():
             else:
                 df_weekly, df_bench_w = pd.DataFrame(), pd.DataFrame()
 
-    stock_rs = rs_map.get(official_sym) or rs_map.get(normalize_ticker_key(official_sym))
+    stock_rs = rs_map.get(official_sym) or rs_map.get(norm_official)
     telemetry = _compute_stage2_telemetry(df_daily, stock_rs)
 
     # Stock Header & Classification Breadcrumb
@@ -1310,21 +1339,50 @@ def render_search_tab():
             for idx_c, (rule, passed) in enumerate(telemetry["stage2_checks"].items()):
                 chk_cols[idx_c % 4].markdown(f"{'✅' if passed else '❌'} {rule}")
 
+    # Carry over Pattern Engine markings if detected for this ticker
+    pat_store = st.session_state.get("pattern_overlays")
+    saved_pat_overlay = None
+    if isinstance(pat_store, dict):
+        saved_pat_overlay = pat_store.get(official_sym) or pat_store.get(norm_official)
+
+    active_pat_overlay = None
+    if isinstance(saved_pat_overlay, dict):
+        pb1, pb2 = st.columns([3.5, 1.0])
+        with pb1:
+            pat_lbl = str(saved_pat_overlay.get("label", "Detected Pattern")).strip()
+            st.markdown(
+                f"<div style='font-size:12.5px; font-weight:600; color:#fbbf24; "
+                f"background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.35); "
+                f"border-radius:6px; padding:5px 10px; margin-bottom:4px;'>"
+                f"📐 Pattern Engine Match: {_html.escape(pat_lbl)}</div>",
+                unsafe_allow_html=True,
+            )
+        with pb2:
+            show_pat_ov = st.checkbox(
+                "Show Pattern Lines",
+                value=True,
+                key=f"research_show_pat_{norm_official}",
+            )
+        if show_pat_ov:
+            active_pat_overlay = saved_pat_overlay
+
     # ==========================================
     # 1. INTERACTIVE TRADINGVIEW LIGHTWEIGHT CHARTS v5
     # ==========================================
-    uid_base = normalize_ticker_key(official_sym).lower()
+    uid_base = norm_official.lower()
     if cfg.get("multi_timeframe", False):
         ch_l, ch_r = st.columns(2)
         with ch_l:
             _render_lightweight_chart(
                 official_sym, df_daily, df_bench_d, earnings_dates, cfg,
-                rs_rating=stock_rs, interval_override="1 Day", height=560, chart_uid=f"{uid_base}_d"
+                rs_rating=stock_rs, interval_override="1 Day", height=560,
+                chart_uid=f"{uid_base}_d", pattern_overlay=active_pat_overlay,
             )
         with ch_r:
             _render_lightweight_chart(
                 official_sym, df_weekly, df_bench_w, earnings_dates, cfg,
-                rs_rating=stock_rs, interval_override="1 Week", height=560, chart_uid=f"{uid_base}_w"
+                rs_rating=stock_rs, interval_override="1 Week", height=560,
+                chart_uid=f"{uid_base}_w", pattern_overlay=active_pat_overlay,
             )
     else:
         if cfg.get("interval", "1 Day") == "1 Week":
@@ -1334,7 +1392,8 @@ def render_search_tab():
 
         _render_lightweight_chart(
             official_sym, df_plot, df_b_plot, earnings_dates, cfg,
-            rs_rating=stock_rs, height=600, chart_uid=f"{uid_base}_m"
+            rs_rating=stock_rs, height=600, chart_uid=f"{uid_base}_m",
+            pattern_overlay=active_pat_overlay,
         )
 
     st.caption("🖱️ **Chart Controls:** Drag to pan across multi-year history · Scroll wheel to zoom · Drag pane borders to resize · Click **3M / 6M / 1Y / 2Y / All / Reset** to snap timeframe.")
@@ -1455,7 +1514,7 @@ def render_search_tab():
                     st.info(f"No direct filings parsed. Open full filings on [Screener.in]({screener_url}#documents).")
 
         with tab_ai:
-            clean_key = normalize_ticker_key(official_sym)
+            clean_key = norm_official
             saved_fund = (
                 st.session_state.fundamental_reports.get(official_sym)
                 or st.session_state.fundamental_reports.get(clean_key)
