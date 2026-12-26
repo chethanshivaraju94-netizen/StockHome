@@ -355,25 +355,30 @@ def _render_lightweight_chart(
                         "size": 0.4,
                     })
 
-    # 7. Earnings markers (binary-search snapped to nearest trading bar)
+    # 7. Earnings markers (unit-safe calendar ordinal binary search snapped to nearest trading bar)
     earnings_markers = []
     if show_markers and earnings_dates and len(times) > 0:
-        bar_ts_ns = df.index.normalize().asi8
+        try:
+            bar_ords = np.fromiter((d.toordinal() for d in df.index.date), dtype=np.int64, count=len(df.index))
+        except Exception:
+            bar_ords = np.fromiter((pd.Timestamp(t).date().toordinal() for t in times), dtype=np.int64, count=len(times))
         max_days = 7 if is_weekly else 3
-        max_ns = max_days * 86_400_000_000_000
         seen_e = set()
         for ed in sorted(set(earnings_dates)):
-            ed_ns = pd.Timestamp(ed).normalize().value
-            pos = int(np.searchsorted(bar_ts_ns, ed_ns))
+            try:
+                ed_ord = pd.Timestamp(ed).date().toordinal()
+            except Exception:
+                continue
+            pos = int(np.searchsorted(bar_ords, ed_ord))
             best_i = None
-            best_diff = max_ns + 1
-            for cand_i in (pos - 1, pos):
-                if 0 <= cand_i < len(bar_ts_ns) and valid_l[cand_i]:
-                    diff = abs(int(bar_ts_ns[cand_i]) - ed_ns)
+            best_diff = max_days + 1
+            for cand_i in (pos - 1, pos, pos + 1):
+                if 0 <= cand_i < len(bar_ords) and valid_l[cand_i]:
+                    diff = abs(int(bar_ords[cand_i]) - ed_ord)
                     if diff < best_diff:
                         best_diff = diff
                         best_i = cand_i
-            if best_i is not None and best_diff <= max_ns:
+            if best_i is not None and best_diff <= max_days:
                 t_hit = times[best_i]
                 if t_hit not in seen_e:
                     seen_e.add(t_hit)
@@ -713,8 +718,8 @@ def _render_lightweight_chart(
               for (const pl of P.patternLines) {{
                 if (!pl.data || pl.data.length < 2) continue;
                 const ps = chart.addSeries(LightweightCharts.LineSeries, {{
-                  color: pl.color || "#F59E0B",
-                  lineWidth: pl.lineWidth || 1.8,
+                  color: pl.color || "#EA580C",
+                  lineWidth: pl.lineWidth || 2,
                   lineStyle: pl.lineStyle !== undefined ? pl.lineStyle : 2,
                   priceLineVisible: false,
                   lastValueVisible: false,
