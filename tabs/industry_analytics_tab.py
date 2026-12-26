@@ -476,20 +476,20 @@ def _render_constituent_section_fragment(df_disp, selected_group, turnover_col, 
         with col_b3:
             ia_pat_asc_tri = st.checkbox("📐 Ascending Triangle", value=True, disabled=not ia_en_patterns, key=f"{key_prefix}_pat")
         with col_b4:
-            ia_pat_desc_tri = st.checkbox("🔻 Descending Triangle", value=False, disabled=not ia_en_patterns, key=f"{key_prefix}_pdt")
+            ia_pat_desc_tri = st.checkbox("🔻 Descending Triangle", value=True, disabled=not ia_en_patterns, key=f"{key_prefix}_pdt")
         with col_b5:
             ia_pat_sym_tri = st.checkbox("🔷 Symmetrical Triangle", value=True, disabled=not ia_en_patterns, key=f"{key_prefix}_pst")
 
         st.caption("⚡ **Action Triggers (Daily Entry Timing — Upper 40% Close + Range < ATR14):**")
         col_t1, col_t2, col_t3, col_t4 = st.columns(4)
         with col_t1:
-            ia_pat_inside = st.checkbox("🎯 Inside Bar (NR14 + Vol Dry)", value=True, disabled=not ia_en_patterns, key=f"{key_prefix}_pin")
+            ia_pat_inside = st.checkbox("🎯 Inside Bar (NR14 + Vol Dry)", value=False, disabled=not ia_en_patterns, key=f"{key_prefix}_pin")
         with col_t2:
-            ia_pat_ema21 = st.checkbox("⚡ 21 EMA Shakeout", value=True, disabled=not ia_en_patterns, key=f"{key_prefix}_p21")
+            ia_pat_ema21 = st.checkbox("⚡ 21 EMA Shakeout", value=False, disabled=not ia_en_patterns, key=f"{key_prefix}_p21")
         with col_t3:
-            ia_pat_ema10 = st.checkbox("🔥 10 EMA Shakeout", value=True, disabled=not ia_en_patterns, key=f"{key_prefix}_p10")
+            ia_pat_ema10 = st.checkbox("🔥 10 EMA Shakeout", value=False, disabled=not ia_en_patterns, key=f"{key_prefix}_p10")
         with col_t4:
-            ia_pat_gap_rev = st.checkbox("🔄 Gap Down Reversal", value=True, disabled=not ia_en_patterns, key=f"{key_prefix}_pgr")
+            ia_pat_gap_rev = st.checkbox("🔄 Gap Down Reversal", value=False, disabled=not ia_en_patterns, key=f"{key_prefix}_pgr")
 
     ia_pat_config = {
         "flat": ia_pat_flat,
