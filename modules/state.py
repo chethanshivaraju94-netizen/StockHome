@@ -76,8 +76,9 @@ def get_db():
     return None
 
 
+@st.cache_data(ttl=300, show_spinner=False)
 def _preload_all_firestore_docs():
-    """Fetches all StockHome documents from Firestore in a single batch stream on cold start."""
+    """Fetches all StockHome documents from Firestore in one batch stream and caches in RAM for 5 min."""
     db = get_db()
     if not db:
         return None
@@ -114,7 +115,7 @@ def fetch_from_gist(filename):
 def load_data_from_db(doc_name, filename, default_data, preloaded_docs=None):
     db = get_db()
 
-    # Fast path: reuse single-stream batch snapshot on cold start
+    # Fast path: reuse single-stream cached snapshot on cold start / browser refresh
     if preloaded_docs is not None:
         if doc_name in preloaded_docs:
             return preloaded_docs[doc_name]
@@ -166,6 +167,9 @@ def save_data_to_db(doc_name, data_dict, filename):
             db.collection("stockhome_data").document(doc_name).set({"data": data_dict})
         except Exception as e:
             st.error(f"Failed to persist {doc_name} to Firestore: {e}")
+
+    # Bust RAM preload cache immediately so refreshes & other devices see the write
+    _preload_all_firestore_docs.clear()
 
 
 # ==========================================
@@ -331,8 +335,30 @@ def save_chart_settings(settings_dict):
 
 
 # ==========================================
-# SESSION STATE INITIALIZATION
+# SESSION STATE INITIALIZATION & SYNC
 # ==========================================
+
+def reload_session_state_from_db():
+    """Clears the Firestore RAM cache and reloads all persisted user state (for Desktop/iPhone sync)."""
+    _preload_all_firestore_docs.clear()
+    preloaded_docs = _preload_all_firestore_docs()
+    if preloaded_docs is None:
+        _preload_all_firestore_docs.clear()
+
+    st.session_state.watchlists = load_watchlists(preloaded_docs=preloaded_docs)
+    wl_keys = list(st.session_state.watchlists.keys())
+    if wl_keys and st.session_state.get("active_watchlist_name") not in st.session_state.watchlists:
+        st.session_state.active_watchlist_name = wl_keys[0]
+    st.session_state.filter_presets = load_filter_presets(preloaded_docs=preloaded_docs)
+    st.session_state.fundamental_reports = load_fundamental_reports(preloaded_docs=preloaded_docs)
+    st.session_state.market_briefings = load_market_briefings(preloaded_docs=preloaded_docs)
+    st.session_state.tradebook = load_tradebook(preloaded_docs=preloaded_docs)
+    st.session_state.catalyst_reports = load_catalyst_reports(preloaded_docs=preloaded_docs)
+    st.session_state.sector_overrides = load_sector_overrides(preloaded_docs=preloaded_docs)
+    st.session_state.chart_settings = load_chart_settings(preloaded_docs=preloaded_docs)
+    st.session_state._sector_overrides_ver = st.session_state.get("_sector_overrides_ver", 0) + 1
+    st.session_state.pop("_cls_bundle_cache", None)
+
 
 def init_session_state():
     core_keys = (
@@ -346,12 +372,12 @@ def init_session_state():
         "chart_settings",
     )
 
-    # Single Firestore batch query on cold start instead of 8 sequential reads
-    preloaded_docs = (
-        _preload_all_firestore_docs()
-        if any(k not in st.session_state for k in core_keys)
-        else None
-    )
+    # Single cached Firestore batch query on cold start / browser refresh
+    preloaded_docs = None
+    if any(k not in st.session_state for k in core_keys):
+        preloaded_docs = _preload_all_firestore_docs()
+        if preloaded_docs is None:
+            _preload_all_firestore_docs.clear()
 
     if "watchlists" not in st.session_state:
         st.session_state.watchlists = load_watchlists(preloaded_docs=preloaded_docs)
