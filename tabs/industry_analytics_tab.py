@@ -17,7 +17,7 @@ from modules.styling import (
     get_left_aligned_column_config,
     get_circuit_badge_series,
 )
-from modules.chart_grid import render_chart_grid_view
+from modules.chart_grid import render_chart_grid_body, prefetch_table_top_charts
 from tabs.search_tab import _render_lightweight_chart
 
 
@@ -115,9 +115,7 @@ def _compute_group_metrics(
     if res.empty:
         return pd.DataFrame()
 
-    if group_col == "Sector":
-        res["Sector"] = res["Sector"]
-    elif "Sector" not in res.columns:
+    if group_col != "Sector" and "Sector" not in res.columns:
         res["Sector"] = ""
 
     n_tot = res["Stocks"].astype(float)
@@ -380,60 +378,98 @@ def _render_synthetic_chart_fragment(df_grp, selected_group, turnover_col, key_p
 
 
 @_fragment
-def _render_constituent_table_fragment(df_disp, selected_group, turnover_col, key_prefix):
-    """Isolated @st.fragment for Constituent Table row selection, Watchlist add, and Research jump."""
-    table_cols = [
-        "TV_Symbol", "name", "RS Rating", "Fundamental", "Close", "Change %",
-        "ADR %", "% Off 52WH", "EPS Q YoY %", "Sales Q YoY %",
-        "Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M",
-        turnover_col, "Rel Vol", "Market Cap (₹ Cr)", "IPO Date",
-        "Basic Industry", "TV_Link", "Screener_Link",
-    ]
-    table_cols = [c for c in table_cols if c in df_disp.columns]
+def _render_constituent_section_fragment(df_disp, selected_group, turnover_col, key_prefix):
+    """
+    Isolated @st.fragment for Constituent Table View / Chart View toggle, row selection,
+    Watchlist bulk-add, and Chart View pagination without re-running parent charts or group metrics.
+    """
+    ch1, ch2 = st.columns([2.6, 1.2])
+    with ch1:
+        st.markdown(f"#### 📋 Constituent Stocks in **{selected_group}** (Sorted by RS Rating)")
+    with ch2:
+        const_view = st.radio(
+            "Constituent Display Mode",
+            options=["📋 Table View", "📈 Chart View"],
+            horizontal=True,
+            key=f"{key_prefix}_const_view_mode",
+            label_visibility="collapsed",
+        )
 
-    ev_const = st.dataframe(
-        df_disp[table_cols],
-        use_container_width=True,
-        hide_index=True,
-        height=390,
-        on_select="rerun",
-        selection_mode="multi-row",
-        column_config=get_left_aligned_column_config(table_cols),
-        key=f"{key_prefix}_const_tbl_{normalize_ticker_key(selected_group)}",
-    )
+    if const_view == "📈 Chart View":
+        render_chart_grid_body(
+            df_disp,
+            key_prefix=f"{key_prefix}_cg_{normalize_ticker_key(selected_group)[:18]}",
+            symbol_col="TV_Symbol",
+            fallback_symbol_col="name",
+            rs_col="RS Rating",
+            chg_col="Change %",
+            close_col="Close",
+            subtitle_col="Basic Industry",
+            default_per_page=8,
+            default_cols=2,
+            show_watchlist_add=True,
+        )
+    else:
+        # Silently pre-warm top RS constituent stocks + RS benchmark while viewing Table View
+        prefetch_table_top_charts(
+            df_disp,
+            symbol_col="TV_Symbol",
+            fallback_symbol_col="name",
+            default_per_page=8,
+        )
 
-    sel_syms = parse_table_selection_multi(ev_const, df_disp, "TV_Symbol")
-    wl_names = list(st.session_state.watchlists.keys())
+        table_cols = [
+            "TV_Symbol", "name", "RS Rating", "Fundamental", "Close", "Change %",
+            "ADR %", "% Off 52WH", "EPS Q YoY %", "Sales Q YoY %",
+            "Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M",
+            turnover_col, "Rel Vol", "Market Cap (₹ Cr)", "IPO Date",
+            "Basic Industry", "TV_Link", "Screener_Link",
+        ]
+        table_cols = [c for c in table_cols if c in df_disp.columns]
 
-    a1, a2, a3, a4 = st.columns([1.4, 1.3, 1.3, 1.8])
-    with a1:
-        if len(sel_syms) == 1:
-            jump_sym = resolve_official_nse_symbol(sel_syms[0])
-            if st.button(f"🔍 Research {jump_sym}", type="primary", use_container_width=True, key=f"{key_prefix}_jump_btn"):
-                st.session_state._pending_research_sym = jump_sym
-                st.session_state._switch_to_research_tab = True
-                st.session_state._research_scroll_top = True
-                _rerun_app()
-        else:
-            st.button("🔍 Select 1 Stock to Research", disabled=True, use_container_width=True, key=f"{key_prefix}_jump_dis")
-    with a2:
-        wl_target = st.selectbox("Target Watchlist", options=wl_names, key=f"{key_prefix}_wl_sel", label_visibility="collapsed")
-    with a3:
-        if st.button(f"➕ Add Selected ({len(sel_syms)})", type="primary", disabled=(len(sel_syms) == 0), use_container_width=True, key=f"{key_prefix}_wl_add"):
-            added = 0
-            for s in sel_syms:
-                if s not in st.session_state.watchlists[wl_target]:
-                    st.session_state.watchlists[wl_target].append(s)
-                    added += 1
-            save_watchlists(st.session_state.watchlists)
-            st.success(f"Added {added} stock(s) to **{wl_target}**!")
-    with a4:
-        if sel_syms:
-            st.code(", ".join(sel_syms), language="text")
-        else:
-            all_tv = df_disp["TV_Symbol"].tolist()
-            with st.expander(f"📋 Copy All {len(all_tv)} Tickers to TradingView", expanded=False):
-                st.code(", ".join(all_tv), language="text")
+        ev_const = st.dataframe(
+            df_disp[table_cols],
+            use_container_width=True,
+            hide_index=True,
+            height=390,
+            on_select="rerun",
+            selection_mode="multi-row",
+            column_config=get_left_aligned_column_config(table_cols),
+            key=f"{key_prefix}_const_tbl_{normalize_ticker_key(selected_group)}",
+        )
+
+        sel_syms = parse_table_selection_multi(ev_const, df_disp, "TV_Symbol")
+        wl_names = list(st.session_state.watchlists.keys())
+
+        a1, a2, a3, a4 = st.columns([1.4, 1.3, 1.3, 1.8])
+        with a1:
+            if len(sel_syms) == 1:
+                jump_sym = resolve_official_nse_symbol(sel_syms[0])
+                if st.button(f"🔍 Research {jump_sym}", type="primary", use_container_width=True, key=f"{key_prefix}_jump_btn"):
+                    st.session_state._pending_research_sym = jump_sym
+                    st.session_state._switch_to_research_tab = True
+                    st.session_state._research_scroll_top = True
+                    _rerun_app()
+            else:
+                st.button("🔍 Select 1 Stock to Research", disabled=True, use_container_width=True, key=f"{key_prefix}_jump_dis")
+        with a2:
+            wl_target = st.selectbox("Target Watchlist", options=wl_names, key=f"{key_prefix}_wl_sel", label_visibility="collapsed")
+        with a3:
+            if st.button(f"➕ Add Selected ({len(sel_syms)})", type="primary", disabled=(len(sel_syms) == 0), use_container_width=True, key=f"{key_prefix}_wl_add"):
+                added = 0
+                for s in sel_syms:
+                    if s not in st.session_state.watchlists[wl_target]:
+                        st.session_state.watchlists[wl_target].append(s)
+                        added += 1
+                save_watchlists(st.session_state.watchlists)
+                st.success(f"Added {added} stock(s) to **{wl_target}**!")
+        with a4:
+            if sel_syms:
+                st.code(", ".join(sel_syms), language="text")
+            else:
+                all_tv = df_disp["TV_Symbol"].tolist()
+                with st.expander(f"📋 Copy All {len(all_tv)} Tickers to TradingView", expanded=False):
+                    st.code(", ".join(all_tv), language="text")
 
 
 def _render_group_deep_dive(df_filtered, group_col, selected_group, key_prefix):
@@ -452,38 +488,9 @@ def _render_group_deep_dive(df_filtered, group_col, selected_group, key_prefix):
     # Sibling Fragment 1: Equal-Weighted Synthetic Chart
     _render_synthetic_chart_fragment(df_grp, selected_group, turnover_col, key_prefix)
 
-    # Constituent Stocks Header + Table / Chart View Switch
-    ch1, ch2 = st.columns([2.6, 1.2])
-    with ch1:
-        st.markdown(f"#### 📋 Constituent Stocks in **{selected_group}** (Sorted by RS Rating)")
-    with ch2:
-        const_view = st.radio(
-            "Constituent Display Mode",
-            options=["📋 Table View", "📈 Chart View"],
-            horizontal=True,
-            key=f"{key_prefix}_const_view_mode",
-            label_visibility="collapsed",
-        )
-
+    # Sibling Fragment 2: Constituent Table View / Chart View Switch
     df_disp = _enrich_constituent_display(df_grp)
-
-    # Sibling Fragment 2: Chart View Grid OR Constituent Table
-    if const_view == "📈 Chart View":
-        render_chart_grid_view(
-            df_disp,
-            key_prefix=f"{key_prefix}_cg_{normalize_ticker_key(selected_group)[:18]}",
-            symbol_col="TV_Symbol",
-            fallback_symbol_col="name",
-            rs_col="RS Rating",
-            chg_col="Change %",
-            close_col="Close",
-            subtitle_col="Basic Industry",
-            default_per_page=8,
-            default_cols=2,
-            show_watchlist_add=True,
-        )
-    else:
-        _render_constituent_table_fragment(df_disp, selected_group, turnover_col, key_prefix)
+    _render_constituent_section_fragment(df_disp, selected_group, turnover_col, key_prefix)
 
 
 def render_industry_analytics_tab():
