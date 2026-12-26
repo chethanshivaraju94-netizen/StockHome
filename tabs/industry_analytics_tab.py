@@ -52,6 +52,60 @@ _PERF_COL_MAP = {
 }
 
 
+def _render_preset_logic_box(preset_choice, metric_col, rs_pct_col):
+    """Renders a clear logic breakdown card directly below the Rotation Leaderboard table."""
+    if preset_choice.startswith("🔥"):
+        title = "🔥 Emerging Thrust — Preset Logic"
+        gates = "<code>≥ 50%</code> of stocks trading above <code>21 EMA</code>"
+        sort_order = "<code>1M %</code> → <code>1W %</code> → <code>Median RS</code> (highest first)"
+        usage = (
+            "Surfaces groups where institutional buying is accelerating <b>right now</b>. "
+            "Best used daily to hunt active breakouts, pocket pivots, and tight bull flags—especially in groups "
+            "that also rank near the top of <b>Stage 2 Powerhouses</b>."
+        )
+    elif preset_choice.startswith("🏆"):
+        title = "🏆 Stage 2 Powerhouses — Preset Logic"
+        gates = "<code>≥ 50%</code> of stocks above <code>50 SMA</code> <b>AND</b> <code>Median RS ≥ 60</code>"
+        sort_order = f"<code>Median RS</code> → <code>6M %</code> → <code>{rs_pct_col}</code> (highest first)"
+        usage = (
+            "Anchors you in confirmed, multi-month institutional leadership and filters out lagging groups. "
+            "Top-ranked powerhouses showing a mild <code>-1%</code> to <code>-3%</code> 1W pullback often offer "
+            "the cleanest low-risk VCP and 21 EMA / 50 SMA pullback setups."
+        )
+    elif preset_choice.startswith("🔄"):
+        title = "🔄 Fresh Rotation Movers — Preset Logic"
+        gates = "<code>≥ 40%</code> of stocks above <code>21 EMA</code> <b>AND</b> <code>1M % &gt; 0%</code>"
+        sort_order = "<code>6M→1M Jump</code> (Rank_6M − Rank_1M) → <code>1M %</code> → <code>Median RS</code>"
+        usage = (
+            "Detects fresh institutional money rotating into a neglected theme 2–4 weeks before its 6M RS catches up. "
+            "The positive 1M return and 21 EMA breadth gates strip out dead-cat bounces so you can stalk early Stage 1→2 leaders."
+        )
+    else:
+        title = "📊 Active Lens Sort — Preset Logic"
+        gates = "None beyond your global liquidity guardrails (Min Stock MCap, 30D Turnover, Min Stocks & Group MCap)"
+        sort_order = f"<code>{metric_col}</code> → <code>Median RS</code> → <code>Stocks</code> (highest first)"
+        usage = (
+            "Shows the unfiltered universe ranked strictly by whichever Analysis Lens is selected above. "
+            "Useful for inspecting full breadth across all qualifying groups without applying preset cutoffs."
+        )
+
+    st.markdown(
+        f"""
+        <div style="background:#141923; border:1px solid #2b3245; border-left:3px solid #2563eb;
+                    border-radius:6px; padding:10px 14px; margin:6px 0 12px 0; font-size:12.5px;
+                    line-height:1.55; color:#cbd5e1;">
+            <div style="font-weight:700; color:#f1f5f9; margin-bottom:4px;">{title}</div>
+            <div><b>Hard Filters:</b> {gates} &nbsp;|&nbsp; <b>Sort Priority:</b> {sort_order}</div>
+            <div style="margin-top:4px; color:#94a3b8;"><b>How it helps:</b> {usage}</div>
+            <div style="margin-top:4px; font-size:11.5px; color:#64748b;">
+                Note: All return columns (1W/1M/3M/6M) and RS are group <b>medians</b> so one outlier stock cannot skew an industry's rank.
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def _compute_group_metrics(
     df_univ,
     group_col,
@@ -119,9 +173,10 @@ def _compute_group_metrics(
         res["Sector"] = ""
 
     n_tot = res["Stocks"].astype(float)
+    rs_pct_col = f"% of stocks with RS ≥ {int(rs_cutoff)}"
     res["Group MCap (₹ Cr)"] = res["Group MCap (₹ Cr)"].round(0)
     res["Near 52WH %"] = ((res["_n_52w"] / n_tot) * 100.0).round(1)
-    res["High RS %"] = ((res["_n_rs"] / n_tot) * 100.0).round(1)
+    res[rs_pct_col] = ((res["_n_rs"] / n_tot) * 100.0).round(1)
     res["> 21E %"] = ((res["_n_21e"] / n_tot) * 100.0).round(1)
     res["> 20S %"] = ((res["_n_20s"] / n_tot) * 100.0).round(1)
     res["> 50S %"] = ((res["_n_50s"] / n_tot) * 100.0).round(1)
@@ -622,6 +677,7 @@ def render_industry_analytics_tab():
                     ind_rs_cut = 80
                     ind_ma_type = "200 SMA"
 
+            ind_rs_col = f"% of stocks with RS ≥ {int(ind_rs_cut)}"
             grp_ind_df = _compute_group_metrics(
                 df_filt,
                 group_col=ind_level,
@@ -641,7 +697,7 @@ def render_industry_analytics_tab():
                     metric_col = "Near 52WH %"
                     chart_title = f"Near 52W High — % of stocks within {ind_52w_cut:g}% of 52-week high"
                 elif ind_lens == "Relative Strength":
-                    metric_col = "High RS %"
+                    metric_col = ind_rs_col
                     chart_title = f"Relative Strength — % of stocks with RS Rating ≥ {int(ind_rs_cut)}"
                 elif ind_lens == "Moving Average":
                     _, metric_col, desc_txt = _MA_COL_MAP[ind_ma_type]
@@ -706,14 +762,18 @@ def render_industry_analytics_tab():
                         st.session_state[last_bar_key] = None
 
                 else:
+                    preset_options = [
+                        "📊 Active Lens Sort",
+                        "🔥 Emerging Thrust (1W/1M + ≥50% > 21E)",
+                        "🏆 Stage 2 Powerhouses (RS ≥ 60 & ≥50% > 50S)",
+                        "🔄 Fresh Rotation Movers (6M→1M Jump + 1M > 0%)",
+                    ]
+                    if st.session_state.get("ia_ind_preset") not in preset_options:
+                        st.session_state["ia_ind_preset"] = preset_options[0]
+
                     preset_choice = st.radio(
                         "Leadership Preset:",
-                        options=[
-                            "📊 Active Lens Sort",
-                            "🔥 Emerging Thrust (1W/1M + ≥50% > 21E)",
-                            "🏆 Stage 2 Powerhouses (Median RS & 6M)",
-                            "🔄 Fresh Rotation Movers (6M→1M Jump)",
-                        ],
+                        options=preset_options,
                         horizontal=True,
                         key="ia_ind_preset",
                     )
@@ -723,21 +783,27 @@ def render_industry_analytics_tab():
                         df_tbl = df_tbl[df_tbl["> 21E %"] >= 50.0]
                         df_tbl = df_tbl.sort_values(by=["1M %", "1W %", "Median RS"], ascending=[False, False, False])
                     elif preset_choice.startswith("🏆"):
-                        df_tbl = df_tbl[df_tbl["> 50S %"] >= 50.0]
-                        df_tbl = df_tbl.sort_values(by=["Median RS", "6M %", "High RS %"], ascending=[False, False, False])
+                        df_tbl = df_tbl[
+                            (df_tbl["> 50S %"] >= 50.0)
+                            & (df_tbl["Median RS"].fillna(-1.0) >= 60.0)
+                        ]
+                        df_tbl = df_tbl.sort_values(by=["Median RS", "6M %", ind_rs_col], ascending=[False, False, False])
                     elif preset_choice.startswith("🔄"):
-                        df_tbl = df_tbl[df_tbl["> 21E %"] >= 40.0]
+                        df_tbl = df_tbl[
+                            (df_tbl["> 21E %"] >= 40.0)
+                            & (df_tbl["1M %"].fillna(-999.0) > 0.0)
+                        ]
                         df_tbl = df_tbl.sort_values(by=["6M→1M Jump", "1M %", "Median RS"], ascending=[False, False, False])
                     else:
                         df_tbl = df_tbl.sort_values(by=[metric_col, "Median RS", "Stocks"], ascending=[False, False, False])
 
                     df_tbl = df_tbl.head(int(top_n)).reset_index(drop=True)
                     if df_tbl.empty:
-                        st.info("No groups passed this preset's breadth floor right now. Switch to **Active Lens Sort** to view all groups.")
+                        st.info("No groups passed this preset's breadth/momentum guardrails right now. Switch to **Active Lens Sort** to view all groups.")
                     else:
                         df_tbl.insert(0, "Rank", range(1, len(df_tbl) + 1))
                         disp_cols = [
-                            "Rank", ind_level, "Sector", "Stocks", "Near 52WH %", "High RS %",
+                            "Rank", ind_level, "Sector", "Stocks", "Near 52WH %", ind_rs_col,
                             "Median RS", "1W %", "1M %", "3M %", "6M %", "6M→1M Jump",
                             "> 21E %", "> 50S %", "> 200S %", "Group MCap (₹ Cr)", "Top Leader",
                         ]
@@ -762,6 +828,9 @@ def render_industry_analytics_tab():
                                 st.rerun()
                         else:
                             st.session_state[last_tbl_key] = None
+
+                    # Dedicated Preset Logic explanation directly below the table
+                    _render_preset_logic_box(preset_choice, metric_col, ind_rs_col)
 
                 sel_col, _ = st.columns([2.2, 2.8])
                 with sel_col:
@@ -809,6 +878,7 @@ def render_industry_analytics_tab():
                     sec_rs_cut = 80
                     sec_ma_type = "200 SMA"
 
+            sec_rs_col = f"% of stocks with RS ≥ {int(sec_rs_cut)}"
             grp_sec_df = _compute_group_metrics(
                 df_filt,
                 group_col="Sector",
@@ -828,7 +898,7 @@ def render_industry_analytics_tab():
                     sec_metric_col = "Near 52WH %"
                     sec_title = f"Sector Near 52W High — % of stocks within {sec_52w_cut:g}% of 52W high"
                 elif sec_lens == "Relative Strength":
-                    sec_metric_col = "High RS %"
+                    sec_metric_col = sec_rs_col
                     sec_title = f"Sector Relative Strength — % of stocks above RS {int(sec_rs_cut)}"
                 elif sec_lens == "Moving Average":
                     _, sec_metric_col, desc_s = _MA_COL_MAP[sec_ma_type]
@@ -912,7 +982,13 @@ def render_industry_analytics_tab():
                         & (df_sec_stocks["Basic Industry"] != "Unclassified")
                     ]
 
-                    in_grp_col = "Near 52WH %" if sec_lens == "Near 52W High" else "High RS %"
+                    if sec_lens == "Near 52W High":
+                        in_grp_col = "Near 52WH %"
+                    elif sec_lens == "Relative Strength":
+                        in_grp_col = sec_rs_col
+                    else:
+                        in_grp_col = "Passing %"
+
                     selected_bi_in_sec = None
                     if not df_bi_valid.empty:
                         bi_df = (
