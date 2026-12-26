@@ -74,27 +74,37 @@ def _extract_page_symbols(df_slice, symbol_col="TV_Symbol", fallback_symbol_col=
 def snap_pattern_overlay_to_bars(pattern_overlay, df_index, times, valid_mask_list, is_weekly=False):
     """
     Snaps daily-computed pattern trendlines/channels and action trigger markers to the
-    exact trading timestamps present in `times` (works seamlessly for both Daily and Weekly charts).
+    exact trading timestamps present in `times` using unit-independent calendar ordinals
+    (immune to pandas datetime64[s] vs datetime64[ns] differences).
+    Interpolates points across every bar of each line for crisp rendering on log scales and zooms.
     Returns (snapped_lines, snapped_markers).
     """
     if not isinstance(pattern_overlay, dict) or not times or df_index is None or len(df_index) == 0:
         return [], []
 
-    bar_ts_ns = df_index.normalize().asi8
-    n_bars = len(bar_ts_ns)
+    try:
+        bar_ords = np.fromiter((d.toordinal() for d in df_index.date), dtype=np.int64, count=len(df_index))
+    except Exception:
+        bar_ords = np.fromiter(
+            (pd.Timestamp(t).date().toordinal() for t in times),
+            dtype=np.int64,
+            count=len(times),
+        )
+
+    n_bars = len(bar_ords)
     if n_bars == 0:
         return [], []
 
-    first_ns = int(bar_ts_ns[0])
-    last_ns = int(bar_ts_ns[-1])
+    first_ord = int(bar_ords[0])
+    last_ord = int(bar_ords[-1])
 
-    def _closest_valid_idx(target_ns):
-        pos = int(np.searchsorted(bar_ts_ns, target_ns))
+    def _closest_valid_idx(target_ord):
+        pos = int(np.searchsorted(bar_ords, target_ord))
         best_i = None
         best_diff = None
         for cand_i in (pos - 1, pos, pos + 1):
             if 0 <= cand_i < n_bars and valid_mask_list[cand_i]:
-                diff = abs(int(bar_ts_ns[cand_i]) - target_ns)
+                diff = abs(int(bar_ords[cand_i]) - target_ord)
                 if best_diff is None or diff < best_diff:
                     best_diff = diff
                     best_i = cand_i
@@ -106,31 +116,31 @@ def snap_pattern_overlay_to_bars(pattern_overlay, df_index, times, valid_mask_li
         if len(pts) < 2:
             continue
         try:
-            t0_ns = pd.Timestamp(pts[0]["time"]).normalize().value
+            t0_ord = pd.Timestamp(pts[0]["time"]).date().toordinal()
             v0 = float(pts[0]["value"])
-            t1_ns = pd.Timestamp(pts[-1]["time"]).normalize().value
+            t1_ord = pd.Timestamp(pts[-1]["time"]).date().toordinal()
             v1 = float(pts[-1]["value"])
         except Exception:
             continue
 
         if not (math.isfinite(v0) and math.isfinite(v1)) or v0 <= 0 or v1 <= 0:
             continue
-        if t1_ns < t0_ns:
-            t0_ns, t1_ns = t1_ns, t0_ns
+        if t1_ord < t0_ord:
+            t0_ord, t1_ord = t1_ord, t0_ord
             v0, v1 = v1, v0
 
         # Skip lines entirely outside the visible chart buffer
-        if t1_ns < first_ns or t0_ns > last_ns:
+        if t1_ord < first_ord or t0_ord > last_ord:
             continue
 
         # Linearly interpolate left edge if pattern started before visible buffer
-        if t0_ns < first_ns and t1_ns > t0_ns:
-            frac = (first_ns - t0_ns) / float(t1_ns - t0_ns)
+        if t0_ord < first_ord and t1_ord > t0_ord:
+            frac = (first_ord - t0_ord) / float(t1_ord - t0_ord)
             v0 = v0 + frac * (v1 - v0)
-            t0_ns = first_ns
+            t0_ord = first_ord
 
-        idx0, _ = _closest_valid_idx(t0_ns)
-        idx1, _ = _closest_valid_idx(t1_ns)
+        idx0, _ = _closest_valid_idx(t0_ord)
+        idx1, _ = _closest_valid_idx(t1_ord)
         if idx0 is None or idx1 is None:
             continue
 
@@ -144,28 +154,37 @@ def snap_pattern_overlay_to_bars(pattern_overlay, df_index, times, valid_mask_li
             idx0, idx1 = idx1, idx0
             v0, v1 = v1, v0
 
+        # Interpolate across every valid bar between idx0 and idx1
+        span = max(1, idx1 - idx0)
+        line_pts = []
+        for bi in range(idx0, idx1 + 1):
+            if not valid_mask_list[bi]:
+                continue
+            frac_b = (bi - idx0) / float(span)
+            val_b = v0 + frac_b * (v1 - v0)
+            line_pts.append({"time": times[bi], "value": round(val_b, 4)})
+
+        if len(line_pts) < 2:
+            continue
+
         snapped_lines.append({
-            "data": [
-                {"time": times[idx0], "value": round(v0, 4)},
-                {"time": times[idx1], "value": round(v1, 4)},
-            ],
-            "color": ln.get("color", "#F59E0B"),
+            "data": line_pts,
+            "color": ln.get("color", "#EA580C"),
             "lineStyle": int(ln.get("lineStyle", 2)),
-            "lineWidth": float(ln.get("lineWidth", 1.6)),
+            "lineWidth": max(2, int(round(float(ln.get("lineWidth", 2))))),
             "title": str(ln.get("title", "")),
         })
 
     # Snap & merge trigger markers on the same bar
     max_days = 7 if is_weekly else 3
-    max_ns = max_days * 86_400_000_000_000
     markers_by_time = {}
     for mk in (pattern_overlay.get("markers") or []):
         try:
-            mk_ns = pd.Timestamp(mk["time"]).normalize().value
+            mk_ord = pd.Timestamp(mk["time"]).date().toordinal()
         except Exception:
             continue
-        best_i, best_diff = _closest_valid_idx(mk_ns)
-        if best_i is None or best_diff is None or best_diff > max_ns:
+        best_i, best_diff = _closest_valid_idx(mk_ord)
+        if best_i is None or best_diff is None or best_diff > max_days:
             continue
         t_hit = times[best_i]
         txt = str(mk.get("text", "")).strip()
@@ -722,8 +741,8 @@ def render_mini_lightweight_chart(
               for (const pl of P.patternLines) {{
                 if (!pl.data || pl.data.length < 2) continue;
                 const ps = chart.addSeries(LightweightCharts.LineSeries, {{
-                  color: pl.color || "#F59E0B",
-                  lineWidth: pl.lineWidth || 1.6,
+                  color: pl.color || "#EA580C",
+                  lineWidth: pl.lineWidth || 2,
                   lineStyle: pl.lineStyle !== undefined ? pl.lineStyle : 2,
                   priceLineVisible: false,
                   lastValueVisible: false,
@@ -1139,6 +1158,12 @@ def render_chart_grid_body(
             if not isinstance(pat_ov, dict):
                 pat_ov = None
             pat_label = str(row.get("Detected_Pattern", "") or "").strip()
+            if pat_ov is None and pat_label:
+                store_ov = st.session_state.get("pattern_overlays")
+                if isinstance(store_ov, dict):
+                    cand_ov = store_ov.get(off_sym) or store_ov.get(norm_s)
+                    if isinstance(cand_ov, dict):
+                        pat_ov = cand_ov
             if not pat_label and pat_ov:
                 pat_label = str(pat_ov.get("label", "") or "").strip()
 
