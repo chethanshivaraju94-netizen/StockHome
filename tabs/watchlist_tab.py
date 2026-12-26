@@ -647,20 +647,20 @@ def render_watchlist_tab():
             with col_b3:
                 wl_pat_asc_tri = st.checkbox("📐 Ascending Triangle", value=True, disabled=not wl_en_patterns, key=f"wl_pat_{wsc}")
             with col_b4:
-                wl_pat_desc_tri = st.checkbox("🔻 Descending Triangle", value=False, disabled=not wl_en_patterns, key=f"wl_pdt_{wsc}")
+                wl_pat_desc_tri = st.checkbox("🔻 Descending Triangle", value=True, disabled=not wl_en_patterns, key=f"wl_pdt_{wsc}")
             with col_b5:
                 wl_pat_sym_tri = st.checkbox("🔷 Symmetrical Triangle", value=True, disabled=not wl_en_patterns, key=f"wl_pst_{wsc}")
 
             st.caption("⚡ **Action Triggers (Daily Entry Timing — Upper 40% Close + Range < ATR14):**")
             col_t1, col_t2, col_t3, col_t4 = st.columns(4)
             with col_t1:
-                wl_pat_inside = st.checkbox("🎯 Inside Bar (NR14 + Vol Dry)", value=True, disabled=not wl_en_patterns, key=f"wl_pin_{wsc}")
+                wl_pat_inside = st.checkbox("🎯 Inside Bar (NR14 + Vol Dry)", value=False, disabled=not wl_en_patterns, key=f"wl_pin_{wsc}")
             with col_t2:
-                wl_pat_ema21 = st.checkbox("⚡ 21 EMA Shakeout", value=True, disabled=not wl_en_patterns, key=f"wl_p21_{wsc}")
+                wl_pat_ema21 = st.checkbox("⚡ 21 EMA Shakeout", value=False, disabled=not wl_en_patterns, key=f"wl_p21_{wsc}")
             with col_t3:
-                wl_pat_ema10 = st.checkbox("🔥 10 EMA Shakeout", value=True, disabled=not wl_en_patterns, key=f"wl_p10_{wsc}")
+                wl_pat_ema10 = st.checkbox("🔥 10 EMA Shakeout", value=False, disabled=not wl_en_patterns, key=f"wl_p10_{wsc}")
             with col_t4:
-                wl_pat_gap_rev = st.checkbox("🔄 Gap Down Reversal", value=True, disabled=not wl_en_patterns, key=f"wl_pgr_{wsc}")
+                wl_pat_gap_rev = st.checkbox("🔄 Gap Down Reversal", value=False, disabled=not wl_en_patterns, key=f"wl_pgr_{wsc}")
 
         wl_pat_config = {
             "flat": wl_pat_flat,
