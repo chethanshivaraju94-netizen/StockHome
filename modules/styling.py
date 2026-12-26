@@ -36,9 +36,13 @@ def get_left_aligned_column_config(col_list):
             cfg[col] = st.column_config.NumberColumn(
                 col, alignment="left", format="%+.1f%%", width=85
             )
+        elif str(col).startswith("% of stocks with RS ≥") or col == "High RS %":
+            cfg[col] = st.column_config.NumberColumn(
+                col, alignment="left", format="%.1f%%", width=180
+            )
         elif col in [
-            "Near 52WH %", "High RS %", "> 21E %", "> 20S %",
-            "> 50S %", "> 200S %", "Contribution %",
+            "Near 52WH %", "> 21E %", "> 20S %",
+            "> 50S %", "> 200S %", "Contribution %", "Passing %",
         ]:
             cfg[col] = st.column_config.NumberColumn(
                 col, alignment="left", format="%.1f%%", width=105
