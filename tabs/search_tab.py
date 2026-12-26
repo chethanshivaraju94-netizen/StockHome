@@ -12,6 +12,7 @@ from modules.data import (
     get_nse_rs_rating_map,
     get_nse_circuit_bands,
     resolve_official_nse_symbol,
+    apply_sector_industry_mapping,
     build_screener_url,
     fetch_stock_chart_data,
     fetch_stock_company_and_fundamentals,
@@ -28,7 +29,7 @@ from modules.styling import (
     get_circuit_badge_series,
     render_fundamentals_html_table,
 )
-from modules.chart_grid import render_chart_grid_view
+from modules.chart_grid import render_chart_grid_body, prefetch_table_top_charts
 from modules.ai_analyst import (
     show_fundamental_modal,
     run_gemini_fundamental_analysis,
@@ -925,86 +926,196 @@ def _show_chart_settings_dialog():
 
 
 @_fragment
-def _render_peer_table_fragment(
-    df_p,
-    official_sym,
-    peer_level,
-    vol_period_days,
-    leader_txt,
-    med_rs,
-    above_50,
-    pct_above_50,
-    wl_names,
-):
-    """Isolated @st.fragment for Peer Group Table interactions without re-rendering the main chart."""
-    gh_l, gh_r = st.columns([3.4, 1.35])
-    with gh_r:
-        peer_click_mode = st.radio(
-            "Click Mode:",
-            options=["🖱️ 1-Click Open", "☑️ Multi-Select"],
+def _render_peer_group_fragment(official_sym, vol_period_days, wl_names):
+    """
+    Isolated @st.fragment for Peer Scope (Basic Industry / Industry / Sector),
+    Table View <-> Chart View toggle, row selection, Watchlist bulk-add, and Chart View pagination
+    without re-rendering the main Lightweight Chart or fundamentals tables above.
+    """
+    peer_level = st.session_state.get("research_peer_level", "Basic Industry")
+    peer_df, _, group_name, total_peers = fetch_peer_group_table(
+        official_sym, peer_level=peer_level, vol_period_days=vol_period_days
+    )
+
+    ph1, ph2, ph3 = st.columns([2.2, 1.35, 1.25])
+    with ph1:
+        st.markdown(f"#### 🏆 Peer Group — **{group_name}** ({total_peers} Stocks)")
+    with ph2:
+        st.radio(
+            "Peer Scope:",
+            options=["Basic Industry", "Industry", "Sector"],
             horizontal=True,
-            key="research_peer_click_mode",
+            key="research_peer_level",
             label_visibility="collapsed",
         )
-    with gh_l:
+    with ph3:
+        peer_view_mode = st.radio(
+            "Display Mode:",
+            options=["📋 Table View", "📈 Chart View"],
+            horizontal=True,
+            key="research_peer_view_mode",
+            label_visibility="collapsed",
+        )
+
+    if peer_df is None or peer_df.empty:
+        st.info("No peer group data found for this classification.")
+        return
+
+    valid_rs = peer_df["RS Rating"].dropna()
+    med_rs = int(valid_rs.median()) if not valid_rs.empty else "N/A"
+    above_50 = int((peer_df["Close"] > peer_df["SMA50"]).sum()) if "SMA50" in peer_df.columns else 0
+    pct_above_50 = round((above_50 / max(len(peer_df), 1)) * 100.0, 1)
+
+    df_rs_ranked = peer_df.assign(
+        _rs_s=pd.to_numeric(peer_df["RS Rating"], errors="coerce").fillna(-1),
+        _mc_s=peer_df["Market Cap (₹ Cr)"].fillna(-1),
+    ).sort_values(by=["_rs_s", "_mc_s"], ascending=[False, False])
+    leader_row = df_rs_ranked.iloc[0] if not df_rs_ranked.empty else None
+    leader_rs = int(leader_row["RS Rating"]) if (leader_row is not None and pd.notna(leader_row["RS Rating"])) else "N/A"
+    leader_txt = f"{leader_row['name']} (RS {leader_rs})" if leader_row is not None else "N/A"
+
+    df_p = peer_df.copy()
+    if "_norm_name" not in df_p.columns:
+        df_p["_norm_name"] = df_p["name"].apply(normalize_ticker_key)
+
+    wl_dot_map = {}
+    for wl_name, sym_list in st.session_state.watchlists.items():
+        wl_lower = wl_name.lower()
+        dot = (
+            "🔵" if "breakout" in wl_lower else
+            "🟡" if "weekly" in wl_lower else
+            "🟢" if "focus" in wl_lower else
+            "🟠" if "bulk" in wl_lower else
+            "🔴" if "sold" in wl_lower else "🟣"
+        )
+        for s in sym_list:
+            bare_s = normalize_ticker_key(s)
+            if dot not in wl_dot_map.get(bare_s, ""):
+                wl_dot_map[bare_s] = wl_dot_map.get(bare_s, "") + dot
+
+    nse_bands_map = get_nse_circuit_bands()
+    is_circuit = get_circuit_badge_series(df_p, nse_bands_map)
+    df_p["_is_circuit"] = is_circuit
+
+    def _fmt_verdict(v_str):
+        if v_str == "PASS 🟢": return "🟢 PASS"
+        if v_str == "WATCHLIST 🟡": return "🟡 WATCHLIST"
+        if v_str == "FAIL 🔴": return "🔴 FAIL"
+        return v_str
+
+    fund_badge_map = {
+        normalize_ticker_key(k): f"{_fmt_verdict(v.get('verdict', ''))} ({v.get('date', '')})"
+        for k, v in st.session_state.fundamental_reports.items()
+    }
+    df_p["Fundamental"] = df_p["_norm_name"].map(fund_badge_map).fillna("⚪ Not Analyzed")
+
+    df_p["name"] = [
+        f"{'⭐ ' if is_t else ''}{nm}{' 🚨' if circ else ''}{(' ' + wl_dot_map[nn]) if nn in wl_dot_map else ''}".strip()
+        for is_t, nm, nn, circ in zip(
+            df_p["_is_target"].tolist(),
+            df_p["name"].tolist(),
+            df_p["_norm_name"].tolist(),
+            is_circuit.tolist(),
+        )
+    ]
+
+    if peer_view_mode == "📈 Chart View":
         st.caption(
             f"📊 **Group Health:** #1 RS Leader: **{leader_txt}** &nbsp;|&nbsp; "
             f"Median RS: **{med_rs}** &nbsp;|&nbsp; "
-            f"Peers > 50 SMA: **{above_50}/{len(df_p)} ({pct_above_50}%)** &nbsp;|&nbsp; "
-            f"{'🖱️ Click any row to open it above.' if peer_click_mode.startswith('🖱️') else '☑️ Check rows to bulk-add to Watchlist or copy to TV.'}"
+            f"Peers > 50 SMA: **{above_50}/{len(peer_df)} ({pct_above_50}%)** &nbsp;|&nbsp; "
+            f"Sorted by RS Rating (searched stock first)."
+        )
+        render_chart_grid_body(
+            df_p,
+            key_prefix=f"peer_{normalize_ticker_key(official_sym)}_{normalize_ticker_key(peer_level)}",
+            symbol_col="TV_Symbol",
+            fallback_symbol_col="name",
+            rs_col="RS Rating",
+            chg_col="Change %",
+            close_col="Close",
+            subtitle_col="Basic Industry",
+            default_per_page=8,
+            default_cols=2,
+            show_watchlist_add=True,
+        )
+    else:
+        # Silently pre-warm Page 1 peer stocks + RS benchmark while viewing Peer Table
+        prefetch_table_top_charts(
+            df_p,
+            symbol_col="TV_Symbol",
+            fallback_symbol_col="name",
+            default_per_page=8,
         )
 
-    vol_display_label = f"{vol_period_days}D Close×AvgVol (₹ Cr)"
-    peer_cols = [
-        "TV_Symbol", "name", "RS Rating", "Fundamental",
-        "Close", "Change %", "ADR %", "EPS Q YoY %", "Sales Q YoY %",
-        "Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M",
-        vol_display_label, "Rel Vol", "Market Cap (₹ Cr)", "IPO Date",
-        "Sector", "Industry", "Basic Industry", "TV_Link", "Screener_Link",
-    ]
-    peer_cols = [c for c in peer_cols if c in df_p.columns]
+        gh_l, gh_r = st.columns([3.4, 1.35])
+        with gh_r:
+            peer_click_mode = st.radio(
+                "Click Mode:",
+                options=["🖱️ 1-Click Open", "☑️ Multi-Select"],
+                horizontal=True,
+                key="research_peer_click_mode",
+                label_visibility="collapsed",
+            )
+        with gh_l:
+            st.caption(
+                f"📊 **Group Health:** #1 RS Leader: **{leader_txt}** &nbsp;|&nbsp; "
+                f"Median RS: **{med_rs}** &nbsp;|&nbsp; "
+                f"Peers > 50 SMA: **{above_50}/{len(df_p)} ({pct_above_50}%)** &nbsp;|&nbsp; "
+                f"{'🖱️ Click any row to open it above.' if peer_click_mode.startswith('🖱️') else '☑️ Check rows to bulk-add to Watchlist or copy to TV.'}"
+            )
 
-    is_one_click = peer_click_mode.startswith("🖱️")
-    sel_mode = "single-row" if is_one_click else "multi-row"
+        vol_display_label = f"{vol_period_days}D Close×AvgVol (₹ Cr)"
+        peer_cols = [
+            "TV_Symbol", "name", "RS Rating", "Fundamental",
+            "Close", "Change %", "ADR %", "EPS Q YoY %", "Sales Q YoY %",
+            "Perf % 1W", "Perf % 1M", "Perf % 3M", "Perf % 6M",
+            vol_display_label, "Rel Vol", "Market Cap (₹ Cr)", "IPO Date",
+            "Sector", "Industry", "Basic Industry", "TV_Link", "Screener_Link",
+        ]
+        peer_cols = [c for c in peer_cols if c in df_p.columns]
 
-    peer_event = st.dataframe(
-        df_p[peer_cols],
-        use_container_width=True,
-        hide_index=True,
-        height=430,
-        on_select="rerun",
-        selection_mode=sel_mode,
-        column_config=get_left_aligned_column_config(peer_cols),
-        key=f"research_peer_tbl_{official_sym}_{peer_level}_{sel_mode}",
-    )
+        is_one_click = peer_click_mode.startswith("🖱️")
+        sel_mode = "single-row" if is_one_click else "multi-row"
 
-    sel_peers = parse_table_selection_multi(peer_event, df_p, "TV_Symbol")
+        peer_event = st.dataframe(
+            df_p[peer_cols],
+            use_container_width=True,
+            hide_index=True,
+            height=430,
+            on_select="rerun",
+            selection_mode=sel_mode,
+            column_config=get_left_aligned_column_config(peer_cols),
+            key=f"research_peer_tbl_{official_sym}_{peer_level}_{sel_mode}",
+        )
 
-    if is_one_click and len(sel_peers) == 1:
-        clicked_sym = resolve_official_nse_symbol(sel_peers[0])
-        if normalize_ticker_key(clicked_sym) != normalize_ticker_key(official_sym):
-            st.session_state._pending_research_sym = clicked_sym
-            st.session_state._research_scroll_top = True
-            _rerun_app()
+        sel_peers = parse_table_selection_multi(peer_event, df_p, "TV_Symbol")
 
-    if not is_one_click:
-        pa1, pa2, pa3 = st.columns([1.6, 1.4, 2.2])
-        with pa1:
-            peer_wl_target = st.selectbox("Target Watchlist:", options=wl_names, key="peer_wl_target_sel", label_visibility="collapsed")
-        with pa2:
-            if st.button(f"➕ Add Selected ({len(sel_peers)})", type="primary", disabled=(len(sel_peers) == 0), use_container_width=True, key="peer_add_wl_btn"):
-                added = 0
-                for ps in sel_peers:
-                    if ps not in st.session_state.watchlists[peer_wl_target]:
-                        st.session_state.watchlists[peer_wl_target].append(ps)
-                        added += 1
-                save_watchlists(st.session_state.watchlists)
-                st.success(f"Added {added} peer(s) to **{peer_wl_target}**!")
-        with pa3:
-            if sel_peers:
-                st.code(", ".join(sel_peers), language="text")
-            else:
-                st.caption("☑️ Check one or more peer rows above to add to Watchlist or copy to TradingView.")
+        if is_one_click and len(sel_peers) == 1:
+            clicked_sym = resolve_official_nse_symbol(sel_peers[0])
+            if normalize_ticker_key(clicked_sym) != normalize_ticker_key(official_sym):
+                st.session_state._pending_research_sym = clicked_sym
+                st.session_state._research_scroll_top = True
+                _rerun_app()
+
+        if not is_one_click:
+            pa1, pa2, pa3 = st.columns([1.6, 1.4, 2.2])
+            with pa1:
+                peer_wl_target = st.selectbox("Target Watchlist:", options=wl_names, key="peer_wl_target_sel", label_visibility="collapsed")
+            with pa2:
+                if st.button(f"➕ Add Selected ({len(sel_peers)})", type="primary", disabled=(len(sel_peers) == 0), use_container_width=True, key="peer_add_wl_btn"):
+                    added = 0
+                    for ps in sel_peers:
+                        if ps not in st.session_state.watchlists[peer_wl_target]:
+                            st.session_state.watchlists[peer_wl_target].append(ps)
+                            added += 1
+                    save_watchlists(st.session_state.watchlists)
+                    st.success(f"Added {added} peer(s) to **{peer_wl_target}**!")
+            with pa3:
+                if sel_peers:
+                    st.code(", ".join(sel_peers), language="text")
+                else:
+                    st.caption("☑️ Check one or more peer rows above to add to Watchlist or copy to TradingView.")
 
 
 def render_search_tab():
@@ -1092,9 +1203,15 @@ def render_search_tab():
     vol_period_days = st.session_state.get("f_vol_period", 60)
     want_earnings = bool(cfg.get("scanner_markers", True))
 
-    peer_level = st.session_state.get("research_peer_level", "Basic Industry")
+    cls_row = apply_sector_industry_mapping(pd.DataFrame({"name": [official_sym]})).iloc[0]
+    target_class = {
+        "Macro": cls_row.get("Macro", "Unclassified"),
+        "Sector": cls_row.get("Sector", "Unclassified"),
+        "Industry": cls_row.get("Industry", "Unclassified"),
+        "Basic Industry": cls_row.get("Basic Industry", "Unclassified"),
+    }
 
-    with st.spinner(f"📡 Loading live chart, fundamentals & peer group for {official_sym}..."):
+    with st.spinner(f"📡 Loading live chart & fundamentals for {official_sym}..."):
         df_daily, df_bench_d, earnings_dates = fetch_stock_chart_data(
             official_sym,
             period=cfg.get("date_range", "1Y"),
@@ -1103,9 +1220,6 @@ def render_search_tab():
             include_earnings=want_earnings,
         )
         fund_data = fetch_stock_company_and_fundamentals(official_sym)
-        peer_df, target_class, group_name, total_peers = fetch_peer_group_table(
-            official_sym, peer_level=peer_level, vol_period_days=vol_period_days
-        )
 
     stock_rs = rs_map.get(official_sym) or rs_map.get(normalize_ticker_key(official_sym))
     telemetry = _compute_stage2_telemetry(df_daily, stock_rs)
@@ -1351,118 +1465,6 @@ def render_search_tab():
     st.markdown("---")
 
     # ==========================================
-    # 3. PEER GROUP (TABLE VIEW / CHART VIEW — SORTED BY FULL-NSE RS RATING)
+    # 3. PEER GROUP (ISOLATED @st.fragment — TABLE VIEW / CHART VIEW)
     # ==========================================
-    ph1, ph2, ph3 = st.columns([2.2, 1.35, 1.25])
-    with ph1:
-        st.markdown(f"#### 🏆 Peer Group — **{group_name}** ({total_peers} Stocks)")
-    with ph2:
-        st.radio(
-            "Peer Scope:",
-            options=["Basic Industry", "Industry", "Sector"],
-            horizontal=True,
-            key="research_peer_level",
-            label_visibility="collapsed",
-        )
-    with ph3:
-        peer_view_mode = st.radio(
-            "Display Mode:",
-            options=["📋 Table View", "📈 Chart View"],
-            horizontal=True,
-            key="research_peer_view_mode",
-            label_visibility="collapsed",
-        )
-
-    if peer_df is None or peer_df.empty:
-        st.info("No peer group data found for this classification.")
-    else:
-        valid_rs = peer_df["RS Rating"].dropna()
-        med_rs = int(valid_rs.median()) if not valid_rs.empty else "N/A"
-        above_50 = int((peer_df["Close"] > peer_df["SMA50"]).sum()) if "SMA50" in peer_df.columns else 0
-        pct_above_50 = round((above_50 / max(len(peer_df), 1)) * 100.0, 1)
-
-        df_rs_ranked = peer_df.assign(
-            _rs_s=pd.to_numeric(peer_df["RS Rating"], errors="coerce").fillna(-1),
-            _mc_s=peer_df["Market Cap (₹ Cr)"].fillna(-1),
-        ).sort_values(by=["_rs_s", "_mc_s"], ascending=[False, False])
-        leader_row = df_rs_ranked.iloc[0] if not df_rs_ranked.empty else None
-        leader_rs = int(leader_row["RS Rating"]) if (leader_row is not None and pd.notna(leader_row["RS Rating"])) else "N/A"
-        leader_txt = f"{leader_row['name']} (RS {leader_rs})" if leader_row is not None else "N/A"
-
-        df_p = peer_df.copy()
-        if "_norm_name" not in df_p.columns:
-            df_p["_norm_name"] = df_p["name"].apply(normalize_ticker_key)
-
-        wl_dot_map = {}
-        for wl_name, sym_list in st.session_state.watchlists.items():
-            wl_lower = wl_name.lower()
-            dot = (
-                "🔵" if "breakout" in wl_lower else
-                "🟡" if "weekly" in wl_lower else
-                "🟢" if "focus" in wl_lower else
-                "🟠" if "bulk" in wl_lower else
-                "🔴" if "sold" in wl_lower else "🟣"
-            )
-            for s in sym_list:
-                bare_s = normalize_ticker_key(s)
-                if dot not in wl_dot_map.get(bare_s, ""):
-                    wl_dot_map[bare_s] = wl_dot_map.get(bare_s, "") + dot
-
-        nse_bands_map = get_nse_circuit_bands()
-        is_circuit = get_circuit_badge_series(df_p, nse_bands_map)
-        df_p["_is_circuit"] = is_circuit
-
-        def _fmt_verdict(v_str):
-            if v_str == "PASS 🟢": return "🟢 PASS"
-            if v_str == "WATCHLIST 🟡": return "🟡 WATCHLIST"
-            if v_str == "FAIL 🔴": return "🔴 FAIL"
-            return v_str
-
-        fund_badge_map = {
-            normalize_ticker_key(k): f"{_fmt_verdict(v.get('verdict', ''))} ({v.get('date', '')})"
-            for k, v in st.session_state.fundamental_reports.items()
-        }
-        df_p["Fundamental"] = df_p["_norm_name"].map(fund_badge_map).fillna("⚪ Not Analyzed")
-
-        df_p["name"] = [
-            f"{'⭐ ' if is_t else ''}{nm}{' 🚨' if circ else ''}{(' ' + wl_dot_map[nn]) if nn in wl_dot_map else ''}".strip()
-            for is_t, nm, nn, circ in zip(
-                df_p["_is_target"].tolist(),
-                df_p["name"].tolist(),
-                df_p["_norm_name"].tolist(),
-                is_circuit.tolist(),
-            )
-        ]
-
-        if peer_view_mode == "📈 Chart View":
-            st.caption(
-                f"📊 **Group Health:** #1 RS Leader: **{leader_txt}** &nbsp;|&nbsp; "
-                f"Median RS: **{med_rs}** &nbsp;|&nbsp; "
-                f"Peers > 50 SMA: **{above_50}/{len(peer_df)} ({pct_above_50}%)** &nbsp;|&nbsp; "
-                f"Sorted by RS Rating (searched stock first)."
-            )
-            render_chart_grid_view(
-                df_p,
-                key_prefix=f"peer_{normalize_ticker_key(official_sym)}_{normalize_ticker_key(peer_level)}",
-                symbol_col="TV_Symbol",
-                fallback_symbol_col="name",
-                rs_col="RS Rating",
-                chg_col="Change %",
-                close_col="Close",
-                subtitle_col="Basic Industry",
-                default_per_page=8,
-                default_cols=2,
-                show_watchlist_add=True,
-            )
-        else:
-            _render_peer_table_fragment(
-                df_p,
-                official_sym,
-                peer_level,
-                vol_period_days,
-                leader_txt,
-                med_rs,
-                above_50,
-                pct_above_50,
-                wl_names,
-            )
+    _render_peer_group_fragment(official_sym, vol_period_days, wl_names)
