@@ -19,7 +19,18 @@ from modules.data import (
 )
 from modules.state import save_tradebook
 from modules.styling import get_left_aligned_column_config
-from modules.chart_grid import render_chart_grid_view
+from modules.chart_grid import render_chart_grid_body, prefetch_table_top_charts
+
+
+_fragment = getattr(st, "fragment", lambda fn: fn)
+
+
+def _rerun_app():
+    """Triggers a full-app rerun even when called from inside a @st.fragment."""
+    try:
+        st.rerun(scope="app")
+    except TypeError:
+        st.rerun()
 
 
 def format_currency_cal(val):
@@ -185,6 +196,538 @@ def send_tradebook_backup_email(df_export, tb_dict, starting_cap, nav, realized_
         return True, "Backup email delivered successfully!"
     except Exception as e:
         return False, str(e)
+
+
+@_fragment
+def _render_tradebook_workspace_fragment(
+    processed_trade_rows,
+    tb_data,
+    starting_cap,
+    total_portfolio_nav,
+    realized_pnl_total,
+    overall_wr,
+    df_mm_tb,
+    mm_date_map,
+    nifty_date_cache,
+):
+    """
+    Isolated @st.fragment for the Tradebook Action Bar, Position Filter, Table View / Chart View switch,
+    row selection, and Chart View pagination without re-running KPIs, Equity Curve, or Calendar.
+    """
+    df_all_export = pd.DataFrame(processed_trade_rows)
+    df_tb_display = df_all_export.copy()
+    tb_filter = st.session_state.get("tb_display_filter", "All Positions")
+
+    if not df_tb_display.empty:
+        if tb_filter == "Open Positions Only":
+            df_tb_display = df_tb_display[df_tb_display["Status"].str.contains("OPEN")].reset_index(drop=True)
+        elif tb_filter == "Closed Trades Only":
+            df_tb_display = df_tb_display[df_tb_display["Status"].str.contains("WIN|LOSS|SCRATCH|PARTIAL")].reset_index(drop=True)
+
+    selection_state = st.session_state.get("tb_manage_table", {"selection": {"rows": []}})
+    selected_rows = selection_state.get("selection", {}).get("rows", [])
+
+    selected_trade_id = None
+    if selected_rows and not df_tb_display.empty:
+        idx = selected_rows[0]
+        if idx < len(df_tb_display):
+            selected_trade_id = df_tb_display.iloc[idx]["trade_id"]
+
+    current_trade_ids_list = df_tb_display["trade_id"].tolist() if not df_tb_display.empty else []
+
+    # Smart Fallback Engine for splitting lots
+    def get_trade_property_with_fallback(trade_dict, prop_key):
+        val = trade_dict.get(prop_key, "")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+
+        if prop_key in ["entry_chart_url", "trade_notes"]:
+            t_ticker = trade_dict.get("ticker")
+            t_date = trade_dict.get("date_bought")
+            t_price = float(trade_dict.get("buy_price", 0.0))
+
+            for other_tr in st.session_state.tradebook["trades"]:
+                if other_tr.get("ticker") == t_ticker and other_tr.get("date_bought") == t_date:
+                    if abs(float(other_tr.get("buy_price", 0.0)) - t_price) < 0.01:
+                        other_val = other_tr.get(prop_key, "")
+                        if isinstance(other_val, str) and other_val.strip():
+                            return other_val.strip()
+        return ""
+
+    # --- DIALOG MODALS ---
+    @st.dialog("➕ Log New Position Entry", width="medium")
+    def show_buy_modal():
+        active_wl = st.session_state.get(
+            "active_watchlist_name",
+            list(st.session_state.watchlists.keys())[0],
+        )
+        wl_tickers = st.session_state.watchlists.get(active_wl, [])
+        st.caption(f"📍 Populating tickers strictly from active watchlist: **{active_wl}**")
+
+        sel_ticker = st.selectbox("Select Ticker from Active Watchlist:", options=wl_tickers, key="buy_modal_select_ticker")
+        custom_ticker = st.text_input("OR Type Custom Ticker (e.g. NSE:BEL):", placeholder="NSE:BEL", key="buy_modal_custom_ticker")
+        final_ticker = custom_ticker.strip().upper() if custom_ticker.strip() else sel_ticker
+
+        # Fetch stored catalyst to auto-prefill notes
+        clean_key = final_ticker.split(":")[-1].strip().upper() if final_ticker else ""
+        cached_catalyst = st.session_state.get("catalyst_reports", {}).get(clean_key, {}).get("report_md", "")
+        auto_prefill_notes = f"--- 🚀 AI Catalyst Report ---\n{cached_catalyst}\n----------------------------" if cached_catalyst else ""
+
+        with st.form("buy_trade_form", clear_on_submit=True):
+            b_date = st.date_input("Date Bought:", value=date.today())
+
+            b_shares = st.number_input("Shares Bought:", min_value=1, value=1, step=1)
+            b_price = st.number_input("Buy Price (₹):", min_value=0.0, value=0.0, step=1.0)
+            b_sl = st.number_input("Initial Stop Loss Price (₹):", min_value=0.0, value=0.0, step=1.0)
+
+            entry_chart_url = st.text_input("Entry Chart Image URL(s) (Optional):", placeholder="Paste TradingView image link(s)...")
+            trade_notes = st.text_area("Trade Notes & Thesis:", value=auto_prefill_notes, placeholder="Why are you taking this setup? What is the trigger?")
+
+            outlay = b_shares * b_price
+            risk_amount = b_shares * (b_price - b_sl)
+            st.caption(f"💡 Total Outlay: **₹{outlay:,.2f}** | Initial Risk (1R): **₹{risk_amount:,.2f}**")
+
+            if st.form_submit_button("💾 Save Position Entry", use_container_width=True):
+                if final_ticker and b_price > 0:
+                    date_s_str = b_date.strftime("%Y-%m-%d")
+                    nifty_close_buy = get_nifty500_price_fallback(
+                        date_s_str, df_mm_tb, mm_date_map=mm_date_map, local_cache=nifty_date_cache
+                    )
+
+                    new_trade = {
+                        "id": f"TRD_{int(time.time()*1000)}",
+                        "ticker": final_ticker,
+                        "status": "OPEN",
+                        "date_bought": date_s_str,
+                        "shares_bought": int(b_shares),
+                        "shares_sold": 0,
+                        "buy_price": float(b_price),
+                        "initial_sl": float(b_sl),
+                        "nifty500_buy_close": nifty_close_buy,
+                        "entry_chart_url": entry_chart_url,
+                        "trade_notes": trade_notes,
+                    }
+                    st.session_state.tradebook["trades"].append(new_trade)
+                    save_tradebook(st.session_state.tradebook)
+                    st.success(f"✅ Logged position for **{final_ticker}**!")
+                    _rerun_app()
+
+    @st.dialog("➖ Log Exit or Partial Sell", width="medium")
+    def show_sell_modal(preselected_t_id=None):
+        open_lots = [t for t in st.session_state.tradebook["trades"] if t.get("status") == "OPEN"]
+        if not open_lots:
+            st.info("No open trades currently in your Tradebook!")
+            return
+
+        lot_options = []
+        default_idx = 0
+        for i, t in enumerate(open_lots):
+            lbl = f"{t['ticker']} (Bought {t['date_bought']} | {t['shares_bought'] - t['shares_sold']} shs @ ₹{t['buy_price']})"
+            lot_options.append((lbl, t))
+            if t.get("id") == preselected_t_id:
+                default_idx = i
+
+        lot_labels = [opt[0] for opt in lot_options]
+        sel_label = st.selectbox("Select Active Position Lot to Sell:", options=lot_labels, index=default_idx)
+        sel_lot = next(opt[1] for opt in lot_options if opt[0] == sel_label)
+        max_sell = sel_lot["shares_bought"] - sel_lot["shares_sold"]
+
+        with st.form("sell_trade_form", clear_on_submit=True):
+            s_date = st.date_input("Date Sold:", value=date.today())
+            s_shares = st.number_input("Shares Sold:", min_value=1, max_value=max_sell, value=max_sell, step=1)
+            s_price = st.number_input("Sell Price (₹):", min_value=0.1, value=sel_lot["buy_price"], step=1.0)
+
+            exit_chart_url = st.text_input("Exit Chart Image URL(s) (Optional):", placeholder="Paste TradingView image link(s)...")
+            st.caption("📝 Original notes are preserved. Add new exit notes below:")
+            new_exit_notes = st.text_area("Exit Notes / Lessons (will be appended):", placeholder="What did you do well? What could be improved?")
+
+            if st.form_submit_button("💾 Execute Exit / Partial Sell", use_container_width=True):
+                date_s_str = s_date.strftime("%Y-%m-%d")
+                nifty_close_sell = get_nifty500_price_fallback(
+                    date_s_str, df_mm_tb, mm_date_map=mm_date_map, local_cache=nifty_date_cache
+                )
+
+                final_notes = sel_lot.get("trade_notes", "")
+                if new_exit_notes.strip():
+                    prefix = "\n\n--- Exit Notes ---\n" if final_notes.strip() else ""
+                    final_notes += prefix + new_exit_notes.strip()
+
+                if s_shares == max_sell:
+                    sel_lot["status"] = "CLOSED"
+                    sel_lot["shares_sold"] += s_shares
+                    sel_lot["sell_price"] = float(s_price)
+                    sel_lot["date_sold"] = date_s_str
+                    sel_lot["nifty500_sell_close"] = nifty_close_sell
+                    sel_lot["exit_chart_url"] = exit_chart_url
+                    sel_lot["trade_notes"] = final_notes
+                else:
+                    closed_split_lot = {
+                        "id": f"TRD_{int(time.time()*1000)}",
+                        "ticker": sel_lot["ticker"],
+                        "status": "CLOSED",
+                        "date_bought": sel_lot["date_bought"],
+                        "date_sold": date_s_str,
+                        "shares_bought": int(s_shares),
+                        "shares_sold": int(s_shares),
+                        "buy_price": sel_lot["buy_price"],
+                        "sell_price": float(s_price),
+                        "initial_sl": sel_lot["initial_sl"],
+                        "nifty500_buy_close": sel_lot.get(
+                            "nifty500_buy_close",
+                            get_nifty500_price_fallback(
+                                sel_lot["date_bought"], df_mm_tb, mm_date_map=mm_date_map, local_cache=nifty_date_cache
+                            ),
+                        ),
+                        "nifty500_sell_close": nifty_close_sell,
+                        "entry_chart_url": sel_lot.get("entry_chart_url", ""),
+                        "exit_chart_url": exit_chart_url,
+                        "trade_notes": final_notes,
+                    }
+                    sel_lot["shares_bought"] -= s_shares
+                    st.session_state.tradebook["trades"].append(closed_split_lot)
+
+                save_tradebook(st.session_state.tradebook)
+                st.success(f"✅ Executed exit for **{sel_lot['ticker']}**!")
+                _rerun_app()
+
+    @st.dialog("✏️ Edit or Delete Trade", width="medium")
+    def show_edit_modal(t_id):
+        idx = None
+        for i, tr in enumerate(st.session_state.tradebook["trades"]):
+            if tr.get("id") == t_id:
+                idx = i
+                break
+
+        if idx is None:
+            st.error("Trade not found.")
+            return
+
+        sel_tr = st.session_state.tradebook["trades"][idx]
+
+        st.markdown(f"**Editing Trade:** {sel_tr.get('ticker')} | **Bought:** {sel_tr.get('date_bought')}")
+        st.markdown("---")
+
+        with st.form("edit_trade_form"):
+            e_status = st.selectbox("Status", ["OPEN", "CLOSED"], index=0 if sel_tr.get("status") == "OPEN" else 1)
+            e_tick = st.text_input("Ticker", sel_tr.get("ticker", ""))
+            c1, c2 = st.columns(2)
+            with c1:
+                e_sh_b = st.number_input("Shares Bought", value=int(sel_tr.get("shares_bought", 0)))
+                e_bp = st.number_input("Buy Price", value=float(sel_tr.get("buy_price", 0.0)))
+                e_db = st.date_input("Date Bought", pd.to_datetime(sel_tr.get("date_bought", date.today())))
+                e_sl = st.number_input("Initial SL", value=float(sel_tr.get("initial_sl", 0.0)))
+            with c2:
+                e_sh_s = st.number_input("Shares Sold", value=int(sel_tr.get("shares_sold", 0)))
+                e_sp = st.number_input("Sell Price", value=float(sel_tr.get("sell_price", 0.0)))
+                e_ds_val = (pd.to_datetime(sel_tr.get("date_sold")) if sel_tr.get("date_sold") and sel_tr.get("date_sold") != "N/A" else date.today())
+                e_ds = st.date_input("Date Sold", e_ds_val)
+
+            with st.expander("🖼️ Chart URLs & Trade Notes", expanded=False):
+                e_entry_url = st.text_input("Entry Chart URL(s)", sel_tr.get("entry_chart_url", ""))
+                e_exit_url = st.text_input("Exit Chart URL(s)", sel_tr.get("exit_chart_url", ""))
+                e_notes = st.text_area("Trade Notes", sel_tr.get("trade_notes", ""))
+
+            col_upd, col_del = st.columns(2)
+            with col_upd:
+                submit_upd = st.form_submit_button("💾 Update Trade", use_container_width=True)
+            with col_del:
+                submit_del = st.form_submit_button("🗑️ Delete Trade", use_container_width=True)
+
+            if submit_upd:
+                sel_tr["status"] = e_status
+                sel_tr["ticker"] = e_tick
+                sel_tr["shares_bought"] = e_sh_b
+                sel_tr["buy_price"] = e_bp
+                sel_tr["date_bought"] = e_db.strftime("%Y-%m-%d")
+                sel_tr["initial_sl"] = e_sl
+                sel_tr["shares_sold"] = e_sh_s
+                sel_tr["sell_price"] = e_sp
+                sel_tr["date_sold"] = e_ds.strftime("%Y-%m-%d") if e_status == "CLOSED" else "N/A"
+                sel_tr["entry_chart_url"] = e_entry_url
+                sel_tr["exit_chart_url"] = e_exit_url
+                sel_tr["trade_notes"] = e_notes
+                save_tradebook(st.session_state.tradebook)
+                st.success("Trade updated successfully!")
+                _rerun_app()
+            if submit_del:
+                st.session_state.tradebook["trades"].pop(idx)
+                save_tradebook(st.session_state.tradebook)
+                st.success("Trade deleted successfully!")
+                _rerun_app()
+
+    @st.dialog("👁️ Review Trade Post-Mortem", width="large")
+    def show_review_modal(initial_t_id, valid_trade_ids):
+        def update_curr_id(new_id):
+            st.session_state["review_modal_current_id"] = new_id
+
+        if "review_modal_init_id" not in st.session_state or st.session_state["review_modal_init_id"] != initial_t_id:
+            st.session_state["review_modal_init_id"] = initial_t_id
+            st.session_state["review_modal_current_id"] = initial_t_id
+
+        curr_id = st.session_state["review_modal_current_id"]
+
+        if curr_id not in valid_trade_ids:
+            if initial_t_id in valid_trade_ids:
+                curr_id = initial_t_id
+                st.session_state["review_modal_current_id"] = initial_t_id
+            else:
+                st.error("Trade data not found in current view.")
+                return
+
+        curr_idx = valid_trade_ids.index(curr_id)
+
+        nav_col1, nav_col2, nav_col3 = st.columns([1, 2, 1])
+        with nav_col1:
+            st.button("⬅️ Previous Trade", disabled=(curr_idx == 0), on_click=update_curr_id, args=[valid_trade_ids[curr_idx - 1] if curr_idx > 0 else curr_id], use_container_width=True)
+        with nav_col2:
+            st.markdown(f"<div style='text-align: center; padding-top: 5px; color: #a0aec0;'><b>Reviewing Trade {curr_idx + 1} of {len(valid_trade_ids)}</b></div>", unsafe_allow_html=True)
+        with nav_col3:
+            st.button("Next Trade ➡️", disabled=(curr_idx == len(valid_trade_ids) - 1), on_click=update_curr_id, args=[valid_trade_ids[curr_idx + 1] if curr_idx < len(valid_trade_ids) - 1 else curr_id], use_container_width=True)
+
+        st.markdown("---")
+
+        sel_tr = next((tr for tr in st.session_state.tradebook["trades"] if tr.get("id") == curr_id), None)
+        p_row = next((r for r in processed_trade_rows if r["trade_id"] == curr_id), None)
+
+        st.markdown(f"### 🔍 {p_row['Ticker']} | {p_row['raw_status']}")
+
+        try:
+            d1 = pd.to_datetime(p_row["Date Bought"])
+            d2 = pd.to_datetime(p_row["Date Sold"] if p_row["Date Sold"] != "N/A" else date.today())
+            days_held = max(1, (d2 - d1).days)
+        except Exception:
+            days_held = 1
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Return %", f"{p_row['Abs Return %']:+.2f}%")
+        pnl_val = p_row["Gain / Loss (₹)"]
+        m2.metric("P&L (₹)", f"{'+' if pnl_val >= 0 else '-'}₹{abs(pnl_val):,.1f}")
+        m3.metric("R-Multiple", p_row["Realized R"] if p_row["raw_status"] == "CLOSED" else "OPEN")
+        m4.metric("Days Held", f"{days_held}d")
+
+        st.markdown("---")
+
+        safe_entry_url = get_trade_property_with_fallback(sel_tr, "entry_chart_url")
+        safe_trade_notes = get_trade_property_with_fallback(sel_tr, "trade_notes")
+        safe_exit_url = sel_tr.get("exit_chart_url", "")
+
+        tab1, tab2, tab3 = st.tabs(["🟢 Entry Charts", "🔴 Exit Charts", "📝 Trade Notes & Lessons"])
+
+        def render_multi_charts(url_string):
+            if not url_string:
+                st.info("No chart URLs provided.")
+                return
+
+            urls = [u.strip() for u in re.split(r"[,;\s\n]+", url_string) if u.strip().startswith("http")]
+            if not urls:
+                st.info("No valid URLs found. Make sure links start with http:// or https://")
+                return
+
+            for i, url in enumerate(urls):
+                st.markdown(
+                    f"""
+                    <div style="margin-bottom: 10px; border: 1px solid #475569; border-radius: 8px; overflow: hidden; background: #1e293b;">
+                        <img src="{url}" style="width: 100%; display: block;">
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+                st.markdown(f"**🔗 [Open Chart {i+1} in Browser]({url})**")
+                st.markdown("<br>", unsafe_allow_html=True)
+
+        with tab1:
+            render_multi_charts(safe_entry_url)
+
+        with tab2:
+            render_multi_charts(safe_exit_url)
+
+        with tab3:
+            notes = st.text_area("📝 Trade Notes & Lessons Learned:", value=safe_trade_notes, height=250, key=f"notes_area_{curr_id}")
+            if st.button("💾 Save Notes", key=f"save_btn_{curr_id}", use_container_width=True):
+                sel_tr["trade_notes"] = notes
+                save_tradebook(st.session_state.tradebook)
+                st.success("Notes saved successfully!")
+
+    @st.dialog("⚙️ Configure Account & Backups", width="small")
+    def show_config_modal():
+        with st.form("config_capital_form"):
+            cap = st.number_input("Starting Portfolio Capital (₹):", min_value=10000.0, value=starting_cap, step=25000.0)
+            if st.form_submit_button("💾 Save Config", use_container_width=True):
+                st.session_state.tradebook["config"]["starting_capital"] = float(cap)
+                save_tradebook(st.session_state.tradebook)
+                st.success("Config updated!")
+                _rerun_app()
+
+        st.markdown("---")
+        st.markdown("**🛡️ Cloud Database Backup**")
+        st.caption("Auto-dispatches every Friday after 15:30 IST to your email. Click below to force an immediate backup.")
+        if st.button("📧 Email Full Database Backup Now", use_container_width=True, type="secondary"):
+            with st.spinner("Dispatching encrypted database JSON & CSV attachments..."):
+                export_df = df_all_export if not df_all_export.empty else df_tb_display
+                ok, msg = send_tradebook_backup_email(export_df, tb_data, starting_cap, total_portfolio_nav, realized_pnl_total, overall_wr)
+                if ok:
+                    st.success("✅ Complete database backup sent to your email!")
+                else:
+                    st.error(f"❌ Backup email failed: {msg}")
+
+    # --- TOP ACTION BUTTONS ---
+    ctrl_col1, ctrl_col2, ctrl_col3, ctrl_col4, ctrl_col5, ctrl_col6 = st.columns([1.1, 1.1, 1.1, 1.1, 1.1, 2.2])
+    with ctrl_col1:
+        if st.button("➕ Log New Buy", type="primary", use_container_width=True): show_buy_modal()
+    with ctrl_col2:
+        if st.button("➖ Log Exit", type="secondary", use_container_width=True): show_sell_modal(selected_trade_id)
+    with ctrl_col3:
+        if st.button("✏️ Edit", type="secondary", use_container_width=True, disabled=(selected_trade_id is None)): show_edit_modal(selected_trade_id)
+    with ctrl_col4:
+        if st.button("👁️ Review", type="secondary", use_container_width=True, disabled=(selected_trade_id is None)):
+            show_review_modal(selected_trade_id, current_trade_ids_list)
+    with ctrl_col5:
+        if st.button("⚙️ Config", type="secondary", use_container_width=True): show_config_modal()
+    with ctrl_col6:
+        st.radio("Display Filter:", options=["All Positions", "Open Positions Only", "Closed Trades Only"], horizontal=True, key="tb_display_filter", label_visibility="collapsed")
+
+    if df_tb_display.empty:
+        if not processed_trade_rows:
+            st.info("Your Tradebook is empty! Click **'➕ Log New Buy'** above to record your first position.")
+        else:
+            st.info(f"No rows match **{tb_filter}**.")
+        return
+
+    if total_portfolio_nav > 0:
+        curr_val_num = pd.to_numeric(df_tb_display["Current Value (₹)"], errors="coerce").fillna(0.0)
+        df_tb_display["Allocation %"] = np.where(curr_val_num > 0, (curr_val_num / total_portfolio_nav) * 100.0, 0.0)
+    else:
+        df_tb_display["Allocation %"] = 0.0
+
+    float_cols_2dec = [
+        "Buy Price (₹)", "Initial SL (₹)", "Current / Sold Price (₹)",
+        "Gain / Loss (₹)", "Booked Value (₹)", "Realised Gains (₹)",
+        "Abs Return %", "Avg Ret %", "Total Ret (₹)", "Unrealised Value (₹)",
+        "Capital Invested (₹)", "Current Value (₹)", "Allocation %", "Portfolio Risk %",
+    ]
+    for fc in float_cols_2dec:
+        if fc in df_tb_display.columns:
+            df_tb_display[fc] = pd.to_numeric(df_tb_display[fc], errors="coerce").round(2)
+
+    seen_sigs = set()
+    sno_display_list = []
+    avg_ret_list = []
+    tot_ret_list = []
+    port_risk_list = []
+    for sig, sno_n, a_ret, t_ret, p_risk in zip(
+        df_tb_display["Signature"].tolist(),
+        df_tb_display["S.No._num"].tolist(),
+        df_tb_display["Avg Ret %"].tolist(),
+        df_tb_display["Total Ret (₹)"].tolist(),
+        df_tb_display["Portfolio Risk %"].tolist(),
+    ):
+        if sig not in seen_sigs:
+            seen_sigs.add(sig)
+            sno_display_list.append(str(sno_n))
+            avg_ret_list.append(a_ret)
+            tot_ret_list.append(t_ret)
+            port_risk_list.append(p_risk)
+        else:
+            sno_display_list.append("")
+            avg_ret_list.append(None)
+            tot_ret_list.append(None)
+            port_risk_list.append(None)
+
+    df_tb_display["S.No."] = sno_display_list
+    df_tb_display["Avg Ret %"] = avg_ret_list
+    df_tb_display["Total Ret (₹)"] = tot_ret_list
+    df_tb_display["Portfolio Risk %"] = port_risk_list
+
+    tb_table_columns = [
+        "S.No.", "Ticker", "Status", "Shares Bought", "Date Bought", "Buy Price (₹)",
+        "Initial SL (₹)", "Current / Sold Price (₹)", "Gain / Loss (₹)", "Realized R",
+        "Shares Sold", "Booked Value (₹)", "Realised Gains (₹)", "Shares Remaining",
+        "Abs Return %", "Unrealised Value (₹)", "Capital Invested (₹)",
+        "Current Value (₹)", "Allocation %", "Portfolio Risk %", "Avg Ret %", "Total Ret (₹)",
+    ]
+
+    # Tradebook Header + Table / Chart View Switch
+    tbh1, tbh2 = st.columns([2.8, 1.2])
+    with tbh1:
+        st.subheader(f"📋 Tradebook ({len(df_tb_display)} Rows)")
+    with tbh2:
+        st.write("")
+        tb_view_mode = st.radio(
+            "Tradebook Display Mode",
+            options=["📋 Table View", "📈 Chart View"],
+            horizontal=True,
+            key="tb_view_mode",
+            label_visibility="collapsed",
+        )
+
+    if tb_view_mode == "📈 Chart View":
+        # Collect closed/partial exit prices per setup so split exits also overlay cleanly
+        exit_prices_by_sig = {}
+        for sig_k, r_stat, sp_raw in zip(
+            df_tb_display["Signature"].tolist(),
+            df_tb_display["raw_status"].tolist(),
+            df_tb_display["Current / Sold Price (₹)"].tolist(),
+        ):
+            if r_stat == "CLOSED":
+                sp = pd.to_numeric(sp_raw, errors="coerce")
+                if pd.notna(sp) and sp > 0:
+                    exit_prices_by_sig.setdefault(sig_k, [])
+                    sp_r = round(float(sp), 2)
+                    if sp_r not in exit_prices_by_sig[sig_k]:
+                        exit_prices_by_sig[sig_k].append(sp_r)
+
+        df_tb_charts = df_tb_display.drop_duplicates(subset=["Signature"], keep="first").copy().reset_index(drop=True)
+        df_tb_charts["_exit_prices"] = [exit_prices_by_sig.get(s, []) for s in df_tb_charts["Signature"].tolist()]
+        df_tb_charts["_card_ret_pct"] = pd.to_numeric(df_tb_charts["Avg Ret %"], errors="coerce").fillna(
+            pd.to_numeric(df_tb_charts["Abs Return %"], errors="coerce")
+        )
+        df_tb_charts["_chart_subtitle"] = [
+            f"Bought {db}" if ds == "N/A" else f"{db} → {ds}"
+            for db, ds in zip(df_tb_charts["Date Bought"].tolist(), df_tb_charts["Date Sold"].tolist())
+        ]
+
+        st.caption(
+            f"📈 Showing **{len(df_tb_charts)}** unique setup(s) · "
+            "**Overlay Legend:** 🟢 Green dashed = **Buy Price** · 🔴 Red dashed = **Initial SL** · 🔵 Blue dotted = **Exit Price(s)**."
+        )
+
+        render_chart_grid_body(
+            df_tb_charts,
+            key_prefix=f"tb_{tb_filter.lower().replace(' ', '_')}",
+            symbol_col="Ticker",
+            fallback_symbol_col="Ticker",
+            rs_col="RS Rating",
+            chg_col="_card_ret_pct",
+            close_col="Current / Sold Price (₹)",
+            subtitle_col="_chart_subtitle",
+            price_lines_fn=_tb_chart_price_lines,
+            meta_badge_fn=_tb_chart_meta_badge,
+            default_per_page=8,
+            default_cols=2,
+            show_watchlist_add=False,
+        )
+    else:
+        # Silently pre-warm top unique setups + active RS benchmark while user inspects Table View
+        df_tb_prefetch = df_tb_display.drop_duplicates(subset=["Signature"], keep="first")
+        prefetch_table_top_charts(
+            df_tb_prefetch,
+            symbol_col="Ticker",
+            fallback_symbol_col="Ticker",
+            default_per_page=8,
+        )
+
+        st.caption("💡 Select a row to Edit, Delete, Log an Exit, or Review your charts.")
+
+        st.dataframe(
+            df_tb_display[tb_table_columns],
+            use_container_width=True,
+            hide_index=True,
+            height=400,
+            on_select="rerun",
+            selection_mode="single-row",
+            key="tb_manage_table",
+            column_config=get_left_aligned_column_config(tb_table_columns),
+        )
 
 
 def render_tradebook_tab():
@@ -482,29 +1025,6 @@ def render_tradebook_tab():
 
     st.markdown("---")
 
-    # ==========================================
-    # DATA PROCESSING & TABLE SELECTION LOGIC
-    # ==========================================
-    df_tb_display = pd.DataFrame(processed_trade_rows)
-    tb_filter = st.session_state.get("tb_display_filter", "All Positions")
-
-    if not df_tb_display.empty:
-        if tb_filter == "Open Positions Only":
-            df_tb_display = df_tb_display[df_tb_display["Status"].str.contains("OPEN")].reset_index(drop=True)
-        elif tb_filter == "Closed Trades Only":
-            df_tb_display = df_tb_display[df_tb_display["Status"].str.contains("WIN|LOSS|SCRATCH|PARTIAL")].reset_index(drop=True)
-
-    selection_state = st.session_state.get("tb_manage_table", {"selection": {"rows": []}})
-    selected_rows = selection_state.get("selection", {}).get("rows", [])
-
-    selected_trade_id = None
-    if selected_rows and not df_tb_display.empty:
-        idx = selected_rows[0]
-        if idx < len(df_tb_display):
-            selected_trade_id = df_tb_display.iloc[idx]["trade_id"]
-
-    current_trade_ids_list = df_tb_display["trade_id"].tolist() if not df_tb_display.empty else []
-
     # Calculate overall win rate for email summary
     closed_for_winrate = [t for t in processed_trade_rows if "WIN" in str(t.get("Status", "")) or "LOSS" in str(t.get("Status", ""))]
     total_closed_cnt = len(closed_for_winrate)
@@ -519,493 +1039,28 @@ def render_tradebook_tab():
     last_sent_week = tb_data.get("config", {}).get("last_backup_week", "")
 
     if ist_now.weekday() == 4 and (ist_now.hour > 15 or (ist_now.hour == 15 and ist_now.minute >= 30)):
-        if last_sent_week != current_iso_week and not df_tb_display.empty:
-            ok, _ = send_tradebook_backup_email(df_tb_display, tb_data, starting_cap, total_portfolio_nav, realized_pnl_total, overall_wr)
+        if last_sent_week != current_iso_week and processed_trade_rows:
+            df_backup_all = pd.DataFrame(processed_trade_rows)
+            ok, _ = send_tradebook_backup_email(df_backup_all, tb_data, starting_cap, total_portfolio_nav, realized_pnl_total, overall_wr)
             if ok:
                 st.session_state.tradebook["config"]["last_backup_week"] = current_iso_week
                 save_tradebook(st.session_state.tradebook)
                 st.toast("📧 Automatic Friday Tradebook Backup delivered to your email!", icon="🛡️")
 
-    # Smart Fallback Engine for splitting lots
-    def get_trade_property_with_fallback(trade_dict, prop_key):
-        val = trade_dict.get(prop_key, "")
-        if isinstance(val, str) and val.strip():
-            return val.strip()
+    # Isolated @st.fragment for Action Bar, Filter, Table View <-> Chart View switching
+    _render_tradebook_workspace_fragment(
+        processed_trade_rows,
+        tb_data,
+        starting_cap,
+        total_portfolio_nav,
+        realized_pnl_total,
+        overall_wr,
+        df_mm_tb,
+        mm_date_map,
+        nifty_date_cache,
+    )
 
-        if prop_key in ["entry_chart_url", "trade_notes"]:
-            t_ticker = trade_dict.get("ticker")
-            t_date = trade_dict.get("date_bought")
-            t_price = float(trade_dict.get("buy_price", 0.0))
-
-            for other_tr in st.session_state.tradebook["trades"]:
-                if other_tr.get("ticker") == t_ticker and other_tr.get("date_bought") == t_date:
-                    if abs(float(other_tr.get("buy_price", 0.0)) - t_price) < 0.01:
-                        other_val = other_tr.get(prop_key, "")
-                        if isinstance(other_val, str) and other_val.strip():
-                            return other_val.strip()
-        return ""
-
-    # --- DIALOG MODALS ---
-    @st.dialog("➕ Log New Position Entry", width="medium")
-    def show_buy_modal():
-        active_wl = st.session_state.get(
-            "active_watchlist_name",
-            list(st.session_state.watchlists.keys())[0],
-        )
-        wl_tickers = st.session_state.watchlists.get(active_wl, [])
-        st.caption(f"📍 Populating tickers strictly from active watchlist: **{active_wl}**")
-
-        sel_ticker = st.selectbox("Select Ticker from Active Watchlist:", options=wl_tickers, key="buy_modal_select_ticker")
-        custom_ticker = st.text_input("OR Type Custom Ticker (e.g. NSE:BEL):", placeholder="NSE:BEL", key="buy_modal_custom_ticker")
-        final_ticker = custom_ticker.strip().upper() if custom_ticker.strip() else sel_ticker
-
-        # Fetch stored catalyst to auto-prefill notes
-        clean_key = final_ticker.split(":")[-1].strip().upper() if final_ticker else ""
-        cached_catalyst = st.session_state.get("catalyst_reports", {}).get(clean_key, {}).get("report_md", "")
-        auto_prefill_notes = f"--- 🚀 AI Catalyst Report ---\n{cached_catalyst}\n----------------------------" if cached_catalyst else ""
-
-        with st.form("buy_trade_form", clear_on_submit=True):
-            b_date = st.date_input("Date Bought:", value=date.today())
-
-            b_shares = st.number_input("Shares Bought:", min_value=1, value=1, step=1)
-            b_price = st.number_input("Buy Price (₹):", min_value=0.0, value=0.0, step=1.0)
-            b_sl = st.number_input("Initial Stop Loss Price (₹):", min_value=0.0, value=0.0, step=1.0)
-
-            entry_chart_url = st.text_input("Entry Chart Image URL(s) (Optional):", placeholder="Paste TradingView image link(s)...")
-            trade_notes = st.text_area("Trade Notes & Thesis:", value=auto_prefill_notes, placeholder="Why are you taking this setup? What is the trigger?")
-
-            outlay = b_shares * b_price
-            risk_amount = b_shares * (b_price - b_sl)
-            st.caption(f"💡 Total Outlay: **₹{outlay:,.2f}** | Initial Risk (1R): **₹{risk_amount:,.2f}**")
-
-            if st.form_submit_button("💾 Save Position Entry", use_container_width=True):
-                if final_ticker and b_price > 0:
-                    date_s_str = b_date.strftime("%Y-%m-%d")
-                    nifty_close_buy = get_nifty500_price_fallback(
-                        date_s_str, df_mm_tb, mm_date_map=mm_date_map, local_cache=nifty_date_cache
-                    )
-
-                    new_trade = {
-                        "id": f"TRD_{int(time.time()*1000)}",
-                        "ticker": final_ticker,
-                        "status": "OPEN",
-                        "date_bought": date_s_str,
-                        "shares_bought": int(b_shares),
-                        "shares_sold": 0,
-                        "buy_price": float(b_price),
-                        "initial_sl": float(b_sl),
-                        "nifty500_buy_close": nifty_close_buy,
-                        "entry_chart_url": entry_chart_url,
-                        "trade_notes": trade_notes,
-                    }
-                    st.session_state.tradebook["trades"].append(new_trade)
-                    save_tradebook(st.session_state.tradebook)
-                    st.success(f"✅ Logged position for **{final_ticker}**!")
-                    st.rerun()
-
-    @st.dialog("➖ Log Exit or Partial Sell", width="medium")
-    def show_sell_modal(preselected_t_id=None):
-        open_lots = [t for t in st.session_state.tradebook["trades"] if t.get("status") == "OPEN"]
-        if not open_lots:
-            st.info("No open trades currently in your Tradebook!")
-            return
-
-        lot_options = []
-        default_idx = 0
-        for i, t in enumerate(open_lots):
-            lbl = f"{t['ticker']} (Bought {t['date_bought']} | {t['shares_bought'] - t['shares_sold']} shs @ ₹{t['buy_price']})"
-            lot_options.append((lbl, t))
-            if t.get("id") == preselected_t_id:
-                default_idx = i
-
-        lot_labels = [opt[0] for opt in lot_options]
-        sel_label = st.selectbox("Select Active Position Lot to Sell:", options=lot_labels, index=default_idx)
-        sel_lot = next(opt[1] for opt in lot_options if opt[0] == sel_label)
-        max_sell = sel_lot["shares_bought"] - sel_lot["shares_sold"]
-
-        with st.form("sell_trade_form", clear_on_submit=True):
-            s_date = st.date_input("Date Sold:", value=date.today())
-            s_shares = st.number_input("Shares Sold:", min_value=1, max_value=max_sell, value=max_sell, step=1)
-            s_price = st.number_input("Sell Price (₹):", min_value=0.1, value=sel_lot["buy_price"], step=1.0)
-
-            exit_chart_url = st.text_input("Exit Chart Image URL(s) (Optional):", placeholder="Paste TradingView image link(s)...")
-            st.caption("📝 Original notes are preserved. Add new exit notes below:")
-            new_exit_notes = st.text_area("Exit Notes / Lessons (will be appended):", placeholder="What did you do well? What could be improved?")
-
-            if st.form_submit_button("💾 Execute Exit / Partial Sell", use_container_width=True):
-                date_s_str = s_date.strftime("%Y-%m-%d")
-                nifty_close_sell = get_nifty500_price_fallback(
-                    date_s_str, df_mm_tb, mm_date_map=mm_date_map, local_cache=nifty_date_cache
-                )
-
-                final_notes = sel_lot.get("trade_notes", "")
-                if new_exit_notes.strip():
-                    prefix = "\n\n--- Exit Notes ---\n" if final_notes.strip() else ""
-                    final_notes += prefix + new_exit_notes.strip()
-
-                if s_shares == max_sell:
-                    sel_lot["status"] = "CLOSED"
-                    sel_lot["shares_sold"] += s_shares
-                    sel_lot["sell_price"] = float(s_price)
-                    sel_lot["date_sold"] = date_s_str
-                    sel_lot["nifty500_sell_close"] = nifty_close_sell
-                    sel_lot["exit_chart_url"] = exit_chart_url
-                    sel_lot["trade_notes"] = final_notes
-                else:
-                    closed_split_lot = {
-                        "id": f"TRD_{int(time.time()*1000)}",
-                        "ticker": sel_lot["ticker"],
-                        "status": "CLOSED",
-                        "date_bought": sel_lot["date_bought"],
-                        "date_sold": date_s_str,
-                        "shares_bought": int(s_shares),
-                        "shares_sold": int(s_shares),
-                        "buy_price": sel_lot["buy_price"],
-                        "sell_price": float(s_price),
-                        "initial_sl": sel_lot["initial_sl"],
-                        "nifty500_buy_close": sel_lot.get(
-                            "nifty500_buy_close",
-                            get_nifty500_price_fallback(
-                                sel_lot["date_bought"], df_mm_tb, mm_date_map=mm_date_map, local_cache=nifty_date_cache
-                            ),
-                        ),
-                        "nifty500_sell_close": nifty_close_sell,
-                        "entry_chart_url": sel_lot.get("entry_chart_url", ""),
-                        "exit_chart_url": exit_chart_url,
-                        "trade_notes": final_notes,
-                    }
-                    sel_lot["shares_bought"] -= s_shares
-                    st.session_state.tradebook["trades"].append(closed_split_lot)
-
-                save_tradebook(st.session_state.tradebook)
-                st.success(f"✅ Executed exit for **{sel_lot['ticker']}**!")
-                st.rerun()
-
-    @st.dialog("✏️ Edit or Delete Trade", width="medium")
-    def show_edit_modal(t_id):
-        idx = None
-        for i, tr in enumerate(st.session_state.tradebook["trades"]):
-            if tr.get("id") == t_id:
-                idx = i
-                break
-
-        if idx is None:
-            st.error("Trade not found.")
-            return
-
-        sel_tr = st.session_state.tradebook["trades"][idx]
-
-        st.markdown(f"**Editing Trade:** {sel_tr.get('ticker')} | **Bought:** {sel_tr.get('date_bought')}")
-        st.markdown("---")
-
-        with st.form("edit_trade_form"):
-            e_status = st.selectbox("Status", ["OPEN", "CLOSED"], index=0 if sel_tr.get("status") == "OPEN" else 1)
-            e_tick = st.text_input("Ticker", sel_tr.get("ticker", ""))
-            c1, c2 = st.columns(2)
-            with c1:
-                e_sh_b = st.number_input("Shares Bought", value=int(sel_tr.get("shares_bought", 0)))
-                e_bp = st.number_input("Buy Price", value=float(sel_tr.get("buy_price", 0.0)))
-                e_db = st.date_input("Date Bought", pd.to_datetime(sel_tr.get("date_bought", date.today())))
-                e_sl = st.number_input("Initial SL", value=float(sel_tr.get("initial_sl", 0.0)))
-            with c2:
-                e_sh_s = st.number_input("Shares Sold", value=int(sel_tr.get("shares_sold", 0)))
-                e_sp = st.number_input("Sell Price", value=float(sel_tr.get("sell_price", 0.0)))
-                e_ds_val = (pd.to_datetime(sel_tr.get("date_sold")) if sel_tr.get("date_sold") and sel_tr.get("date_sold") != "N/A" else date.today())
-                e_ds = st.date_input("Date Sold", e_ds_val)
-
-            with st.expander("🖼️ Chart URLs & Trade Notes", expanded=False):
-                e_entry_url = st.text_input("Entry Chart URL(s)", sel_tr.get("entry_chart_url", ""))
-                e_exit_url = st.text_input("Exit Chart URL(s)", sel_tr.get("exit_chart_url", ""))
-                e_notes = st.text_area("Trade Notes", sel_tr.get("trade_notes", ""))
-
-            col_upd, col_del = st.columns(2)
-            with col_upd:
-                submit_upd = st.form_submit_button("💾 Update Trade", use_container_width=True)
-            with col_del:
-                submit_del = st.form_submit_button("🗑️ Delete Trade", use_container_width=True)
-
-            if submit_upd:
-                sel_tr["status"] = e_status
-                sel_tr["ticker"] = e_tick
-                sel_tr["shares_bought"] = e_sh_b
-                sel_tr["buy_price"] = e_bp
-                sel_tr["date_bought"] = e_db.strftime("%Y-%m-%d")
-                sel_tr["initial_sl"] = e_sl
-                sel_tr["shares_sold"] = e_sh_s
-                sel_tr["sell_price"] = e_sp
-                sel_tr["date_sold"] = e_ds.strftime("%Y-%m-%d") if e_status == "CLOSED" else "N/A"
-                sel_tr["entry_chart_url"] = e_entry_url
-                sel_tr["exit_chart_url"] = e_exit_url
-                sel_tr["trade_notes"] = e_notes
-                save_tradebook(st.session_state.tradebook)
-                st.success("Trade updated successfully!")
-                st.rerun()
-            if submit_del:
-                st.session_state.tradebook["trades"].pop(idx)
-                save_tradebook(st.session_state.tradebook)
-                st.success("Trade deleted successfully!")
-                st.rerun()
-
-    @st.dialog("👁️ Review Trade Post-Mortem", width="large")
-    def show_review_modal(initial_t_id, valid_trade_ids):
-        def update_curr_id(new_id):
-            st.session_state["review_modal_current_id"] = new_id
-
-        if "review_modal_init_id" not in st.session_state or st.session_state["review_modal_init_id"] != initial_t_id:
-            st.session_state["review_modal_init_id"] = initial_t_id
-            st.session_state["review_modal_current_id"] = initial_t_id
-
-        curr_id = st.session_state["review_modal_current_id"]
-
-        if curr_id not in valid_trade_ids:
-            if initial_t_id in valid_trade_ids:
-                curr_id = initial_t_id
-                st.session_state["review_modal_current_id"] = initial_t_id
-            else:
-                st.error("Trade data not found in current view.")
-                return
-
-        curr_idx = valid_trade_ids.index(curr_id)
-
-        nav_col1, nav_col2, nav_col3 = st.columns([1, 2, 1])
-        with nav_col1:
-            st.button("⬅️ Previous Trade", disabled=(curr_idx == 0), on_click=update_curr_id, args=[valid_trade_ids[curr_idx - 1] if curr_idx > 0 else curr_id], use_container_width=True)
-        with nav_col2:
-            st.markdown(f"<div style='text-align: center; padding-top: 5px; color: #a0aec0;'><b>Reviewing Trade {curr_idx + 1} of {len(valid_trade_ids)}</b></div>", unsafe_allow_html=True)
-        with nav_col3:
-            st.button("Next Trade ➡️", disabled=(curr_idx == len(valid_trade_ids) - 1), on_click=update_curr_id, args=[valid_trade_ids[curr_idx + 1] if curr_idx < len(valid_trade_ids) - 1 else curr_id], use_container_width=True)
-
-        st.markdown("---")
-
-        sel_tr = next((tr for tr in st.session_state.tradebook["trades"] if tr.get("id") == curr_id), None)
-        p_row = next((r for r in processed_trade_rows if r["trade_id"] == curr_id), None)
-
-        st.markdown(f"### 🔍 {p_row['Ticker']} | {p_row['raw_status']}")
-
-        try:
-            d1 = pd.to_datetime(p_row["Date Bought"])
-            d2 = pd.to_datetime(p_row["Date Sold"] if p_row["Date Sold"] != "N/A" else date.today())
-            days_held = max(1, (d2 - d1).days)
-        except Exception:
-            days_held = 1
-
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Return %", f"{p_row['Abs Return %']:+.2f}%")
-        pnl_val = p_row["Gain / Loss (₹)"]
-        m2.metric("P&L (₹)", f"{'+' if pnl_val >= 0 else '-'}₹{abs(pnl_val):,.1f}")
-        m3.metric("R-Multiple", p_row["Realized R"] if p_row["raw_status"] == "CLOSED" else "OPEN")
-        m4.metric("Days Held", f"{days_held}d")
-
-        st.markdown("---")
-
-        safe_entry_url = get_trade_property_with_fallback(sel_tr, "entry_chart_url")
-        safe_trade_notes = get_trade_property_with_fallback(sel_tr, "trade_notes")
-        safe_exit_url = sel_tr.get("exit_chart_url", "")
-
-        tab1, tab2, tab3 = st.tabs(["🟢 Entry Charts", "🔴 Exit Charts", "📝 Trade Notes & Lessons"])
-
-        def render_multi_charts(url_string):
-            if not url_string:
-                st.info("No chart URLs provided.")
-                return
-
-            urls = [u.strip() for u in re.split(r"[,;\s\n]+", url_string) if u.strip().startswith("http")]
-            if not urls:
-                st.info("No valid URLs found. Make sure links start with http:// or https://")
-                return
-
-            for i, url in enumerate(urls):
-                st.markdown(
-                    f"""
-                    <div style="margin-bottom: 10px; border: 1px solid #475569; border-radius: 8px; overflow: hidden; background: #1e293b;">
-                        <img src="{url}" style="width: 100%; display: block;">
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-                st.markdown(f"**🔗 [Open Chart {i+1} in Browser]({url})**")
-                st.markdown("<br>", unsafe_allow_html=True)
-
-        with tab1:
-            render_multi_charts(safe_entry_url)
-
-        with tab2:
-            render_multi_charts(safe_exit_url)
-
-        with tab3:
-            notes = st.text_area("📝 Trade Notes & Lessons Learned:", value=safe_trade_notes, height=250, key=f"notes_area_{curr_id}")
-            if st.button("💾 Save Notes", key=f"save_btn_{curr_id}", use_container_width=True):
-                sel_tr["trade_notes"] = notes
-                save_tradebook(st.session_state.tradebook)
-                st.success("Notes saved successfully!")
-
-    @st.dialog("⚙️ Configure Account & Backups", width="small")
-    def show_config_modal():
-        with st.form("config_capital_form"):
-            cap = st.number_input("Starting Portfolio Capital (₹):", min_value=10000.0, value=starting_cap, step=25000.0)
-            if st.form_submit_button("💾 Save Config", use_container_width=True):
-                st.session_state.tradebook["config"]["starting_capital"] = float(cap)
-                save_tradebook(st.session_state.tradebook)
-                st.success("Config updated!")
-                st.rerun()
-
-        st.markdown("---")
-        st.markdown("**🛡️ Cloud Database Backup**")
-        st.caption("Auto-dispatches every Friday after 15:30 IST to your email. Click below to force an immediate backup.")
-        if st.button("📧 Email Full Database Backup Now", use_container_width=True, type="secondary"):
-            with st.spinner("Dispatching encrypted database JSON & CSV attachments..."):
-                ok, msg = send_tradebook_backup_email(df_tb_display, tb_data, starting_cap, total_portfolio_nav, realized_pnl_total, overall_wr)
-                if ok:
-                    st.success("✅ Complete database backup sent to your email!")
-                else:
-                    st.error(f"❌ Backup email failed: {msg}")
-
-    # --- TOP ACTION BUTTONS ---
-    ctrl_col1, ctrl_col2, ctrl_col3, ctrl_col4, ctrl_col5, ctrl_col6 = st.columns([1.1, 1.1, 1.1, 1.1, 1.1, 2.2])
-    with ctrl_col1:
-        if st.button("➕ Log New Buy", type="primary", use_container_width=True): show_buy_modal()
-    with ctrl_col2:
-        if st.button("➖ Log Exit", type="secondary", use_container_width=True): show_sell_modal(selected_trade_id)
-    with ctrl_col3:
-        if st.button("✏️ Edit", type="secondary", use_container_width=True, disabled=(selected_trade_id is None)): show_edit_modal(selected_trade_id)
-    with ctrl_col4:
-        if st.button("👁️ Review", type="secondary", use_container_width=True, disabled=(selected_trade_id is None)):
-            show_review_modal(selected_trade_id, current_trade_ids_list)
-    with ctrl_col5:
-        if st.button("⚙️ Config", type="secondary", use_container_width=True): show_config_modal()
-    with ctrl_col6:
-        st.radio("Display Filter:", options=["All Positions", "Open Positions Only", "Closed Trades Only"], horizontal=True, key="tb_display_filter", label_visibility="collapsed")
-
-    if df_tb_display.empty:
-        st.info("Your Tradebook is empty! Click **'➕ Log New Buy'** above to record your first position.")
-    else:
-        if total_portfolio_nav > 0:
-            curr_val_num = pd.to_numeric(df_tb_display["Current Value (₹)"], errors="coerce").fillna(0.0)
-            df_tb_display["Allocation %"] = np.where(curr_val_num > 0, (curr_val_num / total_portfolio_nav) * 100.0, 0.0)
-        else:
-            df_tb_display["Allocation %"] = 0.0
-
-        float_cols_2dec = [
-            "Buy Price (₹)", "Initial SL (₹)", "Current / Sold Price (₹)",
-            "Gain / Loss (₹)", "Booked Value (₹)", "Realised Gains (₹)",
-            "Abs Return %", "Avg Ret %", "Total Ret (₹)", "Unrealised Value (₹)",
-            "Capital Invested (₹)", "Current Value (₹)", "Allocation %", "Portfolio Risk %",
-        ]
-        for fc in float_cols_2dec:
-            if fc in df_tb_display.columns:
-                df_tb_display[fc] = pd.to_numeric(df_tb_display[fc], errors="coerce").round(2)
-
-        seen_sigs = set()
-        sno_display_list = []
-        avg_ret_list = []
-        tot_ret_list = []
-        port_risk_list = []
-        for sig, sno_n, a_ret, t_ret, p_risk in zip(
-            df_tb_display["Signature"].tolist(),
-            df_tb_display["S.No._num"].tolist(),
-            df_tb_display["Avg Ret %"].tolist(),
-            df_tb_display["Total Ret (₹)"].tolist(),
-            df_tb_display["Portfolio Risk %"].tolist(),
-        ):
-            if sig not in seen_sigs:
-                seen_sigs.add(sig)
-                sno_display_list.append(str(sno_n))
-                avg_ret_list.append(a_ret)
-                tot_ret_list.append(t_ret)
-                port_risk_list.append(p_risk)
-            else:
-                sno_display_list.append("")
-                avg_ret_list.append(None)
-                tot_ret_list.append(None)
-                port_risk_list.append(None)
-
-        df_tb_display["S.No."] = sno_display_list
-        df_tb_display["Avg Ret %"] = avg_ret_list
-        df_tb_display["Total Ret (₹)"] = tot_ret_list
-        df_tb_display["Portfolio Risk %"] = port_risk_list
-
-        tb_table_columns = [
-            "S.No.", "Ticker", "Status", "Shares Bought", "Date Bought", "Buy Price (₹)",
-            "Initial SL (₹)", "Current / Sold Price (₹)", "Gain / Loss (₹)", "Realized R",
-            "Shares Sold", "Booked Value (₹)", "Realised Gains (₹)", "Shares Remaining",
-            "Abs Return %", "Unrealised Value (₹)", "Capital Invested (₹)",
-            "Current Value (₹)", "Allocation %", "Portfolio Risk %", "Avg Ret %", "Total Ret (₹)",
-        ]
-
-        # Tradebook Header + Table / Chart View Switch
-        tbh1, tbh2 = st.columns([2.8, 1.2])
-        with tbh1:
-            st.subheader(f"📋 Tradebook ({len(df_tb_display)} Rows)")
-        with tbh2:
-            st.write("")
-            tb_view_mode = st.radio(
-                "Tradebook Display Mode",
-                options=["📋 Table View", "📈 Chart View"],
-                horizontal=True,
-                key="tb_view_mode",
-                label_visibility="collapsed",
-            )
-
-        if tb_view_mode == "📈 Chart View":
-            # Collect closed/partial exit prices per setup so split exits also overlay cleanly
-            exit_prices_by_sig = {}
-            for sig_k, r_stat, sp_raw in zip(
-                df_tb_display["Signature"].tolist(),
-                df_tb_display["raw_status"].tolist(),
-                df_tb_display["Current / Sold Price (₹)"].tolist(),
-            ):
-                if r_stat == "CLOSED":
-                    sp = pd.to_numeric(sp_raw, errors="coerce")
-                    if pd.notna(sp) and sp > 0:
-                        exit_prices_by_sig.setdefault(sig_k, [])
-                        sp_r = round(float(sp), 2)
-                        if sp_r not in exit_prices_by_sig[sig_k]:
-                            exit_prices_by_sig[sig_k].append(sp_r)
-
-            df_tb_charts = df_tb_display.drop_duplicates(subset=["Signature"], keep="first").copy().reset_index(drop=True)
-            df_tb_charts["_exit_prices"] = [exit_prices_by_sig.get(s, []) for s in df_tb_charts["Signature"].tolist()]
-            df_tb_charts["_card_ret_pct"] = pd.to_numeric(df_tb_charts["Avg Ret %"], errors="coerce").fillna(
-                pd.to_numeric(df_tb_charts["Abs Return %"], errors="coerce")
-            )
-            df_tb_charts["_chart_subtitle"] = [
-                f"Bought {db}" if ds == "N/A" else f"{db} → {ds}"
-                for db, ds in zip(df_tb_charts["Date Bought"].tolist(), df_tb_charts["Date Sold"].tolist())
-            ]
-
-            st.caption(
-                f"📈 Showing **{len(df_tb_charts)}** unique setup(s) · "
-                "**Overlay Legend:** 🟢 Green dashed = **Buy Price** · 🔴 Red dashed = **Initial SL** · 🔵 Blue dotted = **Exit Price(s)**."
-            )
-
-            render_chart_grid_view(
-                df_tb_charts,
-                key_prefix=f"tb_{tb_filter.lower().replace(' ', '_')}",
-                symbol_col="Ticker",
-                fallback_symbol_col="Ticker",
-                rs_col="RS Rating",
-                chg_col="_card_ret_pct",
-                close_col="Current / Sold Price (₹)",
-                subtitle_col="_chart_subtitle",
-                price_lines_fn=_tb_chart_price_lines,
-                meta_badge_fn=_tb_chart_meta_badge,
-                default_per_page=8,
-                default_cols=2,
-                show_watchlist_add=False,
-            )
-        else:
-            st.caption("💡 Select a row to Edit, Delete, Log an Exit, or Review your charts.")
-
-            st.dataframe(
-                df_tb_display[tb_table_columns],
-                use_container_width=True,
-                hide_index=True,
-                height=400,
-                on_select="rerun",
-                selection_mode="single-row",
-                key="tb_manage_table",
-                column_config=get_left_aligned_column_config(tb_table_columns),
-            )
-
+    if processed_trade_rows:
         # =========================================================================
         # 📈 INSTITUTIONAL PERFORMANCE STUDIO & MULTI-YEAR MONTHLY ANALYTICS
         # =========================================================================
