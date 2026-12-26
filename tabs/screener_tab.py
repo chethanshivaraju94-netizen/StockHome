@@ -513,20 +513,20 @@ def render_screener_tab():
             with col_b3:
                 pat_asc_tri = st.checkbox("📐 Ascending Triangle", value=st.session_state.get("f_pat_asc_tri", True), disabled=not en_patterns)
             with col_b4:
-                pat_desc_tri = st.checkbox("🔻 Descending Triangle", value=st.session_state.get("f_pat_desc_tri", False), disabled=not en_patterns)
+                pat_desc_tri = st.checkbox("🔻 Descending Triangle", value=st.session_state.get("f_pat_desc_tri", True), disabled=not en_patterns)
             with col_b5:
                 pat_sym_tri = st.checkbox("🔷 Symmetrical Triangle", value=st.session_state.get("f_pat_sym_tri", True), disabled=not en_patterns)
 
             st.caption("⚡ **Action Triggers (Daily Entry Timing — Upper 40% Close + Range < ATR14):**")
             col_t1, col_t2, col_t3, col_t4 = st.columns(4)
             with col_t1:
-                pat_inside = st.checkbox("🎯 Inside Bar (NR14 + Vol Dry)", value=st.session_state.get("f_pat_inside", True), disabled=not en_patterns)
+                pat_inside = st.checkbox("🎯 Inside Bar (NR14 + Vol Dry)", value=st.session_state.get("f_pat_inside", False), disabled=not en_patterns)
             with col_t2:
-                pat_ema21 = st.checkbox("⚡ 21 EMA Shakeout", value=st.session_state.get("f_pat_ema21", True), disabled=not en_patterns)
+                pat_ema21 = st.checkbox("⚡ 21 EMA Shakeout", value=st.session_state.get("f_pat_ema21", False), disabled=not en_patterns)
             with col_t3:
-                pat_ema10 = st.checkbox("🔥 10 EMA Shakeout", value=st.session_state.get("f_pat_ema10", True), disabled=not en_patterns)
+                pat_ema10 = st.checkbox("🔥 10 EMA Shakeout", value=st.session_state.get("f_pat_ema10", False), disabled=not en_patterns)
             with col_t4:
-                pat_gap_rev = st.checkbox("🔄 Gap Down Reversal", value=st.session_state.get("f_pat_gap_rev", True), disabled=not en_patterns)
+                pat_gap_rev = st.checkbox("🔄 Gap Down Reversal", value=st.session_state.get("f_pat_gap_rev", False), disabled=not en_patterns)
 
         pat_config = {
             "flat": pat_flat,
