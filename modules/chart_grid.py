@@ -1,3 +1,4 @@
+import html as _html
 import json
 import math
 import re
@@ -70,6 +71,122 @@ def _extract_page_symbols(df_slice, symbol_col="TV_Symbol", fallback_symbol_col=
     return syms
 
 
+def snap_pattern_overlay_to_bars(pattern_overlay, df_index, times, valid_mask_list, is_weekly=False):
+    """
+    Snaps daily-computed pattern trendlines/channels and action trigger markers to the
+    exact trading timestamps present in `times` (works seamlessly for both Daily and Weekly charts).
+    Returns (snapped_lines, snapped_markers).
+    """
+    if not isinstance(pattern_overlay, dict) or not times or df_index is None or len(df_index) == 0:
+        return [], []
+
+    bar_ts_ns = df_index.normalize().asi8
+    n_bars = len(bar_ts_ns)
+    if n_bars == 0:
+        return [], []
+
+    first_ns = int(bar_ts_ns[0])
+    last_ns = int(bar_ts_ns[-1])
+
+    def _closest_valid_idx(target_ns):
+        pos = int(np.searchsorted(bar_ts_ns, target_ns))
+        best_i = None
+        best_diff = None
+        for cand_i in (pos - 1, pos, pos + 1):
+            if 0 <= cand_i < n_bars and valid_mask_list[cand_i]:
+                diff = abs(int(bar_ts_ns[cand_i]) - target_ns)
+                if best_diff is None or diff < best_diff:
+                    best_diff = diff
+                    best_i = cand_i
+        return best_i, best_diff
+
+    snapped_lines = []
+    for ln in (pattern_overlay.get("lines") or []):
+        pts = ln.get("points") or []
+        if len(pts) < 2:
+            continue
+        try:
+            t0_ns = pd.Timestamp(pts[0]["time"]).normalize().value
+            v0 = float(pts[0]["value"])
+            t1_ns = pd.Timestamp(pts[-1]["time"]).normalize().value
+            v1 = float(pts[-1]["value"])
+        except Exception:
+            continue
+
+        if not (math.isfinite(v0) and math.isfinite(v1)) or v0 <= 0 or v1 <= 0:
+            continue
+        if t1_ns < t0_ns:
+            t0_ns, t1_ns = t1_ns, t0_ns
+            v0, v1 = v1, v0
+
+        # Skip lines entirely outside the visible chart buffer
+        if t1_ns < first_ns or t0_ns > last_ns:
+            continue
+
+        # Linearly interpolate left edge if pattern started before visible buffer
+        if t0_ns < first_ns and t1_ns > t0_ns:
+            frac = (first_ns - t0_ns) / float(t1_ns - t0_ns)
+            v0 = v0 + frac * (v1 - v0)
+            t0_ns = first_ns
+
+        idx0, _ = _closest_valid_idx(t0_ns)
+        idx1, _ = _closest_valid_idx(t1_ns)
+        if idx0 is None or idx1 is None:
+            continue
+
+        # On weekly charts, a tight flag can collapse onto 1 bar: widen by 1 bar left so line draws
+        if idx0 == idx1:
+            if idx0 > 0 and valid_mask_list[idx0 - 1]:
+                idx0 -= 1
+            else:
+                continue
+        if idx0 > idx1:
+            idx0, idx1 = idx1, idx0
+            v0, v1 = v1, v0
+
+        snapped_lines.append({
+            "data": [
+                {"time": times[idx0], "value": round(v0, 4)},
+                {"time": times[idx1], "value": round(v1, 4)},
+            ],
+            "color": ln.get("color", "#F59E0B"),
+            "lineStyle": int(ln.get("lineStyle", 2)),
+            "lineWidth": float(ln.get("lineWidth", 1.6)),
+            "title": str(ln.get("title", "")),
+        })
+
+    # Snap & merge trigger markers on the same bar
+    max_days = 7 if is_weekly else 3
+    max_ns = max_days * 86_400_000_000_000
+    markers_by_time = {}
+    for mk in (pattern_overlay.get("markers") or []):
+        try:
+            mk_ns = pd.Timestamp(mk["time"]).normalize().value
+        except Exception:
+            continue
+        best_i, best_diff = _closest_valid_idx(mk_ns)
+        if best_i is None or best_diff is None or best_diff > max_ns:
+            continue
+        t_hit = times[best_i]
+        txt = str(mk.get("text", "")).strip()
+        if t_hit in markers_by_time:
+            prev_txt = markers_by_time[t_hit]["text"]
+            if txt and txt not in prev_txt.split("·"):
+                markers_by_time[t_hit]["text"] = f"{prev_txt}·{txt}" if prev_txt else txt
+        else:
+            markers_by_time[t_hit] = {
+                "time": t_hit,
+                "position": mk.get("position", "belowBar"),
+                "color": mk.get("color", "#F59E0B"),
+                "shape": mk.get("shape", "arrowUp"),
+                "text": txt,
+                "size": int(mk.get("size", 1)),
+            }
+
+    snapped_markers = sorted(markers_by_time.values(), key=lambda x: x["time"])
+    return snapped_lines, snapped_markers
+
+
 def prefetch_table_top_charts(
     df_source,
     symbol_col="TV_Symbol",
@@ -140,12 +257,14 @@ def render_mini_lightweight_chart(
     show_rs_override=True,
     wheel_zoom=False,
     price_lines=None,
+    pattern_overlay=None,
     height=350,
     chart_uid="grid",
 ):
     """
     Renders a lightweight interactive TradingView Lightweight Charts v5.2.0 card optimized
-    for multi-chart grids using vectorized serialization and trimmed JSON payloads.
+    for multi-chart grids using vectorized serialization, trimmed JSON payloads, and
+    native Pattern Engine trendline/marker overlays.
     """
     if df_full is None or df_full.empty:
         st.caption(f"⚠️ Chart data unavailable for {symbol}.")
@@ -334,6 +453,10 @@ def render_mini_lightweight_chart(
                     "lineStyle": int(pl.get("lineStyle", 2)),
                 })
 
+    pattern_lines, pattern_markers = snap_pattern_overlay_to_bars(
+        pattern_overlay, df_v.index, times, valid_list, is_weekly=is_weekly
+    )
+
     is_light = cfg.get("theme", "Light") == "Light"
     payload = {
         "symbol": symbol,
@@ -360,6 +483,8 @@ def render_mini_lightweight_chart(
         "volData": vol_data,
         "volMaData": vol_ma_data,
         "priceLines": clean_price_lines,
+        "patternLines": pattern_lines,
+        "patternMarkers": pattern_markers,
         "hudMap": hud_map,
         "height": height,
     }
@@ -552,6 +677,17 @@ def render_mini_lightweight_chart(
               mainSeries.setData(P.candles);
             }}
 
+            // Pattern Engine Action Trigger Markers on Pane 0
+            if (P.patternMarkers && P.patternMarkers.length > 0) {{
+              try {{
+                if (typeof LightweightCharts.createSeriesMarkers === "function") {{
+                  LightweightCharts.createSeriesMarkers(mainSeries, P.patternMarkers);
+                }} else if (typeof mainSeries.setMarkers === "function") {{
+                  mainSeries.setMarkers(P.patternMarkers);
+                }}
+              }} catch (e) {{}}
+            }}
+
             // Optional Tradebook Price Lines (Buy / SL / Sold)
             if (P.priceLines && P.priceLines.length > 0) {{
               for (const pl of P.priceLines) {{
@@ -579,6 +715,22 @@ def render_mini_lightweight_chart(
                 crosshairMarkerVisible: false,
               }}, 0);
               s.setData(m.data);
+            }}
+
+            // Pattern Engine Trendlines & Base Channels on Pane 0
+            if (P.patternLines && P.patternLines.length > 0) {{
+              for (const pl of P.patternLines) {{
+                if (!pl.data || pl.data.length < 2) continue;
+                const ps = chart.addSeries(LightweightCharts.LineSeries, {{
+                  color: pl.color || "#F59E0B",
+                  lineWidth: pl.lineWidth || 1.6,
+                  lineStyle: pl.lineStyle !== undefined ? pl.lineStyle : 2,
+                  priceLineVisible: false,
+                  lastValueVisible: false,
+                  crosshairMarkerVisible: false,
+                }}, 0);
+                ps.setData(pl.data);
+              }}
             }}
 
             // Pane 1 (optional): RS Line
@@ -744,7 +896,8 @@ def render_chart_grid_body(
     """
     Core Chart View grid renderer (undecorated so parent tabs can embed it inside a unified
     Table/Chart View @st.fragment without nested-fragment errors).
-    Uses shared per-symbol RAM caching + concurrent page/benchmark fetch + Page N+1 prefetch.
+    Uses shared per-symbol RAM caching + concurrent page/benchmark fetch + Page N+1 prefetch,
+    and automatically draws Pattern Engine overlays whenever present on rows.
     """
     if df_source is None or df_source.empty:
         st.info("No stocks available to display in Chart View.")
@@ -982,6 +1135,13 @@ def render_chart_grid_body(
             extra_badge = meta_badge_fn(row) if callable(meta_badge_fn) else ""
             p_lines = price_lines_fn(row) if callable(price_lines_fn) else None
 
+            pat_ov = row.get("_pattern_overlay")
+            if not isinstance(pat_ov, dict):
+                pat_ov = None
+            pat_label = str(row.get("Detected_Pattern", "") or "").strip()
+            if not pat_label and pat_ov:
+                pat_label = str(pat_ov.get("label", "") or "").strip()
+
             with cols[col_i]:
                 with st.container(border=True):
                     # Card Header
@@ -999,10 +1159,20 @@ def render_chart_grid_body(
                         f"font-size:13px; margin-bottom:2px;'>"
                         f"<span><b>{off_sym}</b> {price_part}{chg_part}{rs_part}{badge_part}</span>"
                         f"<span style='font-size:11px; color:#94a3b8; max-width:45%; overflow:hidden; "
-                        f"text-overflow:ellipsis; white-space:nowrap;'>{sub_txt}</span>"
+                        f"text-overflow:ellipsis; white-space:nowrap;'>{_html.escape(sub_txt)}</span>"
                         f"</div>",
                         unsafe_allow_html=True,
                     )
+
+                    if pat_label:
+                        st.markdown(
+                            f"<div style='font-size:11px; font-weight:600; color:#fbbf24; "
+                            f"background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.35); "
+                            f"border-radius:4px; padding:2px 7px; margin-bottom:4px; "
+                            f"white-space:nowrap; overflow:hidden; text-overflow:ellipsis;'>"
+                            f"{_html.escape(pat_label)}</div>",
+                            unsafe_allow_html=True,
+                        )
 
                     # Lightweight Chart
                     df_sym_ohlcv = ohlcv_map.get(off_sym, pd.DataFrame())
@@ -1018,6 +1188,7 @@ def render_chart_grid_body(
                         show_rs_override=show_rs,
                         wheel_zoom=wheel_zoom,
                         price_lines=p_lines,
+                        pattern_overlay=pat_ov,
                         height=card_height,
                         chart_uid=uid,
                     )
@@ -1032,6 +1203,11 @@ def render_chart_grid_body(
                                 st.session_state._pending_research_sym = off_sym
                                 st.session_state._switch_to_research_tab = True
                                 st.session_state._research_scroll_top = True
+                                if pat_ov:
+                                    if "pattern_overlays" not in st.session_state or not isinstance(st.session_state.pattern_overlays, dict):
+                                        st.session_state.pattern_overlays = {}
+                                    st.session_state.pattern_overlays[off_sym] = pat_ov
+                                    st.session_state.pattern_overlays[norm_s] = pat_ov
                                 _rerun_app()
                         with fb2:
                             already_in = norm_s in wl_existing_norm
@@ -1061,6 +1237,11 @@ def render_chart_grid_body(
                                 st.session_state._pending_research_sym = off_sym
                                 st.session_state._switch_to_research_tab = True
                                 st.session_state._research_scroll_top = True
+                                if pat_ov:
+                                    if "pattern_overlays" not in st.session_state or not isinstance(st.session_state.pattern_overlays, dict):
+                                        st.session_state.pattern_overlays = {}
+                                    st.session_state.pattern_overlays[off_sym] = pat_ov
+                                    st.session_state.pattern_overlays[norm_s] = pat_ov
                                 _rerun_app()
                         with fb2:
                             st.markdown(
