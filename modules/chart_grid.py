@@ -7,8 +7,8 @@ import streamlit as st
 import streamlit.components.v1 as components
 from modules.data import (
     BENCHMARK_TICKER_MAP,
-    fetch_batch_chart_ohlcv,
-    fetch_benchmark_ohlcv,
+    fetch_grid_page_data,
+    prefetch_chart_ohlcv_async,
     resolve_official_nse_symbol,
     normalize_ticker_key,
     build_screener_url,
@@ -42,6 +42,77 @@ def _extract_clean_symbol(raw_val):
     s = str(raw_val).split(":")[-1].strip().upper()
     m = re.search(r"[A-Z0-9][A-Z0-9&._-]*", s)
     return m.group(0) if m else ""
+
+
+def _extract_page_symbols(df_slice, symbol_col="TV_Symbol", fallback_symbol_col="name"):
+    """Extracts ordered unique official NSE symbols from a DataFrame slice."""
+    if df_slice is None or df_slice.empty:
+        return []
+    has_sym = symbol_col in df_slice.columns
+    has_fb = fallback_symbol_col in df_slice.columns
+    if not has_sym and not has_fb:
+        return []
+
+    raw_vals = df_slice[symbol_col].tolist() if has_sym else [None] * len(df_slice)
+    fb_vals = df_slice[fallback_symbol_col].tolist() if has_fb else [None] * len(df_slice)
+
+    syms = []
+    seen = set()
+    for r_val, f_val in zip(raw_vals, fb_vals):
+        pick = r_val if (r_val is not None and not pd.isna(r_val) and str(r_val).strip()) else f_val
+        clean_s = _extract_clean_symbol(pick)
+        if not clean_s:
+            continue
+        off_s = resolve_official_nse_symbol(clean_s) or clean_s
+        if off_s and off_s not in seen:
+            seen.add(off_s)
+            syms.append(off_s)
+    return syms
+
+
+def prefetch_table_top_charts(
+    df_source,
+    symbol_col="TV_Symbol",
+    fallback_symbol_col="name",
+    default_per_page=8,
+):
+    """
+    Silently pre-warms Page 1 stocks + active RS benchmark into the shared OHLCV RAM cache
+    while the user is viewing Table View, making Table -> Chart View switches sub-second.
+    """
+    if df_source is None or df_source.empty:
+        return
+
+    cfg = st.session_state.get("chart_settings")
+    if not isinstance(cfg, dict):
+        cfg = DEFAULT_CHART_SETTINGS
+
+    grid_tf = cfg.get("grid_interval", cfg.get("interval", "1 Day"))
+    grid_range = cfg.get("grid_range", cfg.get("date_range", "6M"))
+    try:
+        per_page = int(cfg.get("grid_per_page", default_per_page))
+    except Exception:
+        per_page = default_per_page
+    per_page = max(1, min(per_page, 16))
+
+    show_rs = bool(cfg.get("grid_show_rs", True))
+    yf_interval = "1wk" if grid_tf == "1 Week" else "1d"
+    bench_ticker = BENCHMARK_TICKER_MAP.get(cfg.get("rs_benchmark", "Nifty 500 (^CRSLDX)"), "^CRSLDX")
+
+    top_syms = _extract_page_symbols(
+        df_source.iloc[:per_page],
+        symbol_col=symbol_col,
+        fallback_symbol_col=fallback_symbol_col,
+    )
+    if top_syms:
+        prefetch_chart_ohlcv_async(
+            top_syms,
+            period=grid_range,
+            interval=yf_interval,
+            benchmark_ticker=bench_ticker,
+            include_benchmark=show_rs,
+            max_symbols=per_page,
+        )
 
 
 def _on_grid_pref_change(setting_key, widget_key, page_key=None):
@@ -178,6 +249,7 @@ def render_mini_lightweight_chart(
     vol_data = []
     hud_map = {}
 
+    valid_list = valid_mask.tolist()
     for t_str, o, h, l, c, v, pc, pp, ok in zip(
         times,
         opens.tolist(),
@@ -187,7 +259,7 @@ def render_mini_lightweight_chart(
         vols.tolist(),
         prev_cs.tolist(),
         is_pps.tolist(),
-        valid_mask.tolist(),
+        valid_list,
     ):
         if not ok:
             continue
@@ -215,7 +287,7 @@ def render_mini_lightweight_chart(
     vol_ma_data = (
         [
             {"time": t_str, "value": vma}
-            for t_str, vma, ok in zip(times, vol_mas.tolist(), valid_mask.tolist())
+            for t_str, vma, ok in zip(times, vol_mas.tolist(), valid_list)
             if ok and math.isfinite(vma)
         ]
         if show_vol_ma
@@ -227,7 +299,7 @@ def render_mini_lightweight_chart(
         ma_arr = np.round(df_v[m_cfg["key"]].to_numpy(dtype=np.float64), 4).tolist()
         ma_pts = [
             {"time": t_str, "value": mv}
-            for t_str, mv, ok in zip(times, ma_arr, valid_mask.tolist())
+            for t_str, mv, ok in zip(times, ma_arr, valid_list)
             if ok and math.isfinite(mv)
         ]
         if ma_pts:
@@ -238,7 +310,7 @@ def render_mini_lightweight_chart(
     if show_rs and "_rs_line" in df_v.columns:
         rs_arr = np.round(df_v["_rs_line"].to_numpy(dtype=np.float64), 4).tolist()
         rs_hi_arr = df_v["_rs_new_hi"].fillna(False).to_numpy(dtype=bool).tolist()
-        for t_str, rv, rhi, ok in zip(times, rs_arr, rs_hi_arr, valid_mask.tolist()):
+        for t_str, rv, rhi, ok in zip(times, rs_arr, rs_hi_arr, valid_list):
             if ok and math.isfinite(rv):
                 rs_data.append({"time": t_str, "value": rv})
                 if show_markers and rhi:
@@ -654,8 +726,7 @@ def render_mini_lightweight_chart(
     components.html(html_code, height=height + 4, scrolling=False)
 
 
-@_fragment
-def render_chart_grid_view(
+def render_chart_grid_body(
     df_source,
     key_prefix,
     symbol_col="TV_Symbol",
@@ -671,8 +742,9 @@ def render_chart_grid_view(
     show_watchlist_add=True,
 ):
     """
-    Isolated @st.fragment Chart View grid. Pagination, toolbar changes, and quick Watchlist adds
-    rerun only this fragment (zero parent tab re-execution). Remembers all toolbar choices across sessions.
+    Core Chart View grid renderer (undecorated so parent tabs can embed it inside a unified
+    Table/Chart View @st.fragment without nested-fragment errors).
+    Uses shared per-symbol RAM caching + concurrent page/benchmark fetch + Page N+1 prefetch.
     """
     if df_source is None or df_source.empty:
         st.info("No stocks available to display in Chart View.")
@@ -838,7 +910,7 @@ def render_chart_grid_view(
     end_idx = min(start_idx + per_page, total_rows)
     df_page = df_source.iloc[start_idx:end_idx].reset_index(drop=True)
 
-    # Resolve clean official symbols for batch download
+    # Resolve clean official symbols for current page
     page_items = []
     has_sym_col = symbol_col in df_page.columns
     has_fb_col = fallback_symbol_col in df_page.columns
@@ -854,13 +926,33 @@ def render_chart_grid_view(
     yf_interval = "1wk" if grid_tf == "1 Week" else "1d"
     bench_ticker = BENCHMARK_TICKER_MAP.get(cfg.get("rs_benchmark", "Nifty 500 (^CRSLDX)"), "^CRSLDX")
 
-    with st.spinner(f"📡 Loading {len(unique_syms)} interactive charts ({grid_tf})..."):
-        ohlcv_map = fetch_batch_chart_ohlcv(unique_syms, period=grid_range, interval=yf_interval)
-        df_bench = (
-            fetch_benchmark_ohlcv(benchmark_ticker=bench_ticker, period=grid_range, interval=yf_interval)
-            if (show_rs and bench_ticker)
-            else pd.DataFrame()
+    # Fetch page stocks + active RS benchmark concurrently (0ms when already in per-symbol RAM cache)
+    ohlcv_map, df_bench, _ = fetch_grid_page_data(
+        unique_syms,
+        period=grid_range,
+        interval=yf_interval,
+        benchmark_ticker=bench_ticker,
+        include_benchmark=show_rs,
+    )
+
+    # Silently prefetch Page N+1 in the background so Next Page clicks have 0ms network wait
+    if curr_page < total_pages:
+        next_start = end_idx
+        next_end = min(next_start + per_page, total_rows)
+        next_syms = _extract_page_symbols(
+            df_source.iloc[next_start:next_end],
+            symbol_col=symbol_col,
+            fallback_symbol_col=fallback_symbol_col,
         )
+        if next_syms:
+            prefetch_chart_ohlcv_async(
+                next_syms,
+                period=grid_range,
+                interval=yf_interval,
+                benchmark_ticker=bench_ticker,
+                include_benchmark=show_rs,
+                max_symbols=per_page,
+            )
 
     card_height = 450 if n_cols == 1 else (360 if n_cols == 2 else 310)
     wl_existing_norm = (
@@ -997,3 +1089,37 @@ def render_chart_grid_view(
             if st.button("Next Page ➡️", disabled=(curr_page >= total_pages), use_container_width=True, key=f"{key_prefix}_cg_next_bot"):
                 st.session_state[page_state_key] += 1
                 st.rerun()
+
+
+@_fragment
+def render_chart_grid_view(
+    df_source,
+    key_prefix,
+    symbol_col="TV_Symbol",
+    fallback_symbol_col="name",
+    rs_col="RS Rating",
+    chg_col="Change %",
+    close_col="Close",
+    subtitle_col="Basic Industry",
+    price_lines_fn=None,
+    meta_badge_fn=None,
+    default_per_page=8,
+    default_cols=2,
+    show_watchlist_add=True,
+):
+    """Standalone @st.fragment wrapper around render_chart_grid_body()."""
+    render_chart_grid_body(
+        df_source=df_source,
+        key_prefix=key_prefix,
+        symbol_col=symbol_col,
+        fallback_symbol_col=fallback_symbol_col,
+        rs_col=rs_col,
+        chg_col=chg_col,
+        close_col=close_col,
+        subtitle_col=subtitle_col,
+        price_lines_fn=price_lines_fn,
+        meta_badge_fn=meta_badge_fn,
+        default_per_page=default_per_page,
+        default_cols=default_cols,
+        show_watchlist_add=show_watchlist_add,
+    )
