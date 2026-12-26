@@ -1,5 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import threading
 import time
 import numpy as np
 import pandas as pd
@@ -38,6 +40,28 @@ from modules.ai_analyst import (
 
 
 _fragment = getattr(st, "fragment", lambda fn: fn)
+
+try:
+    from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
+except ImportError:
+    try:
+        from streamlit.runtime.scriptrunner_utils.script_run_context import (
+            add_script_run_ctx,
+            get_script_run_ctx,
+        )
+    except ImportError:
+        add_script_run_ctx = None
+        get_script_run_ctx = None
+
+
+def _run_with_ctx(ctx, fn, *args, **kwargs):
+    """Attaches Streamlit's ScriptRunContext to a short-lived worker thread before calling cached loaders."""
+    if ctx is not None and add_script_run_ctx is not None:
+        try:
+            add_script_run_ctx(threading.current_thread(), ctx)
+        except Exception:
+            pass
+    return fn(*args, **kwargs)
 
 
 def _rerun_app():
@@ -1197,11 +1221,13 @@ def render_search_tab():
         if st.button("⚙️ Chart Settings", type="primary", use_container_width=True, key="research_chart_cfg_btn"):
             _show_chart_settings_dialog()
 
-    # Load core research datasets (with conditional earnings fetch)
+    # Load chart OHLCV, RS benchmark, earnings, weekly series (if needed) & Screener fundamentals in parallel
     cfg = st.session_state.chart_settings
     bench_ticker = BENCHMARK_TICKER_MAP.get(cfg.get("rs_benchmark", "Nifty 500 (^CRSLDX)"), "^CRSLDX")
     vol_period_days = st.session_state.get("f_vol_period", 60)
     want_earnings = bool(cfg.get("scanner_markers", True))
+    date_range_cfg = cfg.get("date_range", "1Y")
+    need_weekly = bool(cfg.get("multi_timeframe", False)) or (cfg.get("interval", "1 Day") == "1 Week")
 
     cls_row = apply_sector_industry_mapping(pd.DataFrame({"name": [official_sym]})).iloc[0]
     target_class = {
@@ -1211,15 +1237,46 @@ def render_search_tab():
         "Basic Industry": cls_row.get("Basic Industry", "Unclassified"),
     }
 
+    ctx = get_script_run_ctx() if get_script_run_ctx is not None else None
     with st.spinner(f"📡 Loading live chart & fundamentals for {official_sym}..."):
-        df_daily, df_bench_d, earnings_dates = fetch_stock_chart_data(
-            official_sym,
-            period=cfg.get("date_range", "1Y"),
-            interval="1d",
-            benchmark_ticker=bench_ticker,
-            include_earnings=want_earnings,
-        )
-        fund_data = fetch_stock_company_and_fundamentals(official_sym)
+        with ThreadPoolExecutor(max_workers=3 if need_weekly else 2) as pool:
+            fut_daily = pool.submit(
+                _run_with_ctx,
+                ctx,
+                fetch_stock_chart_data,
+                official_sym,
+                period=date_range_cfg,
+                interval="1d",
+                benchmark_ticker=bench_ticker,
+                include_earnings=want_earnings,
+            )
+            fut_fund = pool.submit(
+                _run_with_ctx,
+                ctx,
+                fetch_stock_company_and_fundamentals,
+                official_sym,
+            )
+            fut_weekly = (
+                pool.submit(
+                    _run_with_ctx,
+                    ctx,
+                    fetch_stock_chart_data,
+                    official_sym,
+                    period=date_range_cfg,
+                    interval="1wk",
+                    benchmark_ticker=bench_ticker,
+                    include_earnings=False,
+                )
+                if need_weekly
+                else None
+            )
+
+            df_daily, df_bench_d, earnings_dates = fut_daily.result()
+            fund_data = fut_fund.result()
+            if fut_weekly is not None:
+                df_weekly, df_bench_w, _ = fut_weekly.result()
+            else:
+                df_weekly, df_bench_w = pd.DataFrame(), pd.DataFrame()
 
     stock_rs = rs_map.get(official_sym) or rs_map.get(normalize_ticker_key(official_sym))
     telemetry = _compute_stage2_telemetry(df_daily, stock_rs)
@@ -1258,13 +1315,6 @@ def render_search_tab():
     # ==========================================
     uid_base = normalize_ticker_key(official_sym).lower()
     if cfg.get("multi_timeframe", False):
-        df_weekly, df_bench_w, _ = fetch_stock_chart_data(
-            official_sym,
-            period=cfg.get("date_range", "1Y"),
-            interval="1wk",
-            benchmark_ticker=bench_ticker,
-            include_earnings=False,
-        )
         ch_l, ch_r = st.columns(2)
         with ch_l:
             _render_lightweight_chart(
@@ -1278,13 +1328,7 @@ def render_search_tab():
             )
     else:
         if cfg.get("interval", "1 Day") == "1 Week":
-            df_plot, df_b_plot, _ = fetch_stock_chart_data(
-                official_sym,
-                period=cfg.get("date_range", "1Y"),
-                interval="1wk",
-                benchmark_ticker=bench_ticker,
-                include_earnings=False,
-            )
+            df_plot, df_b_plot = df_weekly, df_bench_w
         else:
             df_plot, df_b_plot = df_daily, df_bench_d
 
