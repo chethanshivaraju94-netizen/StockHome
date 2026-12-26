@@ -435,12 +435,91 @@ def _render_synthetic_chart_fragment(df_grp, selected_group, turnover_col, key_p
 @_fragment
 def _render_constituent_section_fragment(df_disp, selected_group, turnover_col, key_prefix):
     """
-    Isolated @st.fragment for Constituent Table View / Chart View toggle, row selection,
-    Watchlist bulk-add, and Chart View pagination without re-running parent charts or group metrics.
+    Isolated @st.fragment for Group Deep Dive Pattern Recognition Engine, Constituent Table View /
+    Chart View toggle, row selection, Watchlist bulk-add, and Chart View pagination without
+    re-running parent charts, group metrics, or the Synthetic Index chart.
     """
+    grp_slug = normalize_ticker_key(selected_group)
+    total_constituents = len(df_disp)
+
+    # Group-scoped Pattern Recognition Engine (off by default per group so group switches stay instant)
+    with st.expander(
+        f"📐 Quantitative Pattern Recognition Engine — Scan {selected_group} ({total_constituents} Stocks)",
+        expanded=False,
+    ):
+        st.caption(
+            "Scans only the constituents of this Group Deep Dive using the shared OHLCV cache "
+            "and draws detected trendlines, base channels & daily trigger arrows directly on Chart View and Stock Research."
+        )
+        c_en, c_mode = st.columns([1, 2])
+        with c_en:
+            ia_en_patterns = st.checkbox(
+                "Enable Pattern Scan",
+                value=False,
+                key=f"{key_prefix}_pat_en_{grp_slug}",
+            )
+        with c_mode:
+            ia_combo_mode = st.selectbox(
+                "Match Logic:",
+                options=["Match ANY Selected Pattern / Trigger", "Require Action Trigger INSIDE a Base"],
+                disabled=not ia_en_patterns,
+                label_visibility="collapsed",
+                key=f"{key_prefix}_pat_mode",
+            )
+
+        st.caption("🔹 **Base Structures (The Setup):**")
+        col_b1, col_b2, col_b3, col_b4, col_b5 = st.columns(5)
+        with col_b1:
+            ia_pat_flat = st.checkbox("📐 Flat Base (10+ Bars < 15%)", value=True, disabled=not ia_en_patterns, key=f"{key_prefix}_pf")
+        with col_b2:
+            ia_pat_flag = st.checkbox("🚩 Bull Flag / Pennant", value=True, disabled=not ia_en_patterns, key=f"{key_prefix}_pfl")
+        with col_b3:
+            ia_pat_asc_tri = st.checkbox("📐 Ascending Triangle", value=True, disabled=not ia_en_patterns, key=f"{key_prefix}_pat")
+        with col_b4:
+            ia_pat_desc_tri = st.checkbox("🔻 Descending Triangle", value=False, disabled=not ia_en_patterns, key=f"{key_prefix}_pdt")
+        with col_b5:
+            ia_pat_sym_tri = st.checkbox("🔷 Symmetrical Triangle", value=True, disabled=not ia_en_patterns, key=f"{key_prefix}_pst")
+
+        st.caption("⚡ **Action Triggers (Daily Entry Timing — Upper 40% Close + Range < ATR14):**")
+        col_t1, col_t2, col_t3, col_t4 = st.columns(4)
+        with col_t1:
+            ia_pat_inside = st.checkbox("🎯 Inside Bar (NR14 + Vol Dry)", value=True, disabled=not ia_en_patterns, key=f"{key_prefix}_pin")
+        with col_t2:
+            ia_pat_ema21 = st.checkbox("⚡ 21 EMA Shakeout", value=True, disabled=not ia_en_patterns, key=f"{key_prefix}_p21")
+        with col_t3:
+            ia_pat_ema10 = st.checkbox("🔥 10 EMA Shakeout", value=True, disabled=not ia_en_patterns, key=f"{key_prefix}_p10")
+        with col_t4:
+            ia_pat_gap_rev = st.checkbox("🔄 Gap Down Reversal", value=True, disabled=not ia_en_patterns, key=f"{key_prefix}_pgr")
+
+    ia_pat_config = {
+        "flat": ia_pat_flat,
+        "flag": ia_pat_flag,
+        "asc_tri": ia_pat_asc_tri,
+        "desc_tri": ia_pat_desc_tri,
+        "sym_tri": ia_pat_sym_tri,
+        "inside": ia_pat_inside,
+        "ema21": ia_pat_ema21,
+        "ema10": ia_pat_ema10,
+        "gap_rev": ia_pat_gap_rev,
+    }
+
+    df_active = df_disp
+    pat_ran = False
+    if ia_en_patterns and not df_disp.empty and any(ia_pat_config.values()):
+        with st.spinner(f"📐 Scanning {total_constituents} constituents in {selected_group} via cached OHLCV..."):
+            from modules.patterns import run_pattern_engine
+            df_active = run_pattern_engine(df_disp, ia_pat_config, ia_combo_mode)
+            pat_ran = True
+
     ch1, ch2 = st.columns([2.6, 1.2])
     with ch1:
-        st.markdown(f"#### 📋 Constituent Stocks in **{selected_group}** (Sorted by RS Rating)")
+        if pat_ran:
+            st.markdown(
+                f"#### 📋 Constituent Stocks in **{selected_group}** "
+                f"— 📐 **{len(df_active)} of {total_constituents}** Pattern Matches (Sorted by RS Rating)"
+            )
+        else:
+            st.markdown(f"#### 📋 Constituent Stocks in **{selected_group}** (Sorted by RS Rating)")
     with ch2:
         const_view = st.radio(
             "Constituent Display Mode",
@@ -450,10 +529,18 @@ def _render_constituent_section_fragment(df_disp, selected_group, turnover_col, 
             label_visibility="collapsed",
         )
 
+    if df_active.empty:
+        st.warning(
+            f"No constituents in **{selected_group}** matched the selected geometric patterns or triggers. "
+            "Uncheck **Enable Pattern Scan** or select broader patterns above to view all stocks."
+        )
+        return
+
     if const_view == "📈 Chart View":
+        cg_suffix = f"{grp_slug[:18]}_pat" if pat_ran else grp_slug[:18]
         render_chart_grid_body(
-            df_disp,
-            key_prefix=f"{key_prefix}_cg_{normalize_ticker_key(selected_group)[:18]}",
+            df_active,
+            key_prefix=f"{key_prefix}_cg_{cg_suffix}",
             symbol_col="TV_Symbol",
             fallback_symbol_col="name",
             rs_col="RS Rating",
@@ -467,7 +554,7 @@ def _render_constituent_section_fragment(df_disp, selected_group, turnover_col, 
     else:
         # Silently pre-warm top RS constituent stocks + RS benchmark while viewing Table View
         prefetch_table_top_charts(
-            df_disp,
+            df_active,
             symbol_col="TV_Symbol",
             fallback_symbol_col="name",
             default_per_page=8,
@@ -480,20 +567,23 @@ def _render_constituent_section_fragment(df_disp, selected_group, turnover_col, 
             turnover_col, "Rel Vol", "Market Cap (₹ Cr)", "IPO Date",
             "Basic Industry", "TV_Link", "Screener_Link",
         ]
-        table_cols = [c for c in table_cols if c in df_disp.columns]
+        if pat_ran and "Detected_Pattern" in df_active.columns:
+            table_cols.insert(4, "Detected_Pattern")
+        table_cols = [c for c in table_cols if c in df_active.columns]
 
+        tbl_key = f"{key_prefix}_const_tbl_{grp_slug}{'_pat' if pat_ran else ''}"
         ev_const = st.dataframe(
-            df_disp[table_cols],
+            df_active[table_cols],
             use_container_width=True,
             hide_index=True,
             height=390,
             on_select="rerun",
             selection_mode="multi-row",
             column_config=get_left_aligned_column_config(table_cols),
-            key=f"{key_prefix}_const_tbl_{normalize_ticker_key(selected_group)}",
+            key=tbl_key,
         )
 
-        sel_syms = parse_table_selection_multi(ev_const, df_disp, "TV_Symbol")
+        sel_syms = parse_table_selection_multi(ev_const, df_active, "TV_Symbol")
         wl_names = list(st.session_state.watchlists.keys())
 
         a1, a2, a3, a4 = st.columns([1.4, 1.3, 1.3, 1.8])
@@ -522,7 +612,7 @@ def _render_constituent_section_fragment(df_disp, selected_group, turnover_col, 
             if sel_syms:
                 st.code(", ".join(sel_syms), language="text")
             else:
-                all_tv = df_disp["TV_Symbol"].tolist()
+                all_tv = df_active["TV_Symbol"].tolist()
                 with st.expander(f"📋 Copy All {len(all_tv)} Tickers to TradingView", expanded=False):
                     st.code(", ".join(all_tv), language="text")
 
@@ -543,7 +633,7 @@ def _render_group_deep_dive(df_filtered, group_col, selected_group, key_prefix):
     # Sibling Fragment 1: Equal-Weighted Synthetic Chart
     _render_synthetic_chart_fragment(df_grp, selected_group, turnover_col, key_prefix)
 
-    # Sibling Fragment 2: Constituent Table View / Chart View Switch
+    # Sibling Fragment 2: Constituent Pattern Engine + Table View / Chart View Switch
     df_disp = _enrich_constituent_display(df_grp)
     _render_constituent_section_fragment(df_disp, selected_group, turnover_col, key_prefix)
 
