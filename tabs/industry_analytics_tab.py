@@ -1,3 +1,4 @@
+import copy
 import inspect
 import numpy as np
 import pandas as pd
@@ -8,14 +9,26 @@ from modules.data import (
     BENCHMARK_TICKER_MAP,
     get_full_nse_analytics_universe,
     fetch_group_synthetic_chart_data,
+    fetch_screener_data,
     get_nse_circuit_bands,
     resolve_official_nse_symbol,
+    resolve_index_filter_symbols,
     normalize_ticker_key,
+    coalesce_columns,
+    add_clean_ipo_date_col,
+    EPS_Q_ALIASES,
+    SALES_Q_ALIASES,
 )
-from modules.state import save_watchlists, get_overrides_signature
+from modules.state import (
+    DEFAULT_CHART_SETTINGS,
+    save_chart_settings,
+    save_watchlists,
+    get_overrides_signature,
+)
 from modules.styling import (
     get_left_aligned_column_config,
     get_circuit_badge_series,
+    get_circuit_exclude_mask,
 )
 from modules.chart_grid import render_chart_grid_body, prefetch_table_top_charts
 from tabs.search_tab import _render_lightweight_chart
@@ -50,6 +63,767 @@ _PERF_COL_MAP = {
     "3 Months": ("Perf % 3M", "3M %", "Median 3-Month Return %"),
     "6 Months": ("Perf % 6M", "6M %", "Median 6-Month Return %"),
 }
+
+_IPO_OPTIONS = [
+    "All Stocks (No IPO Filter)",
+    "Recent IPO: Past 1 Month",
+    "Recent IPO: Past 3 Months",
+    "Recent IPO: Past 6 Months",
+    "Recent IPO: Past 1 Year",
+    "Recent IPO: Past 2 Years",
+    "Seasoned: Listed > 1 Year Ago",
+    "Seasoned: Listed > 3 Years Ago",
+    "Seasoned: Listed > 5 Years Ago",
+]
+
+_PERF_FILTER_SPECS = [
+    ("1 Week", "Perf.W", "Perf % 1W"),
+    ("1 Month", "Perf.1M", "Perf % 1M"),
+    ("3 Months", "Perf.3M", "Perf % 3M"),
+    ("6 Months", "Perf.6M", "Perf % 6M"),
+    ("YTD", "Perf.YTD", "Perf % YTD"),
+    ("1 Year", "Perf.Y", "Perf % 1Y"),
+]
+
+_DEFAULT_IA_MA_CONFIGS = [
+    {"en": False, "type": "EMA", "len": 21},
+    {"en": False, "type": "SMA", "len": 50},
+    {"en": False, "type": "SMA", "len": 200},
+    {"en": False, "type": "EMA", "len": 10},
+    {"en": False, "type": "SMA", "len": 150},
+]
+
+DEFAULT_IA_DEEP_DIVE_FILTERS = {
+    "indices": [],
+    "index_match_mode": "Match ANY (OR)",
+    "en_mcap": False,
+    "min_mcap_cr": 1000,
+    "en_vol": False,
+    "vol_period_days": 60,
+    "min_vol_cr": 5.0,
+    "en_ipo": False,
+    "ipo_filter": "All Stocks (No IPO Filter)",
+    "en_eps_q": False,
+    "min_eps_q": 15.0,
+    "en_sales_q": False,
+    "min_sales_q": 10.0,
+    "allow_na_growth": True,
+    "en_rs_rating": False,
+    "min_rs_rating": 80,
+    "en_adr": False,
+    "min_adr": 2.5,
+    "en_52l": False,
+    "min_above_52l": 20,
+    "en_52h": False,
+    "max_below_52h": 25,
+    "en_circuit": False,
+    "circuit_val": ["2%", "5%", "10%"],
+    "ma_configs": _DEFAULT_IA_MA_CONFIGS,
+    "perf_configs": {
+        tv_c: {"en": False, "val": 0.0} for _, tv_c, _ in _PERF_FILTER_SPECS
+    },
+    "f_en_price_chk": False,
+    "f_min_price_val": 30.0,
+    "f_en_chg_chk": False,
+    "f_min_chg_val": 3.0,
+    "f_en_avg_vol_chk": False,
+    "f_vol_period_days_tv": 30,
+    "f_min_avg_vol_k_val": 200.0,
+    "f_en_rel_vol_chk": False,
+    "f_min_rel_vol_val": 3.0,
+    "f_en_new_high_chk": False,
+    "f_new_high_period_val": "1 month",
+    "inc_wls": [],
+    "exc_wls": [],
+}
+
+
+def _get_available_nse_indices():
+    """Safely discovers the configured NSE index list without hardcoding private constant names."""
+    import modules.data as _md
+    import modules.config as _mc
+
+    for mod in (_md, _mc):
+        for attr in ("NSE_INDICES_MAP", "NSE_INDEX_MAP", "NSE_INDICES", "INDEX_MAP", "NSE_INDEX_LIST"):
+            obj = getattr(mod, attr, None)
+            if isinstance(obj, dict) and obj:
+                return list(obj.keys())
+            if isinstance(obj, (list, tuple)) and obj:
+                return list(obj)
+    return []
+
+
+def _get_saved_ia_filters():
+    """Returns persisted Group Deep Dive filters from chart_settings (survives F5 & cross-device sync)."""
+    base = copy.deepcopy(DEFAULT_IA_DEEP_DIVE_FILTERS)
+    cs = st.session_state.get("chart_settings")
+    saved = cs.get("ia_deep_dive_filters") if isinstance(cs, dict) else None
+    if isinstance(saved, dict):
+        for k, v in saved.items():
+            if k == "ma_configs" and isinstance(v, list) and len(v) == 5:
+                base["ma_configs"] = copy.deepcopy(v)
+            elif k == "perf_configs" and isinstance(v, dict):
+                merged_p = copy.deepcopy(base["perf_configs"])
+                for pk, pv in v.items():
+                    if pk in merged_p and isinstance(pv, dict):
+                        merged_p[pk] = {"en": bool(pv.get("en", False)), "val": float(pv.get("val", 0.0))}
+                base["perf_configs"] = merged_p
+            elif k in base:
+                base[k] = copy.deepcopy(v)
+    return base
+
+
+def _persist_ia_filters(new_cfg):
+    """Saves Group Deep Dive filters into chart_settings (Firestore + local) so refresh remembers them."""
+    if "chart_settings" not in st.session_state or not isinstance(st.session_state.chart_settings, dict):
+        st.session_state.chart_settings = dict(DEFAULT_CHART_SETTINGS)
+    st.session_state.chart_settings["ia_deep_dive_filters"] = copy.deepcopy(new_cfg)
+    save_chart_settings(st.session_state.chart_settings)
+
+
+def _preset_to_ia_filter_cfg(preset_dict):
+    """Maps a saved Screener preset into Group Deep Dive filters (excluding Sector/Industry)."""
+    cfg = copy.deepcopy(DEFAULT_IA_DEEP_DIVE_FILTERS)
+    if not isinstance(preset_dict, dict):
+        return cfg
+
+    cfg["indices"] = list(preset_dict.get("indices") or [])
+    cfg["index_match_mode"] = preset_dict.get("index_match_mode", "Match ANY (OR)")
+    cfg["en_mcap"] = bool(preset_dict.get("en_mcap", preset_dict.get("min_mcap_cr", 0) > 0))
+    cfg["min_mcap_cr"] = int(preset_dict.get("min_mcap_cr", 1000))
+    cfg["en_vol"] = bool(preset_dict.get("en_vol", preset_dict.get("min_vol_cr", 0) > 0))
+    cfg["vol_period_days"] = int(preset_dict.get("vol_period_days", 60))
+    cfg["min_vol_cr"] = float(preset_dict.get("min_vol_cr", 5.0))
+    cfg["en_ipo"] = bool(preset_dict.get("en_ipo", False))
+    ipo_v = preset_dict.get("ipo_filter", "All Stocks (No IPO Filter)")
+    cfg["ipo_filter"] = ipo_v if ipo_v in _IPO_OPTIONS else "All Stocks (No IPO Filter)"
+    cfg["en_eps_q"] = bool(preset_dict.get("en_eps_q", False))
+    cfg["min_eps_q"] = float(preset_dict.get("min_eps_q", 15.0))
+    cfg["en_sales_q"] = bool(preset_dict.get("en_sales_q", False))
+    cfg["min_sales_q"] = float(preset_dict.get("min_sales_q", 10.0))
+    cfg["allow_na_growth"] = bool(preset_dict.get("allow_na_growth", True))
+    cfg["en_rs_rating"] = bool(preset_dict.get("en_rs_rating", False))
+    cfg["min_rs_rating"] = int(preset_dict.get("min_rs_rating", 80))
+    cfg["en_adr"] = bool(preset_dict.get("en_adr", False))
+    cfg["min_adr"] = float(preset_dict.get("min_adr", 2.5))
+    cfg["en_52l"] = bool(preset_dict.get("en_above_52l", preset_dict.get("en_52l", False)))
+    cfg["min_above_52l"] = int(preset_dict.get("min_above_52l", 20))
+    cfg["en_52h"] = bool(preset_dict.get("en_below_52h", preset_dict.get("en_52h", False)))
+    cfg["max_below_52h"] = int(preset_dict.get("max_below_52h", 25))
+    cfg["en_circuit"] = bool(preset_dict.get("en_circuit", False))
+    cfg["circuit_val"] = list(preset_dict.get("circuit_val") or ["2%", "5%", "10%"])
+
+    p_mas = preset_dict.get("ma_configs")
+    if isinstance(p_mas, list) and len(p_mas) >= 5:
+        cfg["ma_configs"] = [
+            {
+                "en": bool(p_mas[i].get("en", False)),
+                "type": p_mas[i].get("type", "SMA"),
+                "len": int(p_mas[i].get("len", 50)),
+            }
+            for i in range(5)
+        ]
+
+    p_perfs = preset_dict.get("perf_configs")
+    if isinstance(p_perfs, dict):
+        for _, tv_c, _ in _PERF_FILTER_SPECS:
+            if tv_c in p_perfs and isinstance(p_perfs[tv_c], dict):
+                cfg["perf_configs"][tv_c] = {
+                    "en": bool(p_perfs[tv_c].get("en", False)),
+                    "val": float(p_perfs[tv_c].get("val", 0.0)),
+                }
+
+    cfg["f_en_price_chk"] = bool(preset_dict.get("f_en_price_chk", False))
+    cfg["f_min_price_val"] = float(preset_dict.get("f_min_price_val", 30.0))
+    cfg["f_en_chg_chk"] = bool(preset_dict.get("f_en_chg_chk", False))
+    cfg["f_min_chg_val"] = float(preset_dict.get("f_min_chg_val", 3.0))
+    cfg["f_en_avg_vol_chk"] = bool(preset_dict.get("f_en_avg_vol_chk", False))
+    cfg["f_vol_period_days_tv"] = int(preset_dict.get("f_vol_period_days_tv", 30))
+    cfg["f_min_avg_vol_k_val"] = float(preset_dict.get("f_min_avg_vol_k_val", 200.0))
+    cfg["f_en_rel_vol_chk"] = bool(preset_dict.get("f_en_rel_vol_chk", False))
+    cfg["f_min_rel_vol_val"] = float(preset_dict.get("f_min_rel_vol_val", 3.0))
+    cfg["f_en_new_high_chk"] = bool(preset_dict.get("f_en_new_high_chk", False))
+    cfg["f_new_high_period_val"] = preset_dict.get("f_new_high_period_val", "1 month")
+    return cfg
+
+
+def _seed_ia_dialog_keys(cfg):
+    """Seeds all dialog widget keys from a filter config dict (legal before dialog render or in on_click)."""
+    st.session_state["ia_df_indices"] = list(cfg.get("indices") or [])
+    st.session_state["ia_df_idx_mode"] = cfg.get("index_match_mode", "Match ANY (OR)")
+    st.session_state["ia_df_en_mcap"] = bool(cfg.get("en_mcap", False))
+    st.session_state["ia_df_min_mcap"] = int(cfg.get("min_mcap_cr", 1000))
+    st.session_state["ia_df_en_vol"] = bool(cfg.get("en_vol", False))
+    vp = int(cfg.get("vol_period_days", 60))
+    st.session_state["ia_df_vol_days"] = vp if vp in (10, 30, 60, 90) else 60
+    st.session_state["ia_df_min_vol"] = float(cfg.get("min_vol_cr", 5.0))
+    st.session_state["ia_df_en_ipo"] = bool(cfg.get("en_ipo", False))
+    ipo_v = cfg.get("ipo_filter", "All Stocks (No IPO Filter)")
+    st.session_state["ia_df_ipo"] = ipo_v if ipo_v in _IPO_OPTIONS else "All Stocks (No IPO Filter)"
+
+    st.session_state["ia_df_en_eps_q"] = bool(cfg.get("en_eps_q", False))
+    st.session_state["ia_df_min_eps_q"] = float(cfg.get("min_eps_q", 15.0))
+    st.session_state["ia_df_en_sales_q"] = bool(cfg.get("en_sales_q", False))
+    st.session_state["ia_df_min_sales_q"] = float(cfg.get("min_sales_q", 10.0))
+    st.session_state["ia_df_allow_na"] = bool(cfg.get("allow_na_growth", True))
+    st.session_state["ia_df_en_rs"] = bool(cfg.get("en_rs_rating", False))
+    st.session_state["ia_df_min_rs"] = int(cfg.get("min_rs_rating", 80))
+
+    st.session_state["ia_df_en_adr"] = bool(cfg.get("en_adr", False))
+    st.session_state["ia_df_min_adr"] = float(cfg.get("min_adr", 2.5))
+    st.session_state["ia_df_en_52l"] = bool(cfg.get("en_52l", False))
+    st.session_state["ia_df_min_52l"] = int(cfg.get("min_above_52l", 20))
+    st.session_state["ia_df_en_52h"] = bool(cfg.get("en_52h", False))
+    st.session_state["ia_df_max_52h"] = int(cfg.get("max_below_52h", 25))
+    st.session_state["ia_df_en_circ"] = bool(cfg.get("en_circuit", False))
+    st.session_state["ia_df_circ_val"] = list(cfg.get("circuit_val") or ["2%", "5%", "10%"])
+
+    mas = cfg.get("ma_configs") or _DEFAULT_IA_MA_CONFIGS
+    for i in range(5):
+        m = mas[i] if i < len(mas) else _DEFAULT_IA_MA_CONFIGS[i]
+        st.session_state[f"ia_df_ma{i}_en"] = bool(m.get("en", False))
+        st.session_state[f"ia_df_ma{i}_type"] = m.get("type", "SMA") if m.get("type") in ("EMA", "SMA") else "SMA"
+        st.session_state[f"ia_df_ma{i}_len"] = int(m.get("len", 50))
+
+    perfs = cfg.get("perf_configs") or {}
+    for _, tv_c, _ in _PERF_FILTER_SPECS:
+        pc = perfs.get(tv_c, {})
+        st.session_state[f"ia_df_perf_en_{tv_c}"] = bool(pc.get("en", False))
+        st.session_state[f"ia_df_perf_val_{tv_c}"] = float(pc.get("val", 0.0))
+
+    st.session_state["ia_df_en_price"] = bool(cfg.get("f_en_price_chk", False))
+    st.session_state["ia_df_min_price"] = float(cfg.get("f_min_price_val", 30.0))
+    st.session_state["ia_df_en_chg"] = bool(cfg.get("f_en_chg_chk", False))
+    st.session_state["ia_df_min_chg"] = float(cfg.get("f_min_chg_val", 3.0))
+    st.session_state["ia_df_en_avgv"] = bool(cfg.get("f_en_avg_vol_chk", False))
+    tv_vd = int(cfg.get("f_vol_period_days_tv", 30))
+    st.session_state["ia_df_avgv_days"] = tv_vd if tv_vd in (10, 30, 60, 90) else 30
+    st.session_state["ia_df_min_avgv"] = float(cfg.get("f_min_avg_vol_k_val", 200.0))
+    st.session_state["ia_df_en_relv"] = bool(cfg.get("f_en_rel_vol_chk", False))
+    st.session_state["ia_df_min_relv"] = float(cfg.get("f_min_rel_vol_val", 3.0))
+    st.session_state["ia_df_en_nh"] = bool(cfg.get("f_en_new_high_chk", False))
+    nh_p = cfg.get("f_new_high_period_val", "1 month")
+    nh_opts = ["1 month", "3 months", "6 months", "52 weeks", "All Time"]
+    st.session_state["ia_df_nh_per"] = nh_p if nh_p in nh_opts else "1 month"
+
+    wl_names = list(st.session_state.get("watchlists", {}).keys())
+    st.session_state["ia_df_inc_wls"] = [w for w in (cfg.get("inc_wls") or []) if w in wl_names]
+    valid_exc = ["[ALL WATCHLISTS]"] + wl_names
+    st.session_state["ia_df_exc_wls"] = [w for w in (cfg.get("exc_wls") or []) if w in valid_exc]
+
+
+def _cb_load_preset_into_ia_dialog():
+    """Callback: loads a saved Screener preset into dialog widgets while keeping the modal open."""
+    chosen = st.session_state.get("ia_df_preset_pick")
+    presets = st.session_state.get("filter_presets") or {}
+    if chosen and chosen in presets:
+        _seed_ia_dialog_keys(_preset_to_ia_filter_cfg(presets[chosen]))
+
+
+def _summarize_active_ia_filters(cfg):
+    """Returns (active_count, list_of_short_summary_tags) for the Group Deep Dive filter bar."""
+    tags = []
+    if cfg.get("indices"):
+        mode_s = "ALL" if str(cfg.get("index_match_mode", "")).startswith("Match ALL") else "ANY"
+        tags.append(f"Index({len(cfg['indices'])}·{mode_s})")
+    if cfg.get("en_mcap"):
+        tags.append(f"MCap ≥ ₹{int(cfg['min_mcap_cr'])}Cr")
+    if cfg.get("en_vol"):
+        tags.append(f"{int(cfg['vol_period_days'])}D Turn ≥ ₹{cfg['min_vol_cr']:g}Cr")
+    if cfg.get("en_ipo") and cfg.get("ipo_filter") != "All Stocks (No IPO Filter)":
+        tags.append(str(cfg["ipo_filter"]))
+    if cfg.get("en_eps_q"):
+        tags.append(f"EPS Q ≥ {cfg['min_eps_q']:g}%")
+    if cfg.get("en_sales_q"):
+        tags.append(f"Sales Q ≥ {cfg['min_sales_q']:g}%")
+    if cfg.get("en_rs_rating"):
+        tags.append(f"RS ≥ {int(cfg['min_rs_rating'])}")
+    if cfg.get("en_adr"):
+        tags.append(f"ADR ≥ {cfg['min_adr']:g}%")
+    if cfg.get("en_52l"):
+        tags.append(f"52WL +{int(cfg['min_above_52l'])}%")
+    if cfg.get("en_52h"):
+        tags.append(f"52WH ≤ {int(cfg['max_below_52h'])}%")
+    if cfg.get("en_circuit") and cfg.get("circuit_val"):
+        tags.append(f"No Circuit({','.join(cfg['circuit_val'])})")
+
+    for m in (cfg.get("ma_configs") or []):
+        if m.get("en"):
+            tags.append(f"> {m['type']}{int(m['len'])}")
+
+    perfs = cfg.get("perf_configs") or {}
+    for lbl, tv_c, _ in _PERF_FILTER_SPECS:
+        pc = perfs.get(tv_c, {})
+        if pc.get("en"):
+            tags.append(f"{lbl} ≥ {pc.get('val', 0.0):g}%")
+
+    if cfg.get("f_en_price_chk"):
+        tags.append(f"Price ≥ ₹{cfg['f_min_price_val']:g}")
+    if cfg.get("f_en_chg_chk"):
+        tags.append(f"Chg > {cfg['f_min_chg_val']:g}%")
+    if cfg.get("f_en_avg_vol_chk"):
+        tags.append(f"AvgVol{int(cfg['f_vol_period_days_tv'])}D ≥ {cfg['f_min_avg_vol_k_val']:g}")
+    if cfg.get("f_en_rel_vol_chk"):
+        tags.append(f"RelVol > {cfg['f_min_rel_vol_val']:g}x")
+    if cfg.get("f_en_new_high_chk"):
+        tags.append(f"New High({cfg['f_new_high_period_val']})")
+    if cfg.get("inc_wls"):
+        tags.append(f"In WL({len(cfg['inc_wls'])})")
+    if cfg.get("exc_wls"):
+        tags.append(f"Excl WL({len(cfg['exc_wls'])})")
+
+    return len(tags), tags
+
+
+def _apply_ia_deep_dive_filters(df_grp, cfg):
+    """Applies persisted Screener-grade filters (excluding Sector/Industry) to a Group Deep Dive DataFrame."""
+    active_cnt, _ = _summarize_active_ia_filters(cfg)
+    if df_grp is None or df_grp.empty or active_cnt == 0:
+        return df_grp
+
+    df = df_grp.copy()
+    if "_norm_name" not in df.columns:
+        df["_norm_name"] = df["name"].apply(normalize_ticker_key)
+
+    # Hydrate any missing raw TradingView columns from the cached NSE snapshot (~10 ms in RAM)
+    req_ma_cols = [f"{m['type']}{int(m['len'])}" for m in (cfg.get("ma_configs") or []) if m.get("en")]
+    vol_days = int(cfg.get("vol_period_days", 60))
+    tv_vol_days = int(cfg.get("f_vol_period_days_tv", 30))
+
+    needed_raw = set(req_ma_cols)
+    if cfg.get("en_vol"):
+        needed_raw.add(f"average_volume_{vol_days}d_calc")
+    if cfg.get("f_en_avg_vol_chk"):
+        needed_raw.add(f"average_volume_{tv_vol_days}d_calc")
+    if cfg.get("en_52l"):
+        needed_raw.add("price_52_week_low")
+    if cfg.get("en_52h"):
+        needed_raw.add("price_52_week_high")
+    if cfg.get("f_en_new_high_chk"):
+        period_map = {
+            "1 month": "High.1M",
+            "3 months": "High.3M",
+            "6 months": "High.6M",
+            "52 weeks": "price_52_week_high",
+            "All Time": "High.All",
+        }
+        needed_raw.update({"high", period_map.get(cfg.get("f_new_high_period_val", "1 month"), "High.1M")})
+    if cfg.get("en_circuit"):
+        needed_raw.update({"high", "low", "open", "close", "change"})
+    for _, tv_c, disp_c in _PERF_FILTER_SPECS:
+        if (cfg.get("perf_configs") or {}).get(tv_c, {}).get("en") and disp_c not in df.columns:
+            needed_raw.add(tv_c)
+
+    missing_cols = [c for c in needed_raw if c not in df.columns]
+    if missing_cols:
+        try:
+            snap = fetch_screener_data(["NSE"], 0, vol_days, req_ma_cols, 4000)
+            if snap is not None and not snap.empty:
+                if "_norm_name" not in snap.columns:
+                    snap["_norm_name"] = snap["name"].apply(normalize_ticker_key)
+                snap_dedup = snap.drop_duplicates(subset=["_norm_name"], keep="first")
+                join_cols = [c for c in missing_cols if c in snap_dedup.columns]
+                if join_cols:
+                    df = df.merge(snap_dedup[["_norm_name"] + join_cols], on="_norm_name", how="left")
+        except Exception:
+            pass
+
+        tv_v_col = f"average_volume_{tv_vol_days}d_calc"
+        if cfg.get("f_en_avg_vol_chk") and tv_v_col not in df.columns and tv_vol_days != vol_days:
+            try:
+                snap2 = fetch_screener_data(["NSE"], 0, tv_vol_days, [], 4000)
+                if snap2 is not None and not snap2.empty and tv_v_col in snap2.columns:
+                    if "_norm_name" not in snap2.columns:
+                        snap2["_norm_name"] = snap2["name"].apply(normalize_ticker_key)
+                    snap2_d = snap2.drop_duplicates(subset=["_norm_name"], keep="first")
+                    df = df.merge(snap2_d[["_norm_name", tv_v_col]], on="_norm_name", how="left")
+            except Exception:
+                pass
+
+    close_ser = pd.to_numeric(
+        df["close"] if "close" in df.columns else df.get("Close"),
+        errors="coerce",
+    )
+    chg_ser = pd.to_numeric(
+        df["change"] if "change" in df.columns else df.get("Change %"),
+        errors="coerce",
+    )
+
+    # 1. NSE Index Filter
+    if cfg.get("indices"):
+        allowed_syms, _, _ = resolve_index_filter_symbols(
+            cfg["indices"], cfg.get("index_match_mode", "Match ANY (OR)")
+        )
+        if allowed_syms is not None:
+            df = df[df["_norm_name"].isin(allowed_syms)]
+            close_ser = close_ser.loc[df.index]
+            chg_ser = chg_ser.loc[df.index]
+
+    # 2. Liquidity & Market Cap
+    if cfg.get("en_mcap") and "Market Cap (₹ Cr)" in df.columns:
+        df = df[pd.to_numeric(df["Market Cap (₹ Cr)"], errors="coerce") >= float(cfg["min_mcap_cr"])]
+
+    if cfg.get("en_vol") and not df.empty:
+        turn_disp = f"{vol_days}D Close×AvgVol (₹ Cr)"
+        tv_vol_col = f"average_volume_{vol_days}d_calc"
+        if turn_disp in df.columns:
+            turn_cr = pd.to_numeric(df[turn_disp], errors="coerce")
+        elif tv_vol_col in df.columns:
+            c_sub = pd.to_numeric(df["close"] if "close" in df.columns else df["Close"], errors="coerce")
+            turn_cr = (c_sub * pd.to_numeric(df[tv_vol_col], errors="coerce")) / 10_000_000.0
+        else:
+            turn_cr = None
+        if turn_cr is not None:
+            df = df[turn_cr >= float(cfg["min_vol_cr"])]
+
+    # 3. IPO Vintage
+    if cfg.get("en_ipo") and cfg.get("ipo_filter") != "All Stocks (No IPO Filter)" and not df.empty:
+        if "IPO_Date_DT" not in df.columns:
+            if "IPO Date" in df.columns:
+                df["IPO_Date_DT"] = pd.to_datetime(df["IPO Date"], errors="coerce")
+            else:
+                df = add_clean_ipo_date_col(df)
+        now_dt = pd.Timestamp.now()
+        ipo_c = cfg["ipo_filter"]
+        if ipo_c == "Recent IPO: Past 1 Month":
+            df = df[df["IPO_Date_DT"] >= now_dt - pd.DateOffset(months=1)]
+        elif ipo_c == "Recent IPO: Past 3 Months":
+            df = df[df["IPO_Date_DT"] >= now_dt - pd.DateOffset(months=3)]
+        elif ipo_c == "Recent IPO: Past 6 Months":
+            df = df[df["IPO_Date_DT"] >= now_dt - pd.DateOffset(months=6)]
+        elif ipo_c == "Recent IPO: Past 1 Year":
+            df = df[df["IPO_Date_DT"] >= now_dt - pd.DateOffset(years=1)]
+        elif ipo_c == "Recent IPO: Past 2 Years":
+            df = df[df["IPO_Date_DT"] >= now_dt - pd.DateOffset(years=2)]
+        elif ipo_c == "Seasoned: Listed > 1 Year Ago":
+            df = df[(df["IPO_Date_DT"] < now_dt - pd.DateOffset(years=1)) | df["IPO_Date_DT"].isna()]
+        elif ipo_c == "Seasoned: Listed > 3 Years Ago":
+            df = df[(df["IPO_Date_DT"] < now_dt - pd.DateOffset(years=3)) | df["IPO_Date_DT"].isna()]
+        elif ipo_c == "Seasoned: Listed > 5 Years Ago":
+            df = df[(df["IPO_Date_DT"] < now_dt - pd.DateOffset(years=5)) | df["IPO_Date_DT"].isna()]
+
+    # 4. CAN SLIM Fundamentals & RS Rating
+    allow_na = bool(cfg.get("allow_na_growth", True))
+    if cfg.get("en_eps_q") and not df.empty:
+        if "EPS Q YoY %" not in df.columns:
+            df["EPS Q YoY %"] = coalesce_columns(df, EPS_Q_ALIASES).round(2)
+        eps_s = pd.to_numeric(df["EPS Q YoY %"], errors="coerce")
+        df = df[(eps_s >= float(cfg["min_eps_q"])) | (eps_s.isna() if allow_na else False)]
+
+    if cfg.get("en_sales_q") and not df.empty:
+        if "Sales Q YoY %" not in df.columns:
+            df["Sales Q YoY %"] = coalesce_columns(df, SALES_Q_ALIASES).round(2)
+        sal_s = pd.to_numeric(df["Sales Q YoY %"], errors="coerce")
+        df = df[(sal_s >= float(cfg["min_sales_q"])) | (sal_s.isna() if allow_na else False)]
+
+    if cfg.get("en_rs_rating") and "RS Rating" in df.columns and not df.empty:
+        df = df[pd.to_numeric(df["RS Rating"], errors="coerce") >= int(cfg["min_rs_rating"])]
+
+    # 5. ADR %, 52W Range & Circuit Exclusion
+    if cfg.get("en_adr") and not df.empty:
+        adr_s = pd.to_numeric(
+            df["ADR_pct"] if "ADR_pct" in df.columns else df.get("ADR %"),
+            errors="coerce",
+        )
+        df = df[adr_s >= float(cfg["min_adr"])]
+
+    if cfg.get("en_52l") and "price_52_week_low" in df.columns and not df.empty:
+        c_sub = pd.to_numeric(df["close"] if "close" in df.columns else df["Close"], errors="coerce")
+        l52 = pd.to_numeric(df["price_52_week_low"], errors="coerce")
+        pct_above_l = ((c_sub - l52) / l52.replace(0, np.nan)) * 100.0
+        df = df[pct_above_l >= float(cfg["min_above_52l"])]
+
+    if cfg.get("en_52h") and not df.empty:
+        if "price_52_week_high" in df.columns:
+            c_sub = pd.to_numeric(df["close"] if "close" in df.columns else df["Close"], errors="coerce")
+            h52 = pd.to_numeric(df["price_52_week_high"], errors="coerce")
+            pct_below_h = ((h52 - c_sub) / h52.replace(0, np.nan)) * 100.0
+            df = df[pct_below_h <= float(cfg["max_below_52h"])]
+        elif "Pct_Below_52WH" in df.columns:
+            df = df[pd.to_numeric(df["Pct_Below_52WH"], errors="coerce") <= float(cfg["max_below_52h"])]
+
+    if cfg.get("en_circuit") and cfg.get("circuit_val") and not df.empty:
+        nse_bands_map = get_nse_circuit_bands()
+        circ_mask = get_circuit_exclude_mask(df, nse_bands_map, cfg["circuit_val"])
+        df = df[~circ_mask]
+
+    # 6. Moving Averages (Price > MA)
+    bool_ma_fallback = {
+        "EMA21": "Above_21EMA",
+        "SMA20": "Above_20SMA",
+        "SMA50": "Above_50SMA",
+        "SMA200": "Above_200SMA",
+    }
+    for m in (cfg.get("ma_configs") or []):
+        if m.get("en") and not df.empty:
+            col_name = f"{m['type']}{int(m['len'])}"
+            if col_name in df.columns:
+                c_sub = pd.to_numeric(df["close"] if "close" in df.columns else df["Close"], errors="coerce")
+                df = df[c_sub > pd.to_numeric(df[col_name], errors="coerce")]
+            elif col_name in bool_ma_fallback and bool_ma_fallback[col_name] in df.columns:
+                df = df[df[bool_ma_fallback[col_name]].fillna(False)]
+
+    # 7. Performance Filters
+    perfs = cfg.get("perf_configs") or {}
+    for _, tv_c, disp_c in _PERF_FILTER_SPECS:
+        pc = perfs.get(tv_c, {})
+        if pc.get("en") and not df.empty:
+            p_col = tv_c if tv_c in df.columns else (disp_c if disp_c in df.columns else None)
+            if p_col:
+                df = df[pd.to_numeric(df[p_col], errors="coerce") >= float(pc.get("val", 0.0))]
+
+    # 8. Custom TradingView Momentum & Volume Filters
+    if cfg.get("f_en_price_chk") and not df.empty:
+        c_sub = pd.to_numeric(df["close"] if "close" in df.columns else df["Close"], errors="coerce")
+        df = df[c_sub >= float(cfg["f_min_price_val"])]
+
+    if cfg.get("f_en_chg_chk") and not df.empty:
+        ch_sub = pd.to_numeric(df["change"] if "change" in df.columns else df["Change %"], errors="coerce")
+        df = df[ch_sub > float(cfg["f_min_chg_val"])]
+
+    if cfg.get("f_en_avg_vol_chk") and not df.empty:
+        av_col = f"average_volume_{tv_vol_days}d_calc"
+        if av_col in df.columns:
+            df = df[pd.to_numeric(df[av_col], errors="coerce") >= float(cfg["f_min_avg_vol_k_val"])]
+
+    if cfg.get("f_en_rel_vol_chk") and not df.empty:
+        rv_col = "relative_volume_10d_calc" if "relative_volume_10d_calc" in df.columns else ("Rel Vol" if "Rel Vol" in df.columns else None)
+        if rv_col:
+            df = df[pd.to_numeric(df[rv_col], errors="coerce") > float(cfg["f_min_rel_vol_val"])]
+
+    if cfg.get("f_en_new_high_chk") and not df.empty:
+        period_map = {
+            "1 month": "High.1M",
+            "3 months": "High.3M",
+            "6 months": "High.6M",
+            "52 weeks": "price_52_week_high",
+            "All Time": "High.All",
+        }
+        hi_col = period_map.get(cfg.get("f_new_high_period_val", "1 month"))
+        if hi_col and hi_col in df.columns and "high" in df.columns:
+            df = df[
+                pd.to_numeric(df["high"], errors="coerce").round(2)
+                >= pd.to_numeric(df[hi_col], errors="coerce").round(2)
+            ]
+
+    # 9. Watchlist Cross-Filters
+    if cfg.get("inc_wls") and not df.empty:
+        valid_syms = set()
+        for w_name in cfg["inc_wls"]:
+            valid_syms.update(normalize_ticker_key(s) for s in st.session_state.watchlists.get(w_name, []))
+        df = df[df["_norm_name"].isin(valid_syms)]
+
+    if cfg.get("exc_wls") and not df.empty:
+        exc_syms = set()
+        wl_all = list(st.session_state.watchlists.keys())
+        wls_to_check = wl_all if "[ALL WATCHLISTS]" in cfg["exc_wls"] else cfg["exc_wls"]
+        for w_name in wls_to_check:
+            exc_syms.update(normalize_ticker_key(s) for s in st.session_state.watchlists.get(w_name, []))
+        df = df[~df["_norm_name"].isin(exc_syms)]
+
+    return df
+
+
+@st.dialog("🎛️ Group Deep Dive Filters (Persisted Across Refresh)", width="large")
+def _show_ia_filters_dialog():
+    """Modal dialog exposing all Screener filters (except Sector/Industry) for Group Deep Dive stocks."""
+    st.caption("Filters here apply to the **Group Deep Dive** constituents (Table & Chart View) and save automatically to your account.")
+
+    # Quick-Load from Saved Screener Presets
+    presets = st.session_state.get("filter_presets") or {}
+    if presets:
+        p1, p2 = st.columns([2.6, 1.2])
+        with p1:
+            st.selectbox(
+                "Load from Saved Screener Preset:",
+                options=list(presets.keys()),
+                key="ia_df_preset_pick",
+                label_visibility="collapsed",
+            )
+        with p2:
+            st.button(
+                "📥 Load Preset",
+                use_container_width=True,
+                key="ia_df_load_preset_btn",
+                on_click=_cb_load_preset_into_ia_dialog,
+            )
+
+    tab_core, tab_tech, tab_tv = st.tabs([
+        "💰 Liquidity, Fundamentals & Index",
+        "📈 MAs, Performance & 52W",
+        "⚡ TV Momentum & Watchlists",
+    ])
+
+    with tab_core:
+        r1c1, r1c2 = st.columns(2)
+        with r1c1:
+            en_mcap = st.checkbox("Min Market Cap (₹ Cr)", key="ia_df_en_mcap")
+            min_mcap = st.number_input("MCap ≥", min_value=0, max_value=500000, step=100, disabled=not en_mcap, key="ia_df_min_mcap", label_visibility="collapsed")
+        with r1c2:
+            en_rs = st.checkbox("Min RS Rating (1–99)", key="ia_df_en_rs")
+            min_rs = st.number_input("RS ≥", min_value=1, max_value=99, step=5, disabled=not en_rs, key="ia_df_min_rs", label_visibility="collapsed")
+
+        r2c1, r2c2, r2c3 = st.columns([1.1, 1.0, 1.2])
+        with r2c1:
+            en_vol = st.checkbox("Min Daily Turnover (₹ Cr)", key="ia_df_en_vol")
+        with r2c2:
+            vol_days = st.selectbox("Window", options=[10, 30, 60, 90], format_func=lambda d: f"{d} Days", disabled=not en_vol, key="ia_df_vol_days", label_visibility="collapsed")
+        with r2c3:
+            min_vol = st.number_input("Turnover ≥ ₹ Cr", min_value=0.0, max_value=1000.0, step=0.5, disabled=not en_vol, key="ia_df_min_vol", label_visibility="collapsed")
+
+        r3c1, r3c2, r3c3 = st.columns([1.1, 1.1, 1.0])
+        with r3c1:
+            en_eps_q = st.checkbox("Min EPS Q YoY %", key="ia_df_en_eps_q")
+            min_eps_q = st.number_input("EPS Q ≥ %", min_value=-200.0, max_value=1000.0, step=5.0, disabled=not en_eps_q, key="ia_df_min_eps_q", label_visibility="collapsed")
+        with r3c2:
+            en_sales_q = st.checkbox("Min Sales Q YoY %", key="ia_df_en_sales_q")
+            min_sales_q = st.number_input("Sales Q ≥ %", min_value=-200.0, max_value=1000.0, step=5.0, disabled=not en_sales_q, key="ia_df_min_sales_q", label_visibility="collapsed")
+        with r3c3:
+            st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+            allow_na = st.checkbox("Allow N/A Growth", disabled=not (en_eps_q or en_sales_q), key="ia_df_allow_na")
+
+        r4c1, r4c2 = st.columns([1.0, 2.2])
+        with r4c1:
+            en_ipo = st.checkbox("IPO Vintage Filter", key="ia_df_en_ipo")
+        with r4c2:
+            ipo_filter = st.selectbox("IPO Window", options=_IPO_OPTIONS, disabled=not en_ipo, key="ia_df_ipo", label_visibility="collapsed")
+
+        avail_indices = _get_available_nse_indices()
+        if avail_indices:
+            i1, i2 = st.columns([2.2, 1.1])
+            with i1:
+                sel_indices = st.multiselect("🏛️ NSE Index Constituents:", options=avail_indices, key="ia_df_indices")
+            with i2:
+                idx_mode = st.selectbox("Index Match Mode:", options=["Match ANY (OR)", "Match ALL (AND)"], disabled=not sel_indices, key="ia_df_idx_mode")
+        else:
+            sel_indices = list(st.session_state.get("ia_df_indices") or [])
+            idx_mode = st.session_state.get("ia_df_idx_mode", "Match ANY (OR)")
+
+    with tab_tech:
+        v1, v2, v3 = st.columns(3)
+        with v1:
+            en_adr = st.checkbox("Min 20D ADR %", key="ia_df_en_adr")
+            min_adr = st.number_input("ADR ≥ %", min_value=0.0, max_value=25.0, step=0.25, disabled=not en_adr, key="ia_df_min_adr", label_visibility="collapsed")
+        with v2:
+            en_52l = st.checkbox("Min % Above 52W Low", key="ia_df_en_52l")
+            min_52l = st.number_input("Above 52WL ≥ %", min_value=0, max_value=500, step=5, disabled=not en_52l, key="ia_df_min_52l", label_visibility="collapsed")
+        with v3:
+            en_52h = st.checkbox("Max % Below 52W High", key="ia_df_en_52h")
+            max_52h = st.number_input("Below 52WH ≤ %", min_value=0, max_value=95, step=5, disabled=not en_52h, key="ia_df_max_52h", label_visibility="collapsed")
+
+        cc1, cc2 = st.columns([1.1, 2.0])
+        with cc1:
+            en_circ = st.checkbox("Exclude Circuit Bands", key="ia_df_en_circ")
+        with cc2:
+            circ_val = st.multiselect("Bands", options=["2%", "5%", "10%"], disabled=not en_circ, key="ia_df_circ_val", label_visibility="collapsed")
+
+        st.markdown("**Moving Averages (Close > MA):**")
+        ma_configs_out = []
+        for i in range(5):
+            mc1, mc2, mc3 = st.columns([0.9, 1.0, 1.0])
+            with mc1:
+                m_en = st.checkbox(f"MA {i + 1}", key=f"ia_df_ma{i}_en")
+            with mc2:
+                m_type = st.selectbox("Type", options=["EMA", "SMA"], disabled=not m_en, key=f"ia_df_ma{i}_type", label_visibility="collapsed")
+            with mc3:
+                m_len = st.number_input("Len", min_value=5, max_value=400, step=1, disabled=not m_en, key=f"ia_df_ma{i}_len", label_visibility="collapsed")
+            ma_configs_out.append({"en": bool(m_en), "type": m_type, "len": int(m_len)})
+
+        st.markdown("**Minimum Performance %:**")
+        perf_configs_out = {}
+        for row_i in range(0, len(_PERF_FILTER_SPECS), 3):
+            p_cols = st.columns(3)
+            for ci, (lbl, tv_c, _) in enumerate(_PERF_FILTER_SPECS[row_i : row_i + 3]):
+                with p_cols[ci]:
+                    p_en = st.checkbox(f"{lbl} ≥ %", key=f"ia_df_perf_en_{tv_c}")
+                    p_val = st.number_input(f"{lbl} val", min_value=-100.0, max_value=1000.0, step=2.0, disabled=not p_en, key=f"ia_df_perf_val_{tv_c}", label_visibility="collapsed")
+                    perf_configs_out[tv_c] = {"en": bool(p_en), "val": float(p_val)}
+
+    with tab_tv:
+        t1, t2 = st.columns(2)
+        with t1:
+            en_price = st.checkbox("Min Stock Price (₹)", key="ia_df_en_price")
+            min_price = st.number_input("Price ≥ ₹", min_value=0.0, max_value=100000.0, step=10.0, disabled=not en_price, key="ia_df_min_price", label_visibility="collapsed")
+        with t2:
+            en_chg = st.checkbox("Min Daily Change % (>)", key="ia_df_en_chg")
+            min_chg = st.number_input("Chg > %", min_value=-20.0, max_value=30.0, step=0.5, disabled=not en_chg, key="ia_df_min_chg", label_visibility="collapsed")
+
+        t3a, t3b, t3c = st.columns([1.2, 0.9, 1.1])
+        with t3a:
+            en_avgv = st.checkbox("Min Avg Volume (TV)", key="ia_df_en_avgv")
+        with t3b:
+            avgv_days = st.selectbox("Vol Days", options=[10, 30, 60, 90], format_func=lambda d: f"{d}D", disabled=not en_avgv, key="ia_df_avgv_days", label_visibility="collapsed")
+        with t3c:
+            min_avgv = st.number_input("Min Avg Vol", min_value=0.0, max_value=1e9, step=50.0, disabled=not en_avgv, key="ia_df_min_avgv", label_visibility="collapsed")
+
+        t4, t5a, t5b = st.columns([1.2, 0.95, 1.05])
+        with t4:
+            en_relv = st.checkbox("Min Relative Volume (>)", key="ia_df_en_relv")
+            min_relv = st.number_input("Rel Vol >", min_value=0.0, max_value=50.0, step=0.25, disabled=not en_relv, key="ia_df_min_relv", label_visibility="collapsed")
+        with t5a:
+            en_nh = st.checkbox("New High Filter", key="ia_df_en_nh")
+        with t5b:
+            nh_per = st.selectbox("NH Period", options=["1 month", "3 months", "6 months", "52 weeks", "All Time"], disabled=not en_nh, key="ia_df_nh_per", label_visibility="collapsed")
+
+        st.markdown("**Watchlist Cross-Filters:**")
+        wl_names = list(st.session_state.get("watchlists", {}).keys())
+        w1, w2 = st.columns(2)
+        with w1:
+            inc_wls = st.multiselect("🔍 Include ONLY stocks in:", options=wl_names, key="ia_df_inc_wls")
+        with w2:
+            exc_wls = st.multiselect("🚫 Exclude stocks in:", options=["[ALL WATCHLISTS]"] + wl_names, key="ia_df_exc_wls")
+
+    st.markdown("---")
+    b_clr, b_apply = st.columns(2)
+    with b_clr:
+        if st.button("🧹 Clear All & Save", use_container_width=True, key="ia_df_clear_save_btn"):
+            _persist_ia_filters(copy.deepcopy(DEFAULT_IA_DEEP_DIVE_FILTERS))
+            _rerun_app()
+    with b_apply:
+        if st.button("✅ Apply & Save Filters", type="primary", use_container_width=True, key="ia_df_apply_save_btn"):
+            new_cfg = {
+                "indices": list(sel_indices),
+                "index_match_mode": idx_mode,
+                "en_mcap": bool(en_mcap),
+                "min_mcap_cr": int(min_mcap),
+                "en_vol": bool(en_vol),
+                "vol_period_days": int(vol_days),
+                "min_vol_cr": float(min_vol),
+                "en_ipo": bool(en_ipo),
+                "ipo_filter": ipo_filter,
+                "en_eps_q": bool(en_eps_q),
+                "min_eps_q": float(min_eps_q),
+                "en_sales_q": bool(en_sales_q),
+                "min_sales_q": float(min_sales_q),
+                "allow_na_growth": bool(allow_na),
+                "en_rs_rating": bool(en_rs),
+                "min_rs_rating": int(min_rs),
+                "en_adr": bool(en_adr),
+                "min_adr": float(min_adr),
+                "en_52l": bool(en_52l),
+                "min_above_52l": int(min_52l),
+                "en_52h": bool(en_52h),
+                "max_below_52h": int(max_52h),
+                "en_circuit": bool(en_circ),
+                "circuit_val": list(circ_val),
+                "ma_configs": ma_configs_out,
+                "perf_configs": perf_configs_out,
+                "f_en_price_chk": bool(en_price),
+                "f_min_price_val": float(min_price),
+                "f_en_chg_chk": bool(en_chg),
+                "f_min_chg_val": float(min_chg),
+                "f_en_avg_vol_chk": bool(en_avgv),
+                "f_vol_period_days_tv": int(avgv_days),
+                "f_min_avg_vol_k_val": float(min_avgv),
+                "f_en_rel_vol_chk": bool(en_relv),
+                "f_min_rel_vol_val": float(min_relv),
+                "f_en_new_high_chk": bool(en_nh),
+                "f_new_high_period_val": nh_per,
+                "inc_wls": list(inc_wls),
+                "exc_wls": list(exc_wls),
+            }
+            _persist_ia_filters(new_cfg)
+            _rerun_app()
 
 
 def _render_preset_logic_box(preset_choice, metric_col, rs_pct_col):
@@ -303,7 +1077,12 @@ def _extract_clicked_bar_label(event, ordered_plot_labels):
 
 def _enrich_constituent_display(df_sub):
     """Vectorized formatting for Watchlist dots, Circuit badges, and AI Fundamental verdicts."""
+    if df_sub is None or df_sub.empty:
+        return pd.DataFrame()
+
     df_c = df_sub.copy()
+    if "_norm_name" not in df_c.columns:
+        df_c["_norm_name"] = df_c["name"].apply(normalize_ticker_key)
     df_c["_rs_sort"] = pd.to_numeric(df_c["RS Rating"], errors="coerce").fillna(-1)
     df_c["_mc_sort"] = df_c["Market Cap (₹ Cr)"].fillna(-1)
     df_c = df_c.sort_values(by=["_rs_sort", "_mc_sort"], ascending=[False, False]).reset_index(drop=True)
@@ -338,7 +1117,8 @@ def _enrich_constituent_display(df_sub):
         for k, v in st.session_state.fundamental_reports.items()
     }
     df_c["Fundamental"] = df_c["_norm_name"].map(fund_badge_map).fillna("⚪ Not Analyzed")
-    df_c["% Off 52WH"] = df_c["Pct_Below_52WH"]
+    if "Pct_Below_52WH" in df_c.columns:
+        df_c["% Off 52WH"] = df_c["Pct_Below_52WH"]
 
     df_c["name"] = [
         f"{nm}{' 🚨' if circ else ''}{(' ' + wl_dot_map[nn]) if nn in wl_dot_map else ''}".strip()
@@ -433,22 +1213,29 @@ def _render_synthetic_chart_fragment(df_grp, selected_group, turnover_col, key_p
 
 
 @_fragment
-def _render_constituent_section_fragment(df_disp, selected_group, turnover_col, key_prefix):
+def _render_constituent_section_fragment(df_grp_raw, selected_group, turnover_col, key_prefix):
     """
-    Isolated @st.fragment for Group Deep Dive Pattern Recognition Engine, Constituent Table View /
-    Chart View toggle, row selection, Watchlist bulk-add, and Chart View pagination without
-    re-running parent charts, group metrics, or the Synthetic Index chart.
+    Isolated @st.fragment for Group Deep Dive Screener Filters (persisted), Pattern Recognition Engine,
+    Constituent Table View / Chart View toggle, row selection, Watchlist bulk-add, and Chart View
+    pagination without re-running parent charts, group metrics, or the Synthetic Index chart.
     """
     grp_slug = normalize_ticker_key(selected_group)
-    total_constituents = len(df_disp)
+    total_group_stocks = len(df_grp_raw)
 
-    # Group-scoped Pattern Recognition Engine (off by default per group so group switches stay instant)
+    # 1. Apply persisted Group Deep Dive Screener filters FIRST (before display badges & pattern scan)
+    ia_filt_cfg = _get_saved_ia_filters()
+    active_filt_cnt, active_filt_tags = _summarize_active_ia_filters(ia_filt_cfg)
+    df_filtered_raw = _apply_ia_deep_dive_filters(df_grp_raw, ia_filt_cfg) if active_filt_cnt > 0 else df_grp_raw
+    df_disp = _enrich_constituent_display(df_filtered_raw)
+    filtered_count = len(df_disp)
+
+    # 2. Group-scoped Pattern Recognition Engine (off by default per group so group switches stay instant)
     with st.expander(
-        f"📐 Quantitative Pattern Recognition Engine — Scan {selected_group} ({total_constituents} Stocks)",
+        f"📐 Quantitative Pattern Recognition Engine — Scan {selected_group} ({filtered_count} Stocks)",
         expanded=False,
     ):
         st.caption(
-            "Scans only the constituents of this Group Deep Dive using the shared OHLCV cache "
+            "Scans the active constituents of this Group Deep Dive using the shared OHLCV cache "
             "and draws detected trendlines, base channels & daily trigger arrows directly on Chart View and Stock Research."
         )
         c_en, c_mode = st.columns([1, 2])
@@ -506,20 +1293,47 @@ def _render_constituent_section_fragment(df_disp, selected_group, turnover_col, 
     df_active = df_disp
     pat_ran = False
     if ia_en_patterns and not df_disp.empty and any(ia_pat_config.values()):
-        with st.spinner(f"📐 Scanning {total_constituents} constituents in {selected_group} via cached OHLCV..."):
+        with st.spinner(f"📐 Scanning {filtered_count} constituents in {selected_group} via cached OHLCV..."):
             from modules.patterns import run_pattern_engine
             df_active = run_pattern_engine(df_disp, ia_pat_config, ia_combo_mode)
             pat_ran = True
 
-    ch1, ch2 = st.columns([2.6, 1.2])
+    # 3. Header + Compact Filter Icon Button + Table/Chart View Switch
+    ch1, ch_filt, ch2 = st.columns([2.35, 0.72, 1.15])
     with ch1:
         if pat_ran:
             st.markdown(
                 f"#### 📋 Constituent Stocks in **{selected_group}** "
-                f"— 📐 **{len(df_active)} of {total_constituents}** Pattern Matches (Sorted by RS Rating)"
+                f"— 📐 **{len(df_active)} of {filtered_count}** Pattern Matches"
+            )
+        elif active_filt_cnt > 0:
+            st.markdown(
+                f"#### 📋 Constituent Stocks in **{selected_group}** "
+                f"— **{filtered_count} of {total_group_stocks}** Filtered"
             )
         else:
             st.markdown(f"#### 📋 Constituent Stocks in **{selected_group}** (Sorted by RS Rating)")
+
+    with ch_filt:
+        btn_supports_icon = "icon" in inspect.signature(st.button).parameters
+        btn_lbl = f"({active_filt_cnt})" if active_filt_cnt > 0 else "Filter"
+        btn_type = "primary" if active_filt_cnt > 0 else "secondary"
+        btn_kwargs = {
+            "type": btn_type,
+            "use_container_width": True,
+            "key": f"{key_prefix}_open_filt_btn_{grp_slug}",
+            "help": "Screener Filters for Group Deep Dive stocks (saved automatically across refreshes)",
+        }
+        if btn_supports_icon:
+            btn_kwargs["icon"] = ":material/filter_alt:"
+            clicked_filt = st.button(btn_lbl, **btn_kwargs)
+        else:
+            clicked_filt = st.button(f"🎛️ {btn_lbl}", **btn_kwargs)
+
+        if clicked_filt:
+            _seed_ia_dialog_keys(ia_filt_cfg)
+            _show_ia_filters_dialog()
+
     with ch2:
         const_view = st.radio(
             "Constituent Display Mode",
@@ -529,15 +1343,31 @@ def _render_constituent_section_fragment(df_disp, selected_group, turnover_col, 
             label_visibility="collapsed",
         )
 
+    # Compact active-filter summary bar with 1-click Clear
+    if active_filt_cnt > 0:
+        af_l, af_r = st.columns([4.2, 0.75])
+        with af_l:
+            st.caption(f"🎛️ **Saved Deep Dive Filters ({active_filt_cnt}):** " + " · ".join(active_filt_tags))
+        with af_r:
+            if st.button("✕ Clear", use_container_width=True, key=f"{key_prefix}_clr_filt_btn_{grp_slug}"):
+                _persist_ia_filters(copy.deepcopy(DEFAULT_IA_DEEP_DIVE_FILTERS))
+                _rerun_app()
+
     if df_active.empty:
-        st.warning(
-            f"No constituents in **{selected_group}** matched the selected geometric patterns or triggers. "
-            "Uncheck **Enable Pattern Scan** or select broader patterns above to view all stocks."
-        )
+        if pat_ran:
+            st.warning(
+                f"No constituents in **{selected_group}** matched the selected geometric patterns or triggers. "
+                "Uncheck **Enable Pattern Scan** or loosen your Deep Dive filters above."
+            )
+        else:
+            st.warning(
+                f"No constituents in **{selected_group}** passed your saved Deep Dive filters. "
+                "Click the **Filter** button or **✕ Clear** above to view all stocks in this group."
+            )
         return
 
     if const_view == "📈 Chart View":
-        cg_suffix = f"{grp_slug[:18]}_pat" if pat_ran else grp_slug[:18]
+        cg_suffix = f"{grp_slug[:16]}_f{active_filt_cnt}{'_pat' if pat_ran else ''}"
         render_chart_grid_body(
             df_active,
             key_prefix=f"{key_prefix}_cg_{cg_suffix}",
@@ -571,7 +1401,7 @@ def _render_constituent_section_fragment(df_disp, selected_group, turnover_col, 
             table_cols.insert(4, "Detected_Pattern")
         table_cols = [c for c in table_cols if c in df_active.columns]
 
-        tbl_key = f"{key_prefix}_const_tbl_{grp_slug}{'_pat' if pat_ran else ''}"
+        tbl_key = f"{key_prefix}_const_tbl_{grp_slug}_f{active_filt_cnt}{'_pat' if pat_ran else ''}"
         ev_const = st.dataframe(
             df_active[table_cols],
             use_container_width=True,
@@ -618,7 +1448,7 @@ def _render_constituent_section_fragment(df_disp, selected_group, turnover_col, 
 
 
 def _render_group_deep_dive(df_filtered, group_col, selected_group, key_prefix):
-    """Renders the on-the-fly Equal-Weighted Synthetic Chart + Constituent Stocks (Table / Chart View)."""
+    """Renders the on-the-fly Equal-Weighted Synthetic Chart + Constituent Stocks (Filters / Pattern / Table / Chart)."""
     if not selected_group:
         return
 
@@ -633,9 +1463,8 @@ def _render_group_deep_dive(df_filtered, group_col, selected_group, key_prefix):
     # Sibling Fragment 1: Equal-Weighted Synthetic Chart
     _render_synthetic_chart_fragment(df_grp, selected_group, turnover_col, key_prefix)
 
-    # Sibling Fragment 2: Constituent Pattern Engine + Table View / Chart View Switch
-    df_disp = _enrich_constituent_display(df_grp)
-    _render_constituent_section_fragment(df_disp, selected_group, turnover_col, key_prefix)
+    # Sibling Fragment 2: Persisted Deep Dive Filters + Pattern Engine + Table View / Chart View Switch
+    _render_constituent_section_fragment(df_grp, selected_group, turnover_col, key_prefix)
 
 
 def render_industry_analytics_tab():
