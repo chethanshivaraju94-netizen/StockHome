@@ -239,12 +239,12 @@ def load_filter_presets(preloaded_docs=None):
             "pat_flat": True,
             "pat_flag": True,
             "pat_asc_tri": True,
-            "pat_desc_tri": False,
+            "pat_desc_tri": True,
             "pat_sym_tri": True,
-            "pat_inside": True,
-            "pat_ema21": True,
-            "pat_ema10": True,
-            "pat_gap_rev": True,
+            "pat_inside": False,
+            "pat_ema21": False,
+            "pat_ema10": False,
+            "pat_gap_rev": False,
             # --- CUSTOM TV FILTERS ---
             "f_en_price_chk": True,
             "f_min_price_val": 30.0,
@@ -404,6 +404,8 @@ def init_session_state():
         st.session_state.active_scan_summary = {}
     if "rs_rating_map" not in st.session_state:
         st.session_state.rs_rating_map = {}
+    if "pattern_overlays" not in st.session_state:
+        st.session_state.pattern_overlays = {}
     if "reset_counter" not in st.session_state:
         st.session_state.reset_counter = 0
     if "scan_sel_counter" not in st.session_state:
