@@ -251,7 +251,7 @@ def prefetch_table_top_charts(
         )
 
 
-def _on_grid_pref_change(setting_key, widget_key, page_key=None):
+def _on_grid_pref_change(setting_key, widget_key, page_key=None, page_sel_key=None):
     """Auto-persists any Chart View toolbar option to chart_settings (Firestore/DB) and syncs all tabs."""
     val = st.session_state.get(widget_key)
     if "chart_settings" not in st.session_state or not isinstance(st.session_state.chart_settings, dict):
@@ -261,8 +261,27 @@ def _on_grid_pref_change(setting_key, widget_key, page_key=None):
         st.session_state.chart_settings[setting_key] = val
         save_chart_settings(st.session_state.chart_settings)
 
-    if page_key and setting_key == "grid_per_page":
-        st.session_state[page_key] = 1
+    if setting_key == "grid_per_page":
+        if page_key:
+            st.session_state[page_key] = 1
+        if page_sel_key:
+            st.session_state[page_sel_key] = 1
+
+
+def _step_grid_page(page_key, page_sel_key, delta, total_pages):
+    """Callback for Prev/Next buttons: atomically updates both page state and dropdown widget key."""
+    cur = int(st.session_state.get(page_key, 1))
+    nxt = max(1, min(int(total_pages), cur + int(delta)))
+    st.session_state[page_key] = nxt
+    st.session_state[page_sel_key] = nxt
+
+
+def _on_page_sel_change(page_key, page_sel_key, total_pages):
+    """Callback for the Page dropdown: syncs chosen page into page_key before widgets render."""
+    chosen = int(st.session_state.get(page_sel_key, 1))
+    clamped = max(1, min(int(total_pages), chosen))
+    st.session_state[page_key] = clamped
+    st.session_state[page_sel_key] = clamped
 
 
 def render_mini_lightweight_chart(
@@ -928,6 +947,7 @@ def render_chart_grid_body(
     cfg = st.session_state.chart_settings
     rs_map = st.session_state.get("rs_rating_map") or get_nse_rs_rating_map()
     page_state_key = f"{key_prefix}_cg_page_num"
+    page_sel_key = f"{key_prefix}_cg_page_sel"
 
     # Grid Controls Bar (auto-synced & auto-saved on every change)
     c1, c2, c3, c4, c5, c6, c7 = st.columns([0.95, 0.85, 0.85, 0.85, 0.8, 0.85, 1.35])
@@ -996,7 +1016,7 @@ def render_chart_grid_body(
             options=pp_opts,
             key=pp_key,
             on_change=_on_grid_pref_change,
-            args=("grid_per_page", pp_key, page_state_key),
+            args=("grid_per_page", pp_key, page_state_key, page_sel_key),
         )
 
     with c5:
@@ -1044,40 +1064,46 @@ def render_chart_grid_body(
 
     total_rows = len(df_source)
     total_pages = max(1, math.ceil(total_rows / per_page))
-    if page_state_key not in st.session_state:
-        st.session_state[page_state_key] = 1
-    if st.session_state[page_state_key] > total_pages:
-        st.session_state[page_state_key] = total_pages
-    if st.session_state[page_state_key] < 1:
-        st.session_state[page_state_key] = 1
 
-    # Pagination Strip (Top)
+    # Clamp & synchronize both page_state_key and page_sel_key before rendering pagination widgets
+    curr_page = max(1, min(total_pages, int(st.session_state.get(page_state_key, 1))))
+    st.session_state[page_state_key] = curr_page
+    st.session_state[page_sel_key] = curr_page
+
+    # Pagination Strip (Top) — callback-driven so Next/Prev never conflict with dropdown state
     if total_pages > 1:
         p1, p2, p3 = st.columns([1.0, 2.2, 1.0])
         with p1:
-            if st.button("⬅️ Prev Page", disabled=(st.session_state[page_state_key] <= 1), use_container_width=True, key=f"{key_prefix}_cg_prev_top"):
-                st.session_state[page_state_key] -= 1
-                st.rerun()
+            st.button(
+                "⬅️ Prev Page",
+                disabled=(curr_page <= 1),
+                use_container_width=True,
+                key=f"{key_prefix}_cg_prev_top",
+                on_click=_step_grid_page,
+                args=(page_state_key, page_sel_key, -1, total_pages),
+            )
         with p2:
-            chosen_p = st.selectbox(
+            st.selectbox(
                 "Page",
                 options=list(range(1, total_pages + 1)),
-                index=st.session_state[page_state_key] - 1,
                 format_func=lambda p: f"Page {p} of {total_pages}  ({(p - 1) * per_page + 1}–{min(p * per_page, total_rows)} of {total_rows} stocks)",
-                key=f"{key_prefix}_cg_page_sel",
+                key=page_sel_key,
+                on_change=_on_page_sel_change,
+                args=(page_state_key, page_sel_key, total_pages),
                 label_visibility="collapsed",
             )
-            if chosen_p != st.session_state[page_state_key]:
-                st.session_state[page_state_key] = chosen_p
-                st.rerun()
         with p3:
-            if st.button("Next Page ➡️", disabled=(st.session_state[page_state_key] >= total_pages), use_container_width=True, key=f"{key_prefix}_cg_next_top"):
-                st.session_state[page_state_key] += 1
-                st.rerun()
+            st.button(
+                "Next Page ➡️",
+                disabled=(curr_page >= total_pages),
+                use_container_width=True,
+                key=f"{key_prefix}_cg_next_top",
+                on_click=_step_grid_page,
+                args=(page_state_key, page_sel_key, 1, total_pages),
+            )
     else:
         st.caption(f"📈 Showing all **{total_rows}** charts · Drag to pan · Drag right price axis to scale.")
 
-    curr_page = st.session_state[page_state_key]
     start_idx = (curr_page - 1) * per_page
     end_idx = min(start_idx + per_page, total_rows)
     df_page = df_source.iloc[start_idx:end_idx].reset_index(drop=True)
@@ -1277,13 +1303,18 @@ def render_chart_grid_body(
                                 unsafe_allow_html=True,
                             )
 
-    # Bottom Pagination Repeat
+    # Bottom Pagination Repeat — synchronized via the same callbacks
     if total_pages > 1:
         b1, b2, b3 = st.columns([1.0, 2.2, 1.0])
         with b1:
-            if st.button("⬅️ Prev Page", disabled=(curr_page <= 1), use_container_width=True, key=f"{key_prefix}_cg_prev_bot"):
-                st.session_state[page_state_key] -= 1
-                st.rerun()
+            st.button(
+                "⬅️ Prev Page",
+                disabled=(curr_page <= 1),
+                use_container_width=True,
+                key=f"{key_prefix}_cg_prev_bot",
+                on_click=_step_grid_page,
+                args=(page_state_key, page_sel_key, -1, total_pages),
+            )
         with b2:
             st.markdown(
                 f"<div style='text-align:center; padding-top:6px; color:#94a3b8; font-size:13px;'>"
@@ -1292,9 +1323,14 @@ def render_chart_grid_body(
                 unsafe_allow_html=True,
             )
         with b3:
-            if st.button("Next Page ➡️", disabled=(curr_page >= total_pages), use_container_width=True, key=f"{key_prefix}_cg_next_bot"):
-                st.session_state[page_state_key] += 1
-                st.rerun()
+            st.button(
+                "Next Page ➡️",
+                disabled=(curr_page >= total_pages),
+                use_container_width=True,
+                key=f"{key_prefix}_cg_next_bot",
+                on_click=_step_grid_page,
+                args=(page_state_key, page_sel_key, 1, total_pages),
+            )
 
 
 @_fragment
