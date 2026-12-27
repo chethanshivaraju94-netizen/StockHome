@@ -1,5 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import html as _html
+import inspect
 import json
 import math
 import threading
@@ -14,22 +16,32 @@ from modules.data import (
     get_nse_stock_directory,
     get_nse_rs_rating_map,
     get_nse_circuit_bands,
+    get_full_nse_analytics_universe,
+    fetch_group_synthetic_chart_data,
+    fetch_screener_data,
     resolve_official_nse_symbol,
+    resolve_index_filter_symbols,
     apply_sector_industry_mapping,
     build_screener_url,
     fetch_stock_chart_data,
     fetch_stock_company_and_fundamentals,
     fetch_peer_group_table,
     normalize_ticker_key,
+    coalesce_columns,
+    add_clean_ipo_date_col,
+    EPS_Q_ALIASES,
+    SALES_Q_ALIASES,
 )
 from modules.state import (
     DEFAULT_CHART_SETTINGS,
     save_chart_settings,
     save_watchlists,
+    get_overrides_signature,
 )
 from modules.styling import (
     get_left_aligned_column_config,
     get_circuit_badge_series,
+    get_circuit_exclude_mask,
     render_fundamentals_html_table,
 )
 from modules.chart_grid import (
@@ -75,6 +87,760 @@ def _rerun_app():
         st.rerun(scope="app")
     except TypeError:
         st.rerun()
+
+
+# ==========================================
+# PEER GROUP PERSISTED FILTER ENGINE
+# ==========================================
+_PEER_IPO_OPTIONS = [
+    "All Stocks (No IPO Filter)",
+    "Recent IPO: Past 1 Month",
+    "Recent IPO: Past 3 Months",
+    "Recent IPO: Past 6 Months",
+    "Recent IPO: Past 1 Year",
+    "Recent IPO: Past 2 Years",
+    "Seasoned: Listed > 1 Year Ago",
+    "Seasoned: Listed > 3 Years Ago",
+    "Seasoned: Listed > 5 Years Ago",
+]
+
+_PEER_PERF_SPECS = [
+    ("1 Week", "Perf.W", "Perf % 1W"),
+    ("1 Month", "Perf.1M", "Perf % 1M"),
+    ("3 Months", "Perf.3M", "Perf % 3M"),
+    ("6 Months", "Perf.6M", "Perf % 6M"),
+    ("YTD", "Perf.YTD", "Perf % YTD"),
+    ("1 Year", "Perf.Y", "Perf % 1Y"),
+]
+
+_DEFAULT_PEER_MA_CONFIGS = [
+    {"en": False, "type": "EMA", "len": 21},
+    {"en": False, "type": "SMA", "len": 50},
+    {"en": False, "type": "SMA", "len": 200},
+    {"en": False, "type": "EMA", "len": 10},
+    {"en": False, "type": "SMA", "len": 150},
+]
+
+DEFAULT_PEER_FILTERS = {
+    "indices": [],
+    "index_match_mode": "Match ANY (OR)",
+    "en_mcap": False,
+    "min_mcap_cr": 1000,
+    "en_vol": False,
+    "vol_period_days": 60,
+    "min_vol_cr": 5.0,
+    "en_ipo": False,
+    "ipo_filter": "All Stocks (No IPO Filter)",
+    "en_eps_q": False,
+    "min_eps_q": 15.0,
+    "en_sales_q": False,
+    "min_sales_q": 10.0,
+    "allow_na_growth": True,
+    "en_rs_rating": False,
+    "min_rs_rating": 80,
+    "en_adr": False,
+    "min_adr": 2.5,
+    "en_52l": False,
+    "min_above_52l": 20,
+    "en_52h": False,
+    "max_below_52h": 25,
+    "en_circuit": False,
+    "circuit_val": ["2%", "5%", "10%"],
+    "ma_configs": _DEFAULT_PEER_MA_CONFIGS,
+    "perf_configs": {
+        tv_c: {"en": False, "val": 0.0} for _, tv_c, _ in _PEER_PERF_SPECS
+    },
+    "f_en_price_chk": False,
+    "f_min_price_val": 30.0,
+    "f_en_chg_chk": False,
+    "f_min_chg_val": 3.0,
+    "f_en_avg_vol_chk": False,
+    "f_vol_period_days_tv": 30,
+    "f_min_avg_vol_k_val": 200.0,
+    "f_en_rel_vol_chk": False,
+    "f_min_rel_vol_val": 3.0,
+    "f_en_new_high_chk": False,
+    "f_new_high_period_val": "1 month",
+    "inc_wls": [],
+    "exc_wls": [],
+}
+
+
+def _get_peer_available_indices():
+    """Safely discovers the configured NSE index list."""
+    import modules.data as _md
+    import modules.config as _mc
+
+    for mod in (_md, _mc):
+        for attr in ("NSE_INDICES_MAP", "NSE_INDEX_MAP", "NSE_INDICES", "INDEX_MAP", "NSE_INDEX_LIST"):
+            obj = getattr(mod, attr, None)
+            if isinstance(obj, dict) and obj:
+                return list(obj.keys())
+            if isinstance(obj, (list, tuple)) and obj:
+                return list(obj)
+    return []
+
+
+def _get_saved_peer_filters():
+    """Returns persisted Peer Group filters from chart_settings (survives F5 & cross-device sync)."""
+    base = copy.deepcopy(DEFAULT_PEER_FILTERS)
+    cs = st.session_state.get("chart_settings")
+    saved = cs.get("peer_group_filters") if isinstance(cs, dict) else None
+    if isinstance(saved, dict):
+        for k, v in saved.items():
+            if k == "ma_configs" and isinstance(v, list) and len(v) == 5:
+                base["ma_configs"] = copy.deepcopy(v)
+            elif k == "perf_configs" and isinstance(v, dict):
+                merged_p = copy.deepcopy(base["perf_configs"])
+                for pk, pv in v.items():
+                    if pk in merged_p and isinstance(pv, dict):
+                        merged_p[pk] = {"en": bool(pv.get("en", False)), "val": float(pv.get("val", 0.0))}
+                base["perf_configs"] = merged_p
+            elif k in base:
+                base[k] = copy.deepcopy(v)
+    return base
+
+
+def _persist_peer_filters(new_cfg):
+    """Saves Peer Group filters into chart_settings (Firestore + local)."""
+    if "chart_settings" not in st.session_state or not isinstance(st.session_state.chart_settings, dict):
+        st.session_state.chart_settings = dict(DEFAULT_CHART_SETTINGS)
+    st.session_state.chart_settings["peer_group_filters"] = copy.deepcopy(new_cfg)
+    save_chart_settings(st.session_state.chart_settings)
+
+
+def _preset_to_peer_filter_cfg(preset_dict):
+    """Maps a saved Screener preset into Peer Group filters (excluding Sector/Industry)."""
+    cfg = copy.deepcopy(DEFAULT_PEER_FILTERS)
+    if not isinstance(preset_dict, dict):
+        return cfg
+
+    cfg["indices"] = list(preset_dict.get("indices") or [])
+    cfg["index_match_mode"] = preset_dict.get("index_match_mode", "Match ANY (OR)")
+    cfg["en_mcap"] = bool(preset_dict.get("en_mcap", preset_dict.get("min_mcap_cr", 0) > 0))
+    cfg["min_mcap_cr"] = int(preset_dict.get("min_mcap_cr", 1000))
+    cfg["en_vol"] = bool(preset_dict.get("en_vol", preset_dict.get("min_vol_cr", 0) > 0))
+    cfg["vol_period_days"] = int(preset_dict.get("vol_period_days", 60))
+    cfg["min_vol_cr"] = float(preset_dict.get("min_vol_cr", 5.0))
+    cfg["en_ipo"] = bool(preset_dict.get("en_ipo", False))
+    ipo_v = preset_dict.get("ipo_filter", "All Stocks (No IPO Filter)")
+    cfg["ipo_filter"] = ipo_v if ipo_v in _PEER_IPO_OPTIONS else "All Stocks (No IPO Filter)"
+    cfg["en_eps_q"] = bool(preset_dict.get("en_eps_q", False))
+    cfg["min_eps_q"] = float(preset_dict.get("min_eps_q", 15.0))
+    cfg["en_sales_q"] = bool(preset_dict.get("en_sales_q", False))
+    cfg["min_sales_q"] = float(preset_dict.get("min_sales_q", 10.0))
+    cfg["allow_na_growth"] = bool(preset_dict.get("allow_na_growth", True))
+    cfg["en_rs_rating"] = bool(preset_dict.get("en_rs_rating", False))
+    cfg["min_rs_rating"] = int(preset_dict.get("min_rs_rating", 80))
+    cfg["en_adr"] = bool(preset_dict.get("en_adr", False))
+    cfg["min_adr"] = float(preset_dict.get("min_adr", 2.5))
+    cfg["en_52l"] = bool(preset_dict.get("en_above_52l", preset_dict.get("en_52l", False)))
+    cfg["min_above_52l"] = int(preset_dict.get("min_above_52l", 20))
+    cfg["en_52h"] = bool(preset_dict.get("en_below_52h", preset_dict.get("en_52h", False)))
+    cfg["max_below_52h"] = int(preset_dict.get("max_below_52h", 25))
+    cfg["en_circuit"] = bool(preset_dict.get("en_circuit", False))
+    cfg["circuit_val"] = list(preset_dict.get("circuit_val") or ["2%", "5%", "10%"])
+
+    p_mas = preset_dict.get("ma_configs")
+    if isinstance(p_mas, list) and len(p_mas) >= 5:
+        cfg["ma_configs"] = [
+            {
+                "en": bool(p_mas[i].get("en", False)),
+                "type": p_mas[i].get("type", "SMA"),
+                "len": int(p_mas[i].get("len", 50)),
+            }
+            for i in range(5)
+        ]
+
+    p_perfs = preset_dict.get("perf_configs")
+    if isinstance(p_perfs, dict):
+        for _, tv_c, _ in _PEER_PERF_SPECS:
+            if tv_c in p_perfs and isinstance(p_perfs[tv_c], dict):
+                cfg["perf_configs"][tv_c] = {
+                    "en": bool(p_perfs[tv_c].get("en", False)),
+                    "val": float(p_perfs[tv_c].get("val", 0.0)),
+                }
+
+    cfg["f_en_price_chk"] = bool(preset_dict.get("f_en_price_chk", False))
+    cfg["f_min_price_val"] = float(preset_dict.get("f_min_price_val", 30.0))
+    cfg["f_en_chg_chk"] = bool(preset_dict.get("f_en_chg_chk", False))
+    cfg["f_min_chg_val"] = float(preset_dict.get("f_min_chg_val", 3.0))
+    cfg["f_en_avg_vol_chk"] = bool(preset_dict.get("f_en_avg_vol_chk", False))
+    cfg["f_vol_period_days_tv"] = int(preset_dict.get("f_vol_period_days_tv", 30))
+    cfg["f_min_avg_vol_k_val"] = float(preset_dict.get("f_min_avg_vol_k_val", 200.0))
+    cfg["f_en_rel_vol_chk"] = bool(preset_dict.get("f_en_rel_vol_chk", False))
+    cfg["f_min_rel_vol_val"] = float(preset_dict.get("f_min_rel_vol_val", 3.0))
+    cfg["f_en_new_high_chk"] = bool(preset_dict.get("f_en_new_high_chk", False))
+    cfg["f_new_high_period_val"] = preset_dict.get("f_new_high_period_val", "1 month")
+    return cfg
+
+
+def _seed_peer_dialog_keys(cfg):
+    """Seeds Peer Group filter dialog widget keys from a config dict."""
+    st.session_state["peer_df_indices"] = list(cfg.get("indices") or [])
+    st.session_state["peer_df_idx_mode"] = cfg.get("index_match_mode", "Match ANY (OR)")
+    st.session_state["peer_df_en_mcap"] = bool(cfg.get("en_mcap", False))
+    st.session_state["peer_df_min_mcap"] = int(cfg.get("min_mcap_cr", 1000))
+    st.session_state["peer_df_en_vol"] = bool(cfg.get("en_vol", False))
+    vp = int(cfg.get("vol_period_days", 60))
+    st.session_state["peer_df_vol_days"] = vp if vp in (10, 30, 60, 90) else 60
+    st.session_state["peer_df_min_vol"] = float(cfg.get("min_vol_cr", 5.0))
+    st.session_state["peer_df_en_ipo"] = bool(cfg.get("en_ipo", False))
+    ipo_v = cfg.get("ipo_filter", "All Stocks (No IPO Filter)")
+    st.session_state["peer_df_ipo"] = ipo_v if ipo_v in _PEER_IPO_OPTIONS else "All Stocks (No IPO Filter)"
+
+    st.session_state["peer_df_en_eps_q"] = bool(cfg.get("en_eps_q", False))
+    st.session_state["peer_df_min_eps_q"] = float(cfg.get("min_eps_q", 15.0))
+    st.session_state["peer_df_en_sales_q"] = bool(cfg.get("en_sales_q", False))
+    st.session_state["peer_df_min_sales_q"] = float(cfg.get("min_sales_q", 10.0))
+    st.session_state["peer_df_allow_na"] = bool(cfg.get("allow_na_growth", True))
+    st.session_state["peer_df_en_rs"] = bool(cfg.get("en_rs_rating", False))
+    st.session_state["peer_df_min_rs"] = int(cfg.get("min_rs_rating", 80))
+
+    st.session_state["peer_df_en_adr"] = bool(cfg.get("en_adr", False))
+    st.session_state["peer_df_min_adr"] = float(cfg.get("min_adr", 2.5))
+    st.session_state["peer_df_en_52l"] = bool(cfg.get("en_52l", False))
+    st.session_state["peer_df_min_52l"] = int(cfg.get("min_above_52l", 20))
+    st.session_state["peer_df_en_52h"] = bool(cfg.get("en_52h", False))
+    st.session_state["peer_df_max_52h"] = int(cfg.get("max_below_52h", 25))
+    st.session_state["peer_df_en_circ"] = bool(cfg.get("en_circuit", False))
+    st.session_state["peer_df_circ_val"] = list(cfg.get("circuit_val") or ["2%", "5%", "10%"])
+
+    mas = cfg.get("ma_configs") or _DEFAULT_PEER_MA_CONFIGS
+    for i in range(5):
+        m = mas[i] if i < len(mas) else _DEFAULT_PEER_MA_CONFIGS[i]
+        st.session_state[f"peer_df_ma{i}_en"] = bool(m.get("en", False))
+        st.session_state[f"peer_df_ma{i}_type"] = m.get("type", "SMA") if m.get("type") in ("EMA", "SMA") else "SMA"
+        st.session_state[f"peer_df_ma{i}_len"] = int(m.get("len", 50))
+
+    perfs = cfg.get("perf_configs") or {}
+    for _, tv_c, _ in _PEER_PERF_SPECS:
+        pc = perfs.get(tv_c, {})
+        st.session_state[f"peer_df_perf_en_{tv_c}"] = bool(pc.get("en", False))
+        st.session_state[f"peer_df_perf_val_{tv_c}"] = float(pc.get("val", 0.0))
+
+    st.session_state["peer_df_en_price"] = bool(cfg.get("f_en_price_chk", False))
+    st.session_state["peer_df_min_price"] = float(cfg.get("f_min_price_val", 30.0))
+    st.session_state["peer_df_en_chg"] = bool(cfg.get("f_en_chg_chk", False))
+    st.session_state["peer_df_min_chg"] = float(cfg.get("f_min_chg_val", 3.0))
+    st.session_state["peer_df_en_avgv"] = bool(cfg.get("f_en_avg_vol_chk", False))
+    tv_vd = int(cfg.get("f_vol_period_days_tv", 30))
+    st.session_state["peer_df_avgv_days"] = tv_vd if tv_vd in (10, 30, 60, 90) else 30
+    st.session_state["peer_df_min_avgv"] = float(cfg.get("f_min_avg_vol_k_val", 200.0))
+    st.session_state["peer_df_en_relv"] = bool(cfg.get("f_en_rel_vol_chk", False))
+    st.session_state["peer_df_min_relv"] = float(cfg.get("f_min_rel_vol_val", 3.0))
+    st.session_state["peer_df_en_nh"] = bool(cfg.get("f_en_new_high_chk", False))
+    nh_p = cfg.get("f_new_high_period_val", "1 month")
+    nh_opts = ["1 month", "3 months", "6 months", "52 weeks", "All Time"]
+    st.session_state["peer_df_nh_per"] = nh_p if nh_p in nh_opts else "1 month"
+
+    wl_names = list(st.session_state.get("watchlists", {}).keys())
+    st.session_state["peer_df_inc_wls"] = [w for w in (cfg.get("inc_wls") or []) if w in wl_names]
+    valid_exc = ["[ALL WATCHLISTS]"] + wl_names
+    st.session_state["peer_df_exc_wls"] = [w for w in (cfg.get("exc_wls") or []) if w in valid_exc]
+
+
+def _cb_load_preset_into_peer_dialog():
+    """Callback: loads a saved Screener preset into the Peer Group filter modal."""
+    chosen = st.session_state.get("peer_df_preset_pick")
+    presets = st.session_state.get("filter_presets") or {}
+    if chosen and chosen in presets:
+        _seed_peer_dialog_keys(_preset_to_peer_filter_cfg(presets[chosen]))
+
+
+def _summarize_active_peer_filters(cfg):
+    """Returns (active_count, short_tags) for the Peer Group filter summary strip."""
+    tags = []
+    if cfg.get("indices"):
+        mode_s = "ALL" if str(cfg.get("index_match_mode", "")).startswith("Match ALL") else "ANY"
+        tags.append(f"Index({len(cfg['indices'])}·{mode_s})")
+    if cfg.get("en_mcap"):
+        tags.append(f"MCap ≥ ₹{int(cfg['min_mcap_cr'])}Cr")
+    if cfg.get("en_vol"):
+        tags.append(f"{int(cfg['vol_period_days'])}D Turn ≥ ₹{cfg['min_vol_cr']:g}Cr")
+    if cfg.get("en_ipo") and cfg.get("ipo_filter") != "All Stocks (No IPO Filter)":
+        tags.append(str(cfg["ipo_filter"]))
+    if cfg.get("en_eps_q"):
+        tags.append(f"EPS Q ≥ {cfg['min_eps_q']:g}%")
+    if cfg.get("en_sales_q"):
+        tags.append(f"Sales Q ≥ {cfg['min_sales_q']:g}%")
+    if cfg.get("en_rs_rating"):
+        tags.append(f"RS ≥ {int(cfg['min_rs_rating'])}")
+    if cfg.get("en_adr"):
+        tags.append(f"ADR ≥ {cfg['min_adr']:g}%")
+    if cfg.get("en_52l"):
+        tags.append(f"52WL +{int(cfg['min_above_52l'])}%")
+    if cfg.get("en_52h"):
+        tags.append(f"52WH ≤ {int(cfg['max_below_52h'])}%")
+    if cfg.get("en_circuit") and cfg.get("circuit_val"):
+        tags.append(f"No Circuit({','.join(cfg['circuit_val'])})")
+
+    for m in (cfg.get("ma_configs") or []):
+        if m.get("en"):
+            tags.append(f"> {m['type']}{int(m['len'])}")
+
+    perfs = cfg.get("perf_configs") or {}
+    for lbl, tv_c, _ in _PEER_PERF_SPECS:
+        pc = perfs.get(tv_c, {})
+        if pc.get("en"):
+            tags.append(f"{lbl} ≥ {pc.get('val', 0.0):g}%")
+
+    if cfg.get("f_en_price_chk"):
+        tags.append(f"Price ≥ ₹{cfg['f_min_price_val']:g}")
+    if cfg.get("f_en_chg_chk"):
+        tags.append(f"Chg > {cfg['f_min_chg_val']:g}%")
+    if cfg.get("f_en_avg_vol_chk"):
+        tags.append(f"AvgVol{int(cfg['f_vol_period_days_tv'])}D ≥ {cfg['f_min_avg_vol_k_val']:g}")
+    if cfg.get("f_en_rel_vol_chk"):
+        tags.append(f"RelVol > {cfg['f_min_rel_vol_val']:g}x")
+    if cfg.get("f_en_new_high_chk"):
+        tags.append(f"New High({cfg['f_new_high_period_val']})")
+    if cfg.get("inc_wls"):
+        tags.append(f"In WL({len(cfg['inc_wls'])})")
+    if cfg.get("exc_wls"):
+        tags.append(f"Excl WL({len(cfg['exc_wls'])})")
+
+    return len(tags), tags
+
+
+def _apply_peer_filters(df_peers_raw, cfg):
+    """Applies persisted Screener-grade filters (excluding Sector/Industry) to a Peer Group DataFrame."""
+    active_cnt, _ = _summarize_active_peer_filters(cfg)
+    if df_peers_raw is None or df_peers_raw.empty or active_cnt == 0:
+        return df_peers_raw
+
+    df = df_peers_raw.copy()
+    if "_norm_name" not in df.columns:
+        df["_norm_name"] = df["name"].apply(normalize_ticker_key)
+
+    req_ma_cols = [f"{m['type']}{int(m['len'])}" for m in (cfg.get("ma_configs") or []) if m.get("en")]
+    vol_days = int(cfg.get("vol_period_days", 60))
+    tv_vol_days = int(cfg.get("f_vol_period_days_tv", 30))
+
+    needed_raw = set(req_ma_cols)
+    if cfg.get("en_vol"):
+        needed_raw.add(f"average_volume_{vol_days}d_calc")
+    if cfg.get("f_en_avg_vol_chk"):
+        needed_raw.add(f"average_volume_{tv_vol_days}d_calc")
+    if cfg.get("en_52l"):
+        needed_raw.add("price_52_week_low")
+    if cfg.get("en_52h"):
+        needed_raw.add("price_52_week_high")
+    if cfg.get("f_en_new_high_chk"):
+        period_map = {
+            "1 month": "High.1M",
+            "3 months": "High.3M",
+            "6 months": "High.6M",
+            "52 weeks": "price_52_week_high",
+            "All Time": "High.All",
+        }
+        needed_raw.update({"high", period_map.get(cfg.get("f_new_high_period_val", "1 month"), "High.1M")})
+    if cfg.get("en_circuit"):
+        needed_raw.update({"high", "low", "open", "close", "change"})
+    for _, tv_c, disp_c in _PEER_PERF_SPECS:
+        if (cfg.get("perf_configs") or {}).get(tv_c, {}).get("en") and disp_c not in df.columns:
+            needed_raw.add(tv_c)
+
+    missing_cols = [c for c in needed_raw if c not in df.columns]
+    if missing_cols:
+        try:
+            snap = fetch_screener_data(["NSE"], 0, vol_days, req_ma_cols, 4000)
+            if snap is not None and not snap.empty:
+                if "_norm_name" not in snap.columns:
+                    snap["_norm_name"] = snap["name"].apply(normalize_ticker_key)
+                snap_dedup = snap.drop_duplicates(subset=["_norm_name"], keep="first")
+                join_cols = [c for c in missing_cols if c in snap_dedup.columns]
+                if join_cols:
+                    df = df.merge(snap_dedup[["_norm_name"] + join_cols], on="_norm_name", how="left")
+        except Exception:
+            pass
+
+        tv_v_col = f"average_volume_{tv_vol_days}d_calc"
+        if cfg.get("f_en_avg_vol_chk") and tv_v_col not in df.columns and tv_vol_days != vol_days:
+            try:
+                snap2 = fetch_screener_data(["NSE"], 0, tv_vol_days, [], 4000)
+                if snap2 is not None and not snap2.empty and tv_v_col in snap2.columns:
+                    if "_norm_name" not in snap2.columns:
+                        snap2["_norm_name"] = snap2["name"].apply(normalize_ticker_key)
+                    snap2_d = snap2.drop_duplicates(subset=["_norm_name"], keep="first")
+                    df = df.merge(snap2_d[["_norm_name", tv_v_col]], on="_norm_name", how="left")
+            except Exception:
+                pass
+
+    # 1. NSE Index Filter
+    if cfg.get("indices"):
+        allowed_syms, _, _ = resolve_index_filter_symbols(
+            cfg["indices"], cfg.get("index_match_mode", "Match ANY (OR)")
+        )
+        if allowed_syms is not None:
+            df = df[df["_norm_name"].isin(allowed_syms)]
+
+    # 2. Liquidity & Market Cap
+    if cfg.get("en_mcap") and "Market Cap (₹ Cr)" in df.columns and not df.empty:
+        df = df[pd.to_numeric(df["Market Cap (₹ Cr)"], errors="coerce") >= float(cfg["min_mcap_cr"])]
+
+    if cfg.get("en_vol") and not df.empty:
+        turn_disp = f"{vol_days}D Close×AvgVol (₹ Cr)"
+        tv_vol_col = f"average_volume_{vol_days}d_calc"
+        if turn_disp in df.columns:
+            turn_cr = pd.to_numeric(df[turn_disp], errors="coerce")
+        elif tv_vol_col in df.columns:
+            c_sub = pd.to_numeric(df["close"] if "close" in df.columns else df["Close"], errors="coerce")
+            turn_cr = (c_sub * pd.to_numeric(df[tv_vol_col], errors="coerce")) / 10_000_000.0
+        else:
+            turn_cr = None
+        if turn_cr is not None:
+            df = df[turn_cr >= float(cfg["min_vol_cr"])]
+
+    # 3. IPO Vintage
+    if cfg.get("en_ipo") and cfg.get("ipo_filter") != "All Stocks (No IPO Filter)" and not df.empty:
+        if "IPO_Date_DT" not in df.columns:
+            if "IPO Date" in df.columns:
+                df["IPO_Date_DT"] = pd.to_datetime(df["IPO Date"], errors="coerce")
+            else:
+                df = add_clean_ipo_date_col(df)
+        now_dt = pd.Timestamp.now()
+        ipo_c = cfg["ipo_filter"]
+        if ipo_c == "Recent IPO: Past 1 Month":
+            df = df[df["IPO_Date_DT"] >= now_dt - pd.DateOffset(months=1)]
+        elif ipo_c == "Recent IPO: Past 3 Months":
+            df = df[df["IPO_Date_DT"] >= now_dt - pd.DateOffset(months=3)]
+        elif ipo_c == "Recent IPO: Past 6 Months":
+            df = df[df["IPO_Date_DT"] >= now_dt - pd.DateOffset(months=6)]
+        elif ipo_c == "Recent IPO: Past 1 Year":
+            df = df[df["IPO_Date_DT"] >= now_dt - pd.DateOffset(years=1)]
+        elif ipo_c == "Recent IPO: Past 2 Years":
+            df = df[df["IPO_Date_DT"] >= now_dt - pd.DateOffset(years=2)]
+        elif ipo_c == "Seasoned: Listed > 1 Year Ago":
+            df = df[(df["IPO_Date_DT"] < now_dt - pd.DateOffset(years=1)) | df["IPO_Date_DT"].isna()]
+        elif ipo_c == "Seasoned: Listed > 3 Years Ago":
+            df = df[(df["IPO_Date_DT"] < now_dt - pd.DateOffset(years=3)) | df["IPO_Date_DT"].isna()]
+        elif ipo_c == "Seasoned: Listed > 5 Years Ago":
+            df = df[(df["IPO_Date_DT"] < now_dt - pd.DateOffset(years=5)) | df["IPO_Date_DT"].isna()]
+
+    # 4. CAN SLIM Fundamentals & RS Rating
+    allow_na = bool(cfg.get("allow_na_growth", True))
+    if cfg.get("en_eps_q") and not df.empty:
+        if "EPS Q YoY %" not in df.columns:
+            df["EPS Q YoY %"] = coalesce_columns(df, EPS_Q_ALIASES).round(2)
+        eps_s = pd.to_numeric(df["EPS Q YoY %"], errors="coerce")
+        df = df[(eps_s >= float(cfg["min_eps_q"])) | (eps_s.isna() if allow_na else False)]
+
+    if cfg.get("en_sales_q") and not df.empty:
+        if "Sales Q YoY %" not in df.columns:
+            df["Sales Q YoY %"] = coalesce_columns(df, SALES_Q_ALIASES).round(2)
+        sal_s = pd.to_numeric(df["Sales Q YoY %"], errors="coerce")
+        df = df[(sal_s >= float(cfg["min_sales_q"])) | (sal_s.isna() if allow_na else False)]
+
+    if cfg.get("en_rs_rating") and "RS Rating" in df.columns and not df.empty:
+        df = df[pd.to_numeric(df["RS Rating"], errors="coerce") >= int(cfg["min_rs_rating"])]
+
+    # 5. ADR %, 52W Range & Circuit Exclusion
+    if cfg.get("en_adr") and not df.empty:
+        adr_s = pd.to_numeric(
+            df["ADR_pct"] if "ADR_pct" in df.columns else df.get("ADR %"),
+            errors="coerce",
+        )
+        df = df[adr_s >= float(cfg["min_adr"])]
+
+    if cfg.get("en_52l") and "price_52_week_low" in df.columns and not df.empty:
+        c_sub = pd.to_numeric(df["close"] if "close" in df.columns else df["Close"], errors="coerce")
+        l52 = pd.to_numeric(df["price_52_week_low"], errors="coerce")
+        pct_above_l = ((c_sub - l52) / l52.replace(0, np.nan)) * 100.0
+        df = df[pct_above_l >= float(cfg["min_above_52l"])]
+
+    if cfg.get("en_52h") and not df.empty:
+        if "price_52_week_high" in df.columns:
+            c_sub = pd.to_numeric(df["close"] if "close" in df.columns else df["Close"], errors="coerce")
+            h52 = pd.to_numeric(df["price_52_week_high"], errors="coerce")
+            pct_below_h = ((h52 - c_sub) / h52.replace(0, np.nan)) * 100.0
+            df = df[pct_below_h <= float(cfg["max_below_52h"])]
+        elif "Pct_Below_52WH" in df.columns:
+            df = df[pd.to_numeric(df["Pct_Below_52WH"], errors="coerce") <= float(cfg["max_below_52h"])]
+
+    if cfg.get("en_circuit") and cfg.get("circuit_val") and not df.empty:
+        nse_bands_map = get_nse_circuit_bands()
+        circ_mask = get_circuit_exclude_mask(df, nse_bands_map, cfg["circuit_val"])
+        df = df[~circ_mask]
+
+    # 6. Moving Averages (Close > MA)
+    for m in (cfg.get("ma_configs") or []):
+        if m.get("en") and not df.empty:
+            col_name = f"{m['type']}{int(m['len'])}"
+            if col_name in df.columns:
+                c_sub = pd.to_numeric(df["close"] if "close" in df.columns else df["Close"], errors="coerce")
+                df = df[c_sub > pd.to_numeric(df[col_name], errors="coerce")]
+
+    # 7. Performance Filters
+    perfs = cfg.get("perf_configs") or {}
+    for _, tv_c, disp_c in _PEER_PERF_SPECS:
+        pc = perfs.get(tv_c, {})
+        if pc.get("en") and not df.empty:
+            p_col = tv_c if tv_c in df.columns else (disp_c if disp_c in df.columns else None)
+            if p_col:
+                df = df[pd.to_numeric(df[p_col], errors="coerce") >= float(pc.get("val", 0.0))]
+
+    # 8. Custom TradingView Momentum & Volume Filters
+    if cfg.get("f_en_price_chk") and not df.empty:
+        c_sub = pd.to_numeric(df["close"] if "close" in df.columns else df["Close"], errors="coerce")
+        df = df[c_sub >= float(cfg["f_min_price_val"])]
+
+    if cfg.get("f_en_chg_chk") and not df.empty:
+        ch_sub = pd.to_numeric(df["change"] if "change" in df.columns else df["Change %"], errors="coerce")
+        df = df[ch_sub > float(cfg["f_min_chg_val"])]
+
+    if cfg.get("f_en_avg_vol_chk") and not df.empty:
+        av_col = f"average_volume_{tv_vol_days}d_calc"
+        if av_col in df.columns:
+            df = df[pd.to_numeric(df[av_col], errors="coerce") >= float(cfg["f_min_avg_vol_k_val"])]
+
+    if cfg.get("f_en_rel_vol_chk") and not df.empty:
+        rv_col = "relative_volume_10d_calc" if "relative_volume_10d_calc" in df.columns else ("Rel Vol" if "Rel Vol" in df.columns else None)
+        if rv_col:
+            df = df[pd.to_numeric(df[rv_col], errors="coerce") > float(cfg["f_min_rel_vol_val"])]
+
+    if cfg.get("f_en_new_high_chk") and not df.empty:
+        period_map = {
+            "1 month": "High.1M",
+            "3 months": "High.3M",
+            "6 months": "High.6M",
+            "52 weeks": "price_52_week_high",
+            "All Time": "High.All",
+        }
+        hi_col = period_map.get(cfg.get("f_new_high_period_val", "1 month"))
+        if hi_col and hi_col in df.columns and "high" in df.columns:
+            df = df[
+                pd.to_numeric(df["high"], errors="coerce").round(2)
+                >= pd.to_numeric(df[hi_col], errors="coerce").round(2)
+            ]
+
+    # 9. Watchlist Cross-Filters
+    if cfg.get("inc_wls") and not df.empty:
+        valid_syms = set()
+        for w_name in cfg["inc_wls"]:
+            valid_syms.update(normalize_ticker_key(s) for s in st.session_state.watchlists.get(w_name, []))
+        df = df[df["_norm_name"].isin(valid_syms)]
+
+    if cfg.get("exc_wls") and not df.empty:
+        exc_syms = set()
+        wl_all = list(st.session_state.watchlists.keys())
+        wls_to_check = wl_all if "[ALL WATCHLISTS]" in cfg["exc_wls"] else cfg["exc_wls"]
+        for w_name in wls_to_check:
+            exc_syms.update(normalize_ticker_key(s) for s in st.session_state.watchlists.get(w_name, []))
+        df = df[~df["_norm_name"].isin(exc_syms)]
+
+    return df
+
+
+@st.dialog("🎛️ Peer Group Filters (Persisted Across Refresh)", width="large")
+def _show_peer_filters_dialog():
+    """Modal dialog exposing all Screener filters (except Sector/Industry) for Peer Group stocks."""
+    st.caption("Filters here apply to the **Peer Group** table & charts below and save automatically across refreshes.")
+
+    presets = st.session_state.get("filter_presets") or {}
+    if presets:
+        p1, p2 = st.columns([2.6, 1.2])
+        with p1:
+            st.selectbox(
+                "Load from Saved Screener Preset:",
+                options=list(presets.keys()),
+                key="peer_df_preset_pick",
+                label_visibility="collapsed",
+            )
+        with p2:
+            st.button(
+                "📥 Load Preset",
+                use_container_width=True,
+                key="peer_df_load_preset_btn",
+                on_click=_cb_load_preset_into_peer_dialog,
+            )
+
+    tab_core, tab_tech, tab_tv = st.tabs([
+        "💰 Liquidity, Fundamentals & Index",
+        "📈 MAs, Performance & 52W",
+        "⚡ TV Momentum & Watchlists",
+    ])
+
+    with tab_core:
+        r1c1, r1c2 = st.columns(2)
+        with r1c1:
+            en_mcap = st.checkbox("Min Market Cap (₹ Cr)", key="peer_df_en_mcap")
+            min_mcap = st.number_input("MCap ≥", min_value=0, max_value=500000, step=100, disabled=not en_mcap, key="peer_df_min_mcap", label_visibility="collapsed")
+        with r1c2:
+            en_rs = st.checkbox("Min RS Rating (1–99)", key="peer_df_en_rs")
+            min_rs = st.number_input("RS ≥", min_value=1, max_value=99, step=5, disabled=not en_rs, key="peer_df_min_rs", label_visibility="collapsed")
+
+        r2c1, r2c2, r2c3 = st.columns([1.1, 1.0, 1.2])
+        with r2c1:
+            en_vol = st.checkbox("Min Daily Turnover (₹ Cr)", key="peer_df_en_vol")
+        with r2c2:
+            vol_days = st.selectbox("Window", options=[10, 30, 60, 90], format_func=lambda d: f"{d} Days", disabled=not en_vol, key="peer_df_vol_days", label_visibility="collapsed")
+        with r2c3:
+            min_vol = st.number_input("Turnover ≥ ₹ Cr", min_value=0.0, max_value=1000.0, step=0.5, disabled=not en_vol, key="peer_df_min_vol", label_visibility="collapsed")
+
+        r3c1, r3c2, r3c3 = st.columns([1.1, 1.1, 1.0])
+        with r3c1:
+            en_eps_q = st.checkbox("Min EPS Q YoY %", key="peer_df_en_eps_q")
+            min_eps_q = st.number_input("EPS Q ≥ %", min_value=-200.0, max_value=1000.0, step=5.0, disabled=not en_eps_q, key="peer_df_min_eps_q", label_visibility="collapsed")
+        with r3c2:
+            en_sales_q = st.checkbox("Min Sales Q YoY %", key="peer_df_en_sales_q")
+            min_sales_q = st.number_input("Sales Q ≥ %", min_value=-200.0, max_value=1000.0, step=5.0, disabled=not en_sales_q, key="peer_df_min_sales_q", label_visibility="collapsed")
+        with r3c3:
+            st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+            allow_na = st.checkbox("Allow N/A Growth", disabled=not (en_eps_q or en_sales_q), key="peer_df_allow_na")
+
+        r4c1, r4c2 = st.columns([1.0, 2.2])
+        with r4c1:
+            en_ipo = st.checkbox("IPO Vintage Filter", key="peer_df_en_ipo")
+        with r4c2:
+            ipo_filter = st.selectbox("IPO Window", options=_PEER_IPO_OPTIONS, disabled=not en_ipo, key="peer_df_ipo", label_visibility="collapsed")
+
+        avail_indices = _get_peer_available_indices()
+        if avail_indices:
+            i1, i2 = st.columns([2.2, 1.1])
+            with i1:
+                sel_indices = st.multiselect("🏛️ NSE Index Constituents:", options=avail_indices, key="peer_df_indices")
+            with i2:
+                idx_mode = st.selectbox("Index Match Mode:", options=["Match ANY (OR)", "Match ALL (AND)"], disabled=not sel_indices, key="peer_df_idx_mode")
+        else:
+            sel_indices = list(st.session_state.get("peer_df_indices") or [])
+            idx_mode = st.session_state.get("peer_df_idx_mode", "Match ANY (OR)")
+
+    with tab_tech:
+        v1, v2, v3 = st.columns(3)
+        with v1:
+            en_adr = st.checkbox("Min 20D ADR %", key="peer_df_en_adr")
+            min_adr = st.number_input("ADR ≥ %", min_value=0.0, max_value=25.0, step=0.25, disabled=not en_adr, key="peer_df_min_adr", label_visibility="collapsed")
+        with v2:
+            en_52l = st.checkbox("Min % Above 52W Low", key="peer_df_en_52l")
+            min_52l = st.number_input("Above 52WL ≥ %", min_value=0, max_value=500, step=5, disabled=not en_52l, key="peer_df_min_52l", label_visibility="collapsed")
+        with v3:
+            en_52h = st.checkbox("Max % Below 52W High", key="peer_df_en_52h")
+            max_52h = st.number_input("Below 52WH ≤ %", min_value=0, max_value=95, step=5, disabled=not en_52h, key="peer_df_max_52h", label_visibility="collapsed")
+
+        cc1, cc2 = st.columns([1.1, 2.0])
+        with cc1:
+            en_circ = st.checkbox("Exclude Circuit Bands", key="peer_df_en_circ")
+        with cc2:
+            circ_val = st.multiselect("Bands", options=["2%", "5%", "10%"], disabled=not en_circ, key="peer_df_circ_val", label_visibility="collapsed")
+
+        st.markdown("**Moving Averages (Close > MA):**")
+        ma_configs_out = []
+        for i in range(5):
+            mc1, mc2, mc3 = st.columns([0.9, 1.0, 1.0])
+            with mc1:
+                m_en = st.checkbox(f"MA {i + 1}", key=f"peer_df_ma{i}_en")
+            with mc2:
+                m_type = st.selectbox("Type", options=["EMA", "SMA"], disabled=not m_en, key=f"peer_df_ma{i}_type", label_visibility="collapsed")
+            with mc3:
+                m_len = st.number_input("Len", min_value=5, max_value=400, step=1, disabled=not m_en, key=f"peer_df_ma{i}_len", label_visibility="collapsed")
+            ma_configs_out.append({"en": bool(m_en), "type": m_type, "len": int(m_len)})
+
+        st.markdown("**Minimum Performance %:**")
+        perf_configs_out = {}
+        for row_i in range(0, len(_PEER_PERF_SPECS), 3):
+            p_cols = st.columns(3)
+            for ci, (lbl, tv_c, _) in enumerate(_PEER_PERF_SPECS[row_i : row_i + 3]):
+                with p_cols[ci]:
+                    p_en = st.checkbox(f"{lbl} ≥ %", key=f"peer_df_perf_en_{tv_c}")
+                    p_val = st.number_input(f"{lbl} val", min_value=-100.0, max_value=1000.0, step=2.0, disabled=not p_en, key=f"peer_df_perf_val_{tv_c}", label_visibility="collapsed")
+                    perf_configs_out[tv_c] = {"en": bool(p_en), "val": float(p_val)}
+
+    with tab_tv:
+        t1, t2 = st.columns(2)
+        with t1:
+            en_price = st.checkbox("Min Stock Price (₹)", key="peer_df_en_price")
+            min_price = st.number_input("Price ≥ ₹", min_value=0.0, max_value=100000.0, step=10.0, disabled=not en_price, key="peer_df_min_price", label_visibility="collapsed")
+        with t2:
+            en_chg = st.checkbox("Min Daily Change % (>)", key="peer_df_en_chg")
+            min_chg = st.number_input("Chg > %", min_value=-20.0, max_value=30.0, step=0.5, disabled=not en_chg, key="peer_df_min_chg", label_visibility="collapsed")
+
+        t3a, t3b, t3c = st.columns([1.2, 0.9, 1.1])
+        with t3a:
+            en_avgv = st.checkbox("Min Avg Volume (TV)", key="peer_df_en_avgv")
+        with t3b:
+            avgv_days = st.selectbox("Vol Days", options=[10, 30, 60, 90], format_func=lambda d: f"{d}D", disabled=not en_avgv, key="peer_df_avgv_days", label_visibility="collapsed")
+        with t3c:
+            min_avgv = st.number_input("Min Avg Vol", min_value=0.0, max_value=1e9, step=50.0, disabled=not en_avgv, key="peer_df_min_avgv", label_visibility="collapsed")
+
+        t4, t5a, t5b = st.columns([1.2, 0.95, 1.05])
+        with t4:
+            en_relv = st.checkbox("Min Relative Volume (>)", key="peer_df_en_relv")
+            min_relv = st.number_input("Rel Vol >", min_value=0.0, max_value=50.0, step=0.25, disabled=not en_relv, key="peer_df_min_relv", label_visibility="collapsed")
+        with t5a:
+            en_nh = st.checkbox("New High Filter", key="peer_df_en_nh")
+        with t5b:
+            nh_per = st.selectbox("NH Period", options=["1 month", "3 months", "6 months", "52 weeks", "All Time"], disabled=not en_nh, key="peer_df_nh_per", label_visibility="collapsed")
+
+        st.markdown("**Watchlist Cross-Filters:**")
+        wl_names = list(st.session_state.get("watchlists", {}).keys())
+        w1, w2 = st.columns(2)
+        with w1:
+            inc_wls = st.multiselect("🔍 Include ONLY stocks in:", options=wl_names, key="peer_df_inc_wls")
+        with w2:
+            exc_wls = st.multiselect("🚫 Exclude stocks in:", options=["[ALL WATCHLISTS]"] + wl_names, key="peer_df_exc_wls")
+
+    st.markdown("---")
+    b_clr, b_apply = st.columns(2)
+    with b_clr:
+        if st.button("🧹 Clear All & Save", use_container_width=True, key="peer_df_clear_save_btn"):
+            _persist_peer_filters(copy.deepcopy(DEFAULT_PEER_FILTERS))
+            _rerun_app()
+    with b_apply:
+        if st.button("✅ Apply & Save Filters", type="primary", use_container_width=True, key="peer_df_apply_save_btn"):
+            new_cfg = {
+                "indices": list(sel_indices),
+                "index_match_mode": idx_mode,
+                "en_mcap": bool(en_mcap),
+                "min_mcap_cr": int(min_mcap),
+                "en_vol": bool(en_vol),
+                "vol_period_days": int(vol_days),
+                "min_vol_cr": float(min_vol),
+                "en_ipo": bool(en_ipo),
+                "ipo_filter": ipo_filter,
+                "en_eps_q": bool(en_eps_q),
+                "min_eps_q": float(min_eps_q),
+                "en_sales_q": bool(en_sales_q),
+                "min_sales_q": float(min_sales_q),
+                "allow_na_growth": bool(allow_na),
+                "en_rs_rating": bool(en_rs),
+                "min_rs_rating": int(min_rs),
+                "en_adr": bool(en_adr),
+                "min_adr": float(min_adr),
+                "en_52l": bool(en_52l),
+                "min_above_52l": int(min_52l),
+                "en_52h": bool(en_52h),
+                "max_below_52h": int(max_52h),
+                "en_circuit": bool(en_circ),
+                "circuit_val": list(circ_val),
+                "ma_configs": ma_configs_out,
+                "perf_configs": perf_configs_out,
+                "f_en_price_chk": bool(en_price),
+                "f_min_price_val": float(min_price),
+                "f_en_chg_chk": bool(en_chg),
+                "f_min_chg_val": float(min_chg),
+                "f_en_avg_vol_chk": bool(en_avgv),
+                "f_vol_period_days_tv": int(avgv_days),
+                "f_min_avg_vol_k_val": float(min_avgv),
+                "f_en_rel_vol_chk": bool(en_relv),
+                "f_min_rel_vol_val": float(min_relv),
+                "f_en_new_high_chk": bool(en_nh),
+                "f_new_high_period_val": nh_per,
+                "inc_wls": list(inc_wls),
+                "exc_wls": list(exc_wls),
+            }
+            _persist_peer_filters(new_cfg)
+            _rerun_app()
+
+
+def _on_toggle_research_group_chart():
+    """Persists the Show Group Chart preference in chart_settings."""
+    val = bool(st.session_state.get("research_show_grp_chart_chk", True))
+    if "chart_settings" not in st.session_state or not isinstance(st.session_state.chart_settings, dict):
+        st.session_state.chart_settings = dict(DEFAULT_CHART_SETTINGS)
+    if st.session_state.chart_settings.get("research_show_group_chart") != val:
+        st.session_state.chart_settings["research_show_group_chart"] = val
+        save_chart_settings(st.session_state.chart_settings)
 
 
 def _compute_stage2_telemetry(df_daily, rs_rating):
@@ -983,20 +1749,311 @@ def _show_chart_settings_dialog():
 
 
 @_fragment
+def _render_sector_industry_chart_fragment(target_class, official_sym):
+    """
+    Isolated @st.fragment rendering an Equal-Weighted Synthetic Index chart for the
+    researched stock's Basic Industry / Industry / Sector with instant tier switching.
+    """
+    saved_show = bool(st.session_state.chart_settings.get("research_show_group_chart", True))
+    st.session_state["research_show_grp_chart_chk"] = saved_show
+
+    scope_opts = ["Basic Industry", "Industry", "Sector"]
+    if st.session_state.get("research_grp_chart_scope") not in scope_opts:
+        default_scope = "Basic Industry"
+        for sc in scope_opts:
+            val = str(target_class.get(sc, "") or "").strip()
+            if val and val != "Unclassified":
+                default_scope = sc
+                break
+        st.session_state["research_grp_chart_scope"] = default_scope
+
+    active_scope = st.session_state["research_grp_chart_scope"]
+    active_group_name = str(target_class.get(active_scope, "Unclassified") or "Unclassified").strip()
+
+    gh_l, gh_scope, gh_show = st.columns([2.25, 1.55, 0.72])
+    with gh_l:
+        st.markdown(f"#### 📊 Sector / Industry Group Chart — **{active_group_name}** *({active_scope})*")
+    with gh_scope:
+        active_scope = st.radio(
+            "Group Chart Scope:",
+            options=scope_opts,
+            horizontal=True,
+            key="research_grp_chart_scope",
+            label_visibility="collapsed",
+        )
+        active_group_name = str(target_class.get(active_scope, "Unclassified") or "Unclassified").strip()
+    with gh_show:
+        show_grp_chart = st.checkbox(
+            "Show Chart",
+            key="research_show_grp_chart_chk",
+            on_change=_on_toggle_research_group_chart,
+        )
+
+    if not show_grp_chart:
+        st.caption("Group chart collapsed. Check **Show Chart** above to view the Equal-Weighted Sector/Industry Index.")
+        return
+
+    if not active_group_name or active_group_name == "Unclassified":
+        st.info(
+            f"**{official_sym}** is currently **Unclassified** for `{active_scope}`. "
+            "Switch to another tier above or sync missing classifications in the Screener tab."
+        )
+        return
+
+    overrides_sig = get_overrides_signature()
+    df_univ = get_full_nse_analytics_universe(overrides_sig=overrides_sig)
+    if df_univ is None or df_univ.empty or active_scope not in df_univ.columns:
+        st.info("NSE group universe unavailable right now to build the synthetic group chart.")
+        return
+
+    df_grp = df_univ[df_univ[active_scope] == active_group_name].copy()
+    if df_grp.empty:
+        st.info(f"No NSE equities found under **{active_group_name}** ({active_scope}).")
+        return
+
+    ctl_info, ctl_tf, ctl_bench = st.columns([2.1, 0.9, 1.4])
+    with ctl_info:
+        st.caption(
+            f"🏛️ **{len(df_grp)} NSE Constituents** in **{active_group_name}** "
+            f"(Top {min(15, len(df_grp))} liquid stocks equal-weighted)"
+        )
+    with ctl_tf:
+        grp_tf = st.radio(
+            "Group Chart Interval",
+            options=["1 Day", "1 Week"],
+            horizontal=True,
+            key="research_grp_synth_tf",
+            label_visibility="collapsed",
+        )
+    with ctl_bench:
+        bench_opts = list(BENCHMARK_TICKER_MAP.keys())
+        default_b = st.session_state.chart_settings.get("rs_benchmark", bench_opts[0])
+        grp_bench_lbl = st.selectbox(
+            "Group RS Benchmark",
+            options=bench_opts,
+            index=bench_opts.index(default_b) if default_b in bench_opts else 0,
+            key="research_grp_synth_bench",
+            label_visibility="collapsed",
+        )
+
+    med_rs = pd.to_numeric(df_grp["RS Rating"], errors="coerce").median()
+    pct_50 = round(float(df_grp["Above_50SMA"].mean() * 100.0), 1) if "Above_50SMA" in df_grp.columns else np.nan
+    pct_200 = round(float(df_grp["Above_200SMA"].mean() * 100.0), 1) if "Above_200SMA" in df_grp.columns else np.nan
+    pct_15h = round(float((df_grp["Pct_Below_52WH"] <= 15.0).mean() * 100.0), 1) if "Pct_Below_52WH" in df_grp.columns else np.nan
+    med_1w = df_grp["Perf % 1W"].median() if "Perf % 1W" in df_grp.columns else np.nan
+    med_1m = df_grp["Perf % 1M"].median() if "Perf % 1M" in df_grp.columns else np.nan
+
+    t1, t2, t3, t4, t5, t6 = st.columns(6)
+    t1.metric("Group Median RS", f"{int(round(med_rs))}" if pd.notna(med_rs) else "N/A")
+    t2.metric("Near 52WH (<15%)", f"{pct_15h:.0f}%" if pd.notna(pct_15h) else "N/A")
+    t3.metric("> 50 SMA", f"{pct_50:.0f}%" if pd.notna(pct_50) else "N/A")
+    t4.metric("> 200 SMA", f"{pct_200:.0f}%" if pd.notna(pct_200) else "N/A")
+    t5.metric("Median 1W %", f"{med_1w:+.1f}%" if pd.notna(med_1w) else "N/A")
+    t6.metric("Median 1M %", f"{med_1m:+.1f}%" if pd.notna(med_1m) else "N/A")
+
+    turnover_col = "30D Close×AvgVol (₹ Cr)" if "30D Close×AvgVol (₹ Cr)" in df_grp.columns else "60D Close×AvgVol (₹ Cr)"
+    sort_cols = [c for c in (turnover_col, "Market Cap (₹ Cr)") if c in df_grp.columns]
+    df_liq_top = (
+        df_grp.sort_values(by=sort_cols, ascending=[False] * len(sort_cols), na_position="last").head(15)
+        if sort_cols
+        else df_grp.head(15)
+    )
+    top_syms_tuple = tuple(df_liq_top["name"].astype(str).str.upper().tolist())
+
+    cfg_synth = dict(st.session_state.chart_settings)
+    cfg_synth["interval"] = grp_tf
+    cfg_synth["rs_benchmark"] = grp_bench_lbl
+    bench_ticker = BENCHMARK_TICKER_MAP.get(grp_bench_lbl, "^CRSLDX")
+    yf_interval = "1wk" if grp_tf == "1 Week" else "1d"
+
+    with st.spinner(f"📡 Building Equal-Weighted Index chart for {active_group_name} ({active_scope})..."):
+        df_synth, df_bench, used_cnt = fetch_group_synthetic_chart_data(
+            top_syms_tuple,
+            period=cfg_synth.get("date_range", "1Y"),
+            interval=yf_interval,
+            benchmark_ticker=bench_ticker,
+        )
+
+    if not df_synth.empty:
+        df_synth_plot = df_synth.copy()
+        df_synth_plot["Volume"] = df_synth_plot["Volume"].fillna(0.0) * 1e7
+        uid = f"res_grp_{normalize_ticker_key(active_scope).lower()}_{normalize_ticker_key(active_group_name).lower()[:20]}"
+        _render_lightweight_chart(
+            symbol=f"{active_group_name} (EW-{used_cnt})",
+            df_full=df_synth_plot,
+            df_bench=df_bench,
+            earnings_dates=[],
+            cfg=cfg_synth,
+            rs_rating=round(med_rs) if pd.notna(med_rs) else None,
+            interval_override=grp_tf,
+            height=470,
+            chart_uid=uid,
+        )
+        st.caption(
+            f"📐 **Equal-Weighted Synthetic Index** built from the top **{used_cnt}** liquid NSE stocks in "
+            f"**{active_group_name}** ({active_scope}, rebased to 100 · Volume pane = combined daily rupee turnover)."
+        )
+    else:
+        st.warning("Could not fetch enough Yahoo Finance history to render the synthetic chart for this group.")
+
+
+@_fragment
 def _render_peer_group_fragment(official_sym, vol_period_days, wl_names):
     """
-    Isolated @st.fragment for Peer Scope (Basic Industry / Industry / Sector),
-    Table View <-> Chart View toggle, row selection, Watchlist bulk-add, and Chart View pagination
-    without re-rendering the main Lightweight Chart or fundamentals tables above.
+    Isolated @st.fragment for Peer Scope (Basic Industry / Industry / Sector), persisted Peer Group
+    Screener Filters, Pattern Recognition Engine, Table View <-> Chart View toggle, row selection,
+    Watchlist bulk-add, and Chart View pagination without re-rendering the main chart or fundamentals.
     """
     peer_level = st.session_state.get("research_peer_level", "Basic Industry")
     peer_df, _, group_name, total_peers = fetch_peer_group_table(
         official_sym, peer_level=peer_level, vol_period_days=vol_period_days
     )
 
-    ph1, ph2, ph3 = st.columns([2.2, 1.35, 1.25])
+    norm_sym = normalize_ticker_key(official_sym)
+    norm_lvl = normalize_ticker_key(peer_level)
+
+    # 1. Apply persisted Peer Group Screener filters FIRST (on clean raw peer_df)
+    peer_filt_cfg = _get_saved_peer_filters()
+    active_filt_cnt, active_filt_tags = _summarize_active_peer_filters(peer_filt_cfg)
+    df_peer_filtered = (
+        _apply_peer_filters(peer_df, peer_filt_cfg)
+        if (peer_df is not None and not peer_df.empty and active_filt_cnt > 0)
+        else (peer_df.copy() if peer_df is not None else pd.DataFrame())
+    )
+    filtered_count = len(df_peer_filtered)
+
+    # 2. Enrich display badges (Watchlist dots, Circuit badges, Fundamental verdicts)
+    df_p = df_peer_filtered.copy()
+    if not df_p.empty:
+        if "_norm_name" not in df_p.columns:
+            df_p["_norm_name"] = df_p["name"].apply(normalize_ticker_key)
+
+        wl_dot_map = {}
+        for wl_name, sym_list in st.session_state.watchlists.items():
+            wl_lower = wl_name.lower()
+            dot = (
+                "🔵" if "breakout" in wl_lower else
+                "🟡" if "weekly" in wl_lower else
+                "🟢" if "focus" in wl_lower else
+                "🟠" if "bulk" in wl_lower else
+                "🔴" if "sold" in wl_lower else "🟣"
+            )
+            for s in sym_list:
+                bare_s = normalize_ticker_key(s)
+                if dot not in wl_dot_map.get(bare_s, ""):
+                    wl_dot_map[bare_s] = wl_dot_map.get(bare_s, "") + dot
+
+        nse_bands_map = get_nse_circuit_bands()
+        is_circuit = get_circuit_badge_series(df_p, nse_bands_map)
+        df_p["_is_circuit"] = is_circuit
+
+        def _fmt_verdict(v_str):
+            if v_str == "PASS 🟢": return "🟢 PASS"
+            if v_str == "WATCHLIST 🟡": return "🟡 WATCHLIST"
+            if v_str == "FAIL 🔴": return "🔴 FAIL"
+            return v_str
+
+        fund_badge_map = {
+            normalize_ticker_key(k): f"{_fmt_verdict(v.get('verdict', ''))} ({v.get('date', '')})"
+            for k, v in st.session_state.fundamental_reports.items()
+        }
+        df_p["Fundamental"] = df_p["_norm_name"].map(fund_badge_map).fillna("⚪ Not Analyzed")
+
+        is_target_list = df_p["_is_target"].tolist() if "_is_target" in df_p.columns else [False] * len(df_p)
+        df_p["name"] = [
+            f"{'⭐ ' if is_t else ''}{nm}{' 🚨' if circ else ''}{(' ' + wl_dot_map[nn]) if nn in wl_dot_map else ''}".strip()
+            for is_t, nm, nn, circ in zip(
+                is_target_list,
+                df_p["name"].tolist(),
+                df_p["_norm_name"].tolist(),
+                is_circuit.tolist(),
+            )
+        ]
+
+    # 3. Peer-scoped Pattern Recognition Engine (off by default per stock+scope so switches stay instant)
+    with st.expander(
+        f"📐 Quantitative Pattern Recognition Engine — Scan {group_name} ({filtered_count} Peers)",
+        expanded=False,
+    ):
+        st.caption(
+            "Scans the active peers in this Peer Group using the shared OHLCV cache "
+            "and draws detected trendlines, base channels & daily trigger arrows on Chart View and Stock Research."
+        )
+        c_en, c_mode = st.columns([1, 2])
+        with c_en:
+            peer_en_patterns = st.checkbox(
+                "Enable Pattern Scan",
+                value=False,
+                key=f"peer_pat_en_{norm_sym}_{norm_lvl}",
+            )
+        with c_mode:
+            peer_combo_mode = st.selectbox(
+                "Match Logic:",
+                options=["Match ANY Selected Pattern / Trigger", "Require Action Trigger INSIDE a Base"],
+                disabled=not peer_en_patterns,
+                label_visibility="collapsed",
+                key="peer_pat_mode",
+            )
+
+        st.caption("🔹 **Base Structures (The Setup):**")
+        col_b1, col_b2, col_b3, col_b4, col_b5 = st.columns(5)
+        with col_b1:
+            peer_pat_flat = st.checkbox("📐 Flat Base (10+ Bars < 15%)", value=True, disabled=not peer_en_patterns, key="peer_pf")
+        with col_b2:
+            peer_pat_flag = st.checkbox("🚩 Bull Flag / Pennant", value=True, disabled=not peer_en_patterns, key="peer_pfl")
+        with col_b3:
+            peer_pat_asc_tri = st.checkbox("📐 Ascending Triangle", value=True, disabled=not peer_en_patterns, key="peer_pat")
+        with col_b4:
+            peer_pat_desc_tri = st.checkbox("🔻 Descending Triangle", value=True, disabled=not peer_en_patterns, key="peer_pdt")
+        with col_b5:
+            peer_pat_sym_tri = st.checkbox("🔷 Symmetrical Triangle", value=True, disabled=not peer_en_patterns, key="peer_pst")
+
+        st.caption("⚡ **Action Triggers (Daily Entry Timing — Upper 40% Close + Range < ATR14):**")
+        col_t1, col_t2, col_t3, col_t4 = st.columns(4)
+        with col_t1:
+            peer_pat_inside = st.checkbox("🎯 Inside Bar (NR14 + Vol Dry)", value=False, disabled=not peer_en_patterns, key="peer_pin")
+        with col_t2:
+            peer_pat_ema21 = st.checkbox("⚡ 21 EMA Shakeout", value=False, disabled=not peer_en_patterns, key="peer_p21")
+        with col_t3:
+            peer_pat_ema10 = st.checkbox("🔥 10 EMA Shakeout", value=False, disabled=not peer_en_patterns, key="peer_p10")
+        with col_t4:
+            peer_pat_gap_rev = st.checkbox("🔄 Gap Down Reversal", value=False, disabled=not peer_en_patterns, key="peer_pgr")
+
+    peer_pat_config = {
+        "flat": peer_pat_flat,
+        "flag": peer_pat_flag,
+        "asc_tri": peer_pat_asc_tri,
+        "desc_tri": peer_pat_desc_tri,
+        "sym_tri": peer_pat_sym_tri,
+        "inside": peer_pat_inside,
+        "ema21": peer_pat_ema21,
+        "ema10": peer_pat_ema10,
+        "gap_rev": peer_pat_gap_rev,
+    }
+
+    df_active = df_p
+    pat_ran = False
+    if peer_en_patterns and not df_p.empty and any(peer_pat_config.values()):
+        with st.spinner(f"📐 Scanning {filtered_count} peers in {group_name} via cached OHLCV..."):
+            from modules.patterns import run_pattern_engine
+            df_active = run_pattern_engine(df_p, peer_pat_config, peer_combo_mode)
+            pat_ran = True
+
+    # 4. Header + Peer Scope + Compact Filter Icon + Table/Chart View Switch
+    ph1, ph2, ph_filt, ph3 = st.columns([2.05, 1.28, 0.65, 1.12])
     with ph1:
-        st.markdown(f"#### 🏆 Peer Group — **{group_name}** ({total_peers} Stocks)")
+        if pat_ran:
+            st.markdown(
+                f"#### 🏆 Peer Group — **{group_name}** "
+                f"— 📐 **{len(df_active)} of {filtered_count}** Pattern Matches"
+            )
+        elif active_filt_cnt > 0:
+            st.markdown(
+                f"#### 🏆 Peer Group — **{group_name}** "
+                f"— **{filtered_count} of {total_peers}** Filtered"
+            )
+        else:
+            st.markdown(f"#### 🏆 Peer Group — **{group_name}** ({total_peers} Stocks)")
     with ph2:
         st.radio(
             "Peer Scope:",
@@ -1005,6 +2062,25 @@ def _render_peer_group_fragment(official_sym, vol_period_days, wl_names):
             key="research_peer_level",
             label_visibility="collapsed",
         )
+    with ph_filt:
+        btn_supports_icon = "icon" in inspect.signature(st.button).parameters
+        btn_lbl = f"({active_filt_cnt})" if active_filt_cnt > 0 else "Filter"
+        btn_type = "primary" if active_filt_cnt > 0 else "secondary"
+        btn_kwargs = {
+            "type": btn_type,
+            "use_container_width": True,
+            "key": f"peer_open_filt_btn_{norm_sym}_{norm_lvl}",
+            "help": "Screener Filters for Peer Group stocks (saved automatically across refreshes)",
+        }
+        if btn_supports_icon:
+            btn_kwargs["icon"] = ":material/filter_alt:"
+            clicked_filt = st.button(btn_lbl, **btn_kwargs)
+        else:
+            clicked_filt = st.button(f"🎛️ {btn_lbl}", **btn_kwargs)
+
+        if clicked_filt:
+            _seed_peer_dialog_keys(peer_filt_cfg)
+            _show_peer_filters_dialog()
     with ph3:
         peer_view_mode = st.radio(
             "Display Mode:",
@@ -1014,10 +2090,34 @@ def _render_peer_group_fragment(official_sym, vol_period_days, wl_names):
             label_visibility="collapsed",
         )
 
+    # Compact active-filter summary strip with 1-click Clear
+    if active_filt_cnt > 0:
+        af_l, af_r = st.columns([4.2, 0.75])
+        with af_l:
+            st.caption(f"🎛️ **Saved Peer Filters ({active_filt_cnt}):** " + " · ".join(active_filt_tags))
+        with af_r:
+            if st.button("✕ Clear", use_container_width=True, key=f"peer_clr_filt_btn_{norm_sym}_{norm_lvl}"):
+                _persist_peer_filters(copy.deepcopy(DEFAULT_PEER_FILTERS))
+                _rerun_app()
+
     if peer_df is None or peer_df.empty:
         st.info("No peer group data found for this classification.")
         return
 
+    if df_active.empty:
+        if pat_ran:
+            st.warning(
+                f"No peers in **{group_name}** matched the selected geometric patterns or triggers. "
+                "Uncheck **Enable Pattern Scan** or loosen your Peer Filters above."
+            )
+        else:
+            st.warning(
+                f"No peers in **{group_name}** passed your saved Peer Filters. "
+                "Click the **Filter** button or **✕ Clear** above to view all peers."
+            )
+        return
+
+    # Full-group health metrics for context
     valid_rs = peer_df["RS Rating"].dropna()
     med_rs = int(valid_rs.median()) if not valid_rs.empty else "N/A"
     above_50 = int((peer_df["Close"] > peer_df["SMA50"]).sum()) if "SMA50" in peer_df.columns else 0
@@ -1031,51 +2131,6 @@ def _render_peer_group_fragment(official_sym, vol_period_days, wl_names):
     leader_rs = int(leader_row["RS Rating"]) if (leader_row is not None and pd.notna(leader_row["RS Rating"])) else "N/A"
     leader_txt = f"{leader_row['name']} (RS {leader_rs})" if leader_row is not None else "N/A"
 
-    df_p = peer_df.copy()
-    if "_norm_name" not in df_p.columns:
-        df_p["_norm_name"] = df_p["name"].apply(normalize_ticker_key)
-
-    wl_dot_map = {}
-    for wl_name, sym_list in st.session_state.watchlists.items():
-        wl_lower = wl_name.lower()
-        dot = (
-            "🔵" if "breakout" in wl_lower else
-            "🟡" if "weekly" in wl_lower else
-            "🟢" if "focus" in wl_lower else
-            "🟠" if "bulk" in wl_lower else
-            "🔴" if "sold" in wl_lower else "🟣"
-        )
-        for s in sym_list:
-            bare_s = normalize_ticker_key(s)
-            if dot not in wl_dot_map.get(bare_s, ""):
-                wl_dot_map[bare_s] = wl_dot_map.get(bare_s, "") + dot
-
-    nse_bands_map = get_nse_circuit_bands()
-    is_circuit = get_circuit_badge_series(df_p, nse_bands_map)
-    df_p["_is_circuit"] = is_circuit
-
-    def _fmt_verdict(v_str):
-        if v_str == "PASS 🟢": return "🟢 PASS"
-        if v_str == "WATCHLIST 🟡": return "🟡 WATCHLIST"
-        if v_str == "FAIL 🔴": return "🔴 FAIL"
-        return v_str
-
-    fund_badge_map = {
-        normalize_ticker_key(k): f"{_fmt_verdict(v.get('verdict', ''))} ({v.get('date', '')})"
-        for k, v in st.session_state.fundamental_reports.items()
-    }
-    df_p["Fundamental"] = df_p["_norm_name"].map(fund_badge_map).fillna("⚪ Not Analyzed")
-
-    df_p["name"] = [
-        f"{'⭐ ' if is_t else ''}{nm}{' 🚨' if circ else ''}{(' ' + wl_dot_map[nn]) if nn in wl_dot_map else ''}".strip()
-        for is_t, nm, nn, circ in zip(
-            df_p["_is_target"].tolist(),
-            df_p["name"].tolist(),
-            df_p["_norm_name"].tolist(),
-            is_circuit.tolist(),
-        )
-    ]
-
     if peer_view_mode == "📈 Chart View":
         st.caption(
             f"📊 **Group Health:** #1 RS Leader: **{leader_txt}** &nbsp;|&nbsp; "
@@ -1083,9 +2138,10 @@ def _render_peer_group_fragment(official_sym, vol_period_days, wl_names):
             f"Peers > 50 SMA: **{above_50}/{len(peer_df)} ({pct_above_50}%)** &nbsp;|&nbsp; "
             f"Sorted by RS Rating (searched stock first)."
         )
+        cg_key = f"peer_{norm_sym}_{norm_lvl}_f{active_filt_cnt}{'_pat' if pat_ran else ''}"
         render_chart_grid_body(
-            df_p,
-            key_prefix=f"peer_{normalize_ticker_key(official_sym)}_{normalize_ticker_key(peer_level)}",
+            df_active,
+            key_prefix=cg_key,
             symbol_col="TV_Symbol",
             fallback_symbol_col="name",
             rs_col="RS Rating",
@@ -1099,7 +2155,7 @@ def _render_peer_group_fragment(official_sym, vol_period_days, wl_names):
     else:
         # Silently pre-warm Page 1 peer stocks + RS benchmark while viewing Peer Table
         prefetch_table_top_charts(
-            df_p,
+            df_active,
             symbol_col="TV_Symbol",
             fallback_symbol_col="name",
             default_per_page=8,
@@ -1118,7 +2174,7 @@ def _render_peer_group_fragment(official_sym, vol_period_days, wl_names):
             st.caption(
                 f"📊 **Group Health:** #1 RS Leader: **{leader_txt}** &nbsp;|&nbsp; "
                 f"Median RS: **{med_rs}** &nbsp;|&nbsp; "
-                f"Peers > 50 SMA: **{above_50}/{len(df_p)} ({pct_above_50}%)** &nbsp;|&nbsp; "
+                f"Peers > 50 SMA: **{above_50}/{len(peer_df)} ({pct_above_50}%)** &nbsp;|&nbsp; "
                 f"{'🖱️ Click any row to open it above.' if peer_click_mode.startswith('🖱️') else '☑️ Check rows to bulk-add to Watchlist or copy to TV.'}"
             )
 
@@ -1130,27 +2186,29 @@ def _render_peer_group_fragment(official_sym, vol_period_days, wl_names):
             vol_display_label, "Rel Vol", "Market Cap (₹ Cr)", "IPO Date",
             "Sector", "Industry", "Basic Industry", "TV_Link", "Screener_Link",
         ]
-        peer_cols = [c for c in peer_cols if c in df_p.columns]
+        if pat_ran and "Detected_Pattern" in df_active.columns:
+            peer_cols.insert(4, "Detected_Pattern")
+        peer_cols = [c for c in peer_cols if c in df_active.columns]
 
         is_one_click = peer_click_mode.startswith("🖱️")
         sel_mode = "single-row" if is_one_click else "multi-row"
 
         peer_event = st.dataframe(
-            df_p[peer_cols],
+            df_active[peer_cols],
             use_container_width=True,
             hide_index=True,
             height=430,
             on_select="rerun",
             selection_mode=sel_mode,
             column_config=get_left_aligned_column_config(peer_cols),
-            key=f"research_peer_tbl_{official_sym}_{peer_level}_{sel_mode}",
+            key=f"research_peer_tbl_{official_sym}_{peer_level}_{sel_mode}_f{active_filt_cnt}{'_pat' if pat_ran else ''}",
         )
 
-        sel_peers = parse_table_selection_multi(peer_event, df_p, "TV_Symbol")
+        sel_peers = parse_table_selection_multi(peer_event, df_active, "TV_Symbol")
 
         if is_one_click and len(sel_peers) == 1:
             clicked_sym = resolve_official_nse_symbol(sel_peers[0])
-            if normalize_ticker_key(clicked_sym) != normalize_ticker_key(official_sym):
+            if normalize_ticker_key(clicked_sym) != norm_sym:
                 st.session_state._pending_research_sym = clicked_sym
                 st.session_state._research_scroll_top = True
                 _rerun_app()
@@ -1573,6 +2631,13 @@ def render_search_tab():
     st.markdown("---")
 
     # ==========================================
-    # 3. PEER GROUP (ISOLATED @st.fragment — TABLE VIEW / CHART VIEW)
+    # 3. SECTOR / INDUSTRY GROUP SYNTHETIC CHART (ISOLATED @st.fragment)
+    # ==========================================
+    _render_sector_industry_chart_fragment(target_class, official_sym)
+
+    st.markdown("---")
+
+    # ==========================================
+    # 4. PEER GROUP (ISOLATED @st.fragment — FILTERS / PATTERN ENGINE / TABLE / CHART)
     # ==========================================
     _render_peer_group_fragment(official_sym, vol_period_days, wl_names)
