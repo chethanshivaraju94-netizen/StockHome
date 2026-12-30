@@ -30,7 +30,7 @@ nse_hierarchy = get_classification_hierarchy()
 
 st.title("🏡 StockHome")
 st.markdown(
-    "Professional **Screener**, **Sector & Industry Analysis**, **Market Breadth**, "
+    "Professional **Market Breadth**, **Sector & Industry Analysis**, **Screener**, "
     "**Stock Research & Peers**, **Watchlists**, and **Tradebook**."
 )
 
@@ -463,12 +463,12 @@ st.sidebar.header("6. Display Settings")
 st.sidebar.slider("Max Results to Fetch:", min_value=1000, max_value=5000, value=st.session_state.get("f_max_res", 4000), step=250, key="f_max_res")
 
 # ==========================================
-# RENDER MAIN TABS (LAZY EXECUTION WHEN SUPPORTED)
+# RENDER MAIN TABS (TOP-DOWN WORKFLOW ORDER)
 # ==========================================
 _TAB_LABELS = [
-    "🔎 Screener",
-    "🔥 Sector & Industry Analysis",
     "🌐 Market Breadth",
+    "🔥 Sector & Industry Analysis",
+    "🔎 Screener",
     "🔍 Stock Research & Peers",
     "⭐ Watchlists",
     "📓 Tradebook",
@@ -483,13 +483,13 @@ if _supports_lazy_tabs:
     if _pending_tab_switch:
         st.session_state["main_nav_tab"] = _RESEARCH_TAB_LABEL
         st.session_state["_research_scroll_top"] = True
-    tab_screener, tab_industry, tab_breadth, tab_search, tab_watchlists, tab_tradebook = st.tabs(
+    tab_breadth, tab_industry, tab_screener, tab_search, tab_watchlists, tab_tradebook = st.tabs(
         _TAB_LABELS,
         on_change="rerun",
         key="main_nav_tab",
     )
 else:
-    tab_screener, tab_industry, tab_breadth, tab_search, tab_watchlists, tab_tradebook = st.tabs(_TAB_LABELS)
+    tab_breadth, tab_industry, tab_screener, tab_search, tab_watchlists, tab_tradebook = st.tabs(_TAB_LABELS)
 
 
 def _is_tab_active(tab_container):
@@ -497,20 +497,20 @@ def _is_tab_active(tab_container):
     return getattr(tab_container, "open", None) is not False
 
 
-if _is_tab_active(tab_screener):
-    with tab_screener:
-        from tabs.screener_tab import render_screener_tab
-        render_screener_tab()
+if _is_tab_active(tab_breadth):
+    with tab_breadth:
+        from tabs.breadth_tab import render_breadth_tab
+        render_breadth_tab()
 
 if _is_tab_active(tab_industry):
     with tab_industry:
         from tabs.industry_analytics_tab import render_industry_analytics_tab
         render_industry_analytics_tab()
 
-if _is_tab_active(tab_breadth):
-    with tab_breadth:
-        from tabs.breadth_tab import render_breadth_tab
-        render_breadth_tab()
+if _is_tab_active(tab_screener):
+    with tab_screener:
+        from tabs.screener_tab import render_screener_tab
+        render_screener_tab()
 
 if _is_tab_active(tab_search):
     with tab_search:
