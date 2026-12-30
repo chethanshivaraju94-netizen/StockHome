@@ -1,16 +1,18 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 import html as _html
-import math
+import re
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import requests
 import streamlit as st
+from modules.config import EXHAUSTIVE_INDICES
 from modules.data import (
     BENCHMARK_TICKER_MAP,
     fetch_screener_data,
+    fetch_stock_chart_data,
     resolve_index_filter_symbols,
     normalize_ticker_key,
 )
@@ -31,41 +33,66 @@ _YAHOO_HEADERS = {
 
 _REGIME_PLAYBOOK = {
     "🚀 Early Turnaround (Stage 1→2 Thrust)": {
-        "color": "#06B6D4",
-        "bg": "rgba(6, 182, 212, 0.12)",
+        "color": "#0891B2",
+        "bg": "rgba(8, 145, 178, 0.12)",
         "exposure": "25% → 75% (Pilot → Scale on Traction)",
         "focus": "First-base breakouts (VCP / Flat Base / Asc Triangle) in RS 90+ leaders & Episodic Pivots.",
         "avoid": "Waiting for deep 50 SMA pullbacks — true thrust leaders rarely look back.",
     },
     "🟢 Confirmed Uptrend (Calm Stage 2)": {
-        "color": "#10B981",
-        "bg": "rgba(16, 185, 129, 0.12)",
+        "color": "#059669",
+        "bg": "rgba(5, 150, 105, 0.12)",
         "exposure": "75% – 100% (Full Offense)",
         "focus": "Both Base Breakouts (Flat Base / Bull Flags) and shallow 10/21 EMA pullbacks.",
         "avoid": "Selling winners too early — trail core shares along 21 EMA / 50 SMA.",
     },
     "🟡 Choppy / Rotational Grind": {
-        "color": "#F59E0B",
-        "bg": "rgba(245, 158, 11, 0.12)",
+        "color": "#D97706",
+        "bg": "rgba(217, 119, 6, 0.13)",
         "exposure": "25% – 50% (Selective Defense)",
         "focus": "21 EMA / 50 SMA pullbacks, shakeouts, and inside-day anticipation inside tight bases.",
         "avoid": "Chasing extended overhead breakouts — sell into strength at 2R–3R.",
     },
     "🟠 High-Volatility Transition": {
-        "color": "#F97316",
-        "bg": "rgba(249, 115, 22, 0.12)",
+        "color": "#EA580C",
+        "bg": "rgba(234, 88, 12, 0.13)",
         "exposure": "0% – 20% (Capital Preservation)",
         "focus": "Isolated Episodic Pivots on blowout earnings with tight stops, or Cash.",
         "avoid": "Standard breakouts and dip-buying before breadth stabilizes.",
     },
     "🔴 Confirmed Downtrend (Bear)": {
-        "color": "#EF4444",
-        "bg": "rgba(239, 68, 68, 0.12)",
+        "color": "#DC2626",
+        "bg": "rgba(220, 38, 38, 0.11)",
         "exposure": "0% (100% Cash)",
         "focus": "Build an RS Divergence Watchlist of stocks holding above 50 SMA / refusing lower lows.",
         "avoid": "All long momentum swings — bases become distribution tops.",
     },
 }
+
+_BREADTH_BENCHMARK_OPTIONS = [
+    "Nifty MidSmallcap 400",
+    "Nifty 500",
+    "Nifty 50",
+]
+
+
+def _norm_label(s):
+    return re.sub(r"[^a-z0-9]+", "", str(s or "").lower())
+
+
+def _resolve_registered_index_name(target_name):
+    """Matches a friendly index label to its exact registered key in EXHAUSTIVE_INDICES."""
+    t_norm = _norm_label(target_name)
+    for idx_name in (EXHAUSTIVE_INDICES or []):
+        if _norm_label(idx_name) == t_norm:
+            return idx_name
+    for idx_name in (EXHAUSTIVE_INDICES or []):
+        n = _norm_label(idx_name)
+        if t_norm == "niftymidsmallcap400" and ("midsm" in n and "400" in n):
+            return idx_name
+        if t_norm == "nifty500" and n == "nifty500":
+            return idx_name
+    return target_name
 
 
 def _fetch_yahoo_chart_raw(ticker, range_str="2y", interval="1d", timeout=8):
@@ -116,6 +143,85 @@ def _fetch_yahoo_chart_raw(ticker, range_str="2y", interval="1d", timeout=8):
 def _fetch_benchmark_ohlcv_cached(ticker, range_str="2y", interval="1d"):
     """Cached benchmark index OHLCV loader (15-min TTL)."""
     return _fetch_yahoo_chart_raw(ticker, range_str=range_str, interval=interval, timeout=10)
+
+
+def _normalize_ohlcv_df(df):
+    """Ensures Open/High/Low/Close/Volume columns exist and are clean for Lightweight Charts."""
+    if df is None or df.empty or "Close" not in df.columns:
+        return pd.DataFrame()
+    out = df.copy()
+    out = out.dropna(subset=["Close"])
+    if out.empty:
+        return pd.DataFrame()
+    for col in ("Open", "High", "Low"):
+        if col not in out.columns:
+            out[col] = out["Close"]
+        else:
+            out[col] = out[col].fillna(out["Close"])
+    if "Volume" not in out.columns:
+        out["Volume"] = 0.0
+    else:
+        out["Volume"] = out["Volume"].fillna(0.0)
+    if out.index.has_duplicates:
+        out = out[~out.index.duplicated(keep="last")]
+    return out.sort_index()
+
+
+def _fetch_midsmall400_ohlcv(yf_interval="1d"):
+    """
+    Loads Nifty MidSmallcap 400 using StockHome's native benchmark resolver first
+    (the same NIFTYMIDSML400_AUTO pipeline used in Stock Research), with a blended
+    MID150BEES + HDFCSML250 proxy fallback if upstream is unavailable.
+    Returns (df_ohlcv, source_note).
+    """
+    bm_val = "NIFTYMIDSML400_AUTO"
+    for k, v in BENCHMARK_TICKER_MAP.items():
+        if "midsm" in _norm_label(k):
+            bm_val = v
+            break
+
+    period_arg = "5Y" if yf_interval == "1wk" else "2Y"
+    try:
+        _, df_b, _ = fetch_stock_chart_data(
+            "RELIANCE",
+            period=period_arg,
+            interval=yf_interval,
+            benchmark_ticker=bm_val,
+            include_earnings=False,
+        )
+        df_clean = _normalize_ohlcv_df(df_b)
+        if not df_clean.empty:
+            return df_clean, "Official Nifty MidSmallcap 400"
+    except Exception:
+        pass
+
+    range_str = "5y" if yf_interval == "1wk" else "2y"
+    for cand in ("NIFTY_MIDSML_400.NS", "NIFTYMIDSML400.NS", "^CNXMIDSML400"):
+        df_y = _fetch_benchmark_ohlcv_cached(cand, range_str=range_str, interval=yf_interval)
+        if not df_y.empty:
+            return df_y, f"Yahoo ({cand})"
+
+    # Resilient 50/50 blended Midcap 150 + Smallcap 250 ETF proxy (rebased to 100)
+    df_mid = _fetch_benchmark_ohlcv_cached("MID150BEES.NS", range_str=range_str, interval=yf_interval)
+    df_sml = _fetch_benchmark_ohlcv_cached("HDFCSML250.NS", range_str=range_str, interval=yf_interval)
+    if not df_mid.empty and not df_sml.empty:
+        common = df_mid.index.intersection(df_sml.index)
+        if len(common) >= 20:
+            m_b = df_mid.loc[common]
+            s_b = df_sml.loc[common]
+            m0 = float(m_b["Close"].iloc[0])
+            s0 = float(s_b["Close"].iloc[0])
+            if m0 > 0 and s0 > 0:
+                df_blend = pd.DataFrame({
+                    "Open": 50.0 * (m_b["Open"] / m0) + 50.0 * (s_b["Open"] / s0),
+                    "High": 50.0 * (m_b["High"] / m0) + 50.0 * (s_b["High"] / s0),
+                    "Low": 50.0 * (m_b["Low"] / m0) + 50.0 * (s_b["Low"] / s0),
+                    "Close": 50.0 * (m_b["Close"] / m0) + 50.0 * (s_b["Close"] / s0),
+                    "Volume": m_b["Volume"] + s_b["Volume"],
+                }, index=common)
+                return _normalize_ohlcv_df(df_blend), "Blended Proxy (MID150BEES + HDFCSML250, Rebased 100)"
+
+    return pd.DataFrame(), ""
 
 
 def _classify_market_regime(pct_50s, pct_20e, pct_200s, ratio_5d=None, ratio_10d=None, bench_above_50=None):
@@ -476,12 +582,9 @@ def _run_historical_breadth_backfill(symbols_list, lookback_days=60, existing_hi
 
 @_fragment
 def _render_benchmark_chart_fragment():
-    """Isolated @st.fragment for the interactive Benchmark Index Lightweight Chart."""
-    bench_options = list(BENCHMARK_TICKER_MAP.keys())
-    default_b = st.session_state.chart_settings.get("rs_benchmark", bench_options[0])
-    if default_b not in bench_options or default_b == "None":
-        default_b = bench_options[0]
-    valid_bench_opts = [b for b in bench_options if b != "None"]
+    """Isolated @st.fragment for the interactive Benchmark Index Lightweight Chart (3 core NSE benchmarks)."""
+    if st.session_state.get("br_bench_sel_v2") not in _BREADTH_BENCHMARK_OPTIONS:
+        st.session_state["br_bench_sel_v2"] = _BREADTH_BENCHMARK_OPTIONS[0]
 
     bc1, bc2, bc3 = st.columns([2.2, 1.4, 0.9])
     with bc1:
@@ -489,9 +592,8 @@ def _render_benchmark_chart_fragment():
     with bc2:
         sel_bench_lbl = st.selectbox(
             "Benchmark Index",
-            options=valid_bench_opts,
-            index=valid_bench_opts.index(default_b) if default_b in valid_bench_opts else 0,
-            key="br_bench_sel",
+            options=_BREADTH_BENCHMARK_OPTIONS,
+            key="br_bench_sel_v2",
             label_visibility="collapsed",
         )
     with bc3:
@@ -503,13 +605,21 @@ def _render_benchmark_chart_fragment():
             label_visibility="collapsed",
         )
 
-    bench_ticker = BENCHMARK_TICKER_MAP.get(sel_bench_lbl, "^CRSLDX")
     yf_interval = "1wk" if bench_tf == "1 Week" else "1d"
     range_str = "5y" if yf_interval == "1wk" else "2y"
+    source_note = ""
 
-    df_idx = _fetch_benchmark_ohlcv_cached(bench_ticker, range_str=range_str, interval=yf_interval)
+    if sel_bench_lbl == "Nifty MidSmallcap 400":
+        df_idx, source_note = _fetch_midsmall400_ohlcv(yf_interval=yf_interval)
+    elif sel_bench_lbl == "Nifty 500":
+        df_idx = _fetch_benchmark_ohlcv_cached("^CRSLDX", range_str=range_str, interval=yf_interval)
+        source_note = "Nifty 500 (^CRSLDX)"
+    else:
+        df_idx = _fetch_benchmark_ohlcv_cached("^NSEI", range_str=range_str, interval=yf_interval)
+        source_note = "Nifty 50 (^NSEI)"
+
     if df_idx.empty:
-        st.warning(f"Unable to fetch Yahoo Finance data for **{sel_bench_lbl}** (`{bench_ticker}`).")
+        st.warning(f"Unable to fetch chart data for **{sel_bench_lbl}** right now.")
         return
 
     # Benchmark trend telemetry strip (21E / 50S / 200S position)
@@ -522,7 +632,7 @@ def _render_benchmark_chart_fragment():
     sma200 = float(c_s.rolling(200).mean().iloc[-1]) if len(c_s) >= 200 else np.nan
 
     bm1, bm2, bm3, bm4 = st.columns(4)
-    bm1.metric(sel_bench_lbl.split(" (")[0], f"{last_c:,.2f}", f"{chg_1:+.2f}%")
+    bm1.metric(sel_bench_lbl, f"{last_c:,.2f}", f"{chg_1:+.2f}%")
     if pd.notna(ema21):
         d21 = ((last_c - ema21) / ema21) * 100.0
         bm2.metric("vs 21 EMA", f"{d21:+.2f}%", "🟢 Above" if last_c > ema21 else "🔴 Below")
@@ -536,9 +646,14 @@ def _render_benchmark_chart_fragment():
     cfg_idx = dict(st.session_state.chart_settings)
     cfg_idx["interval"] = bench_tf
     cfg_idx["rs_benchmark"] = "None"
-    uid = f"br_idx_{normalize_ticker_key(bench_ticker).lower()}_{yf_interval}"
+    # If benchmark series is close-only (High == Low), render crisp Line instead of flat dashes
+    has_real_ohlc = bool((df_idx["High"] > df_idx["Low"]).any())
+    if not has_real_ohlc:
+        cfg_idx["chart_type"] = "Line"
+
+    uid = f"br_idx_{_norm_label(sel_bench_lbl)}_{yf_interval}"
     _render_lightweight_chart(
-        symbol=sel_bench_lbl.split(" (")[0],
+        symbol=sel_bench_lbl,
         df_full=df_idx,
         df_bench=pd.DataFrame(),
         earnings_dates=[],
@@ -548,6 +663,8 @@ def _render_benchmark_chart_fragment():
         height=440,
         chart_uid=uid,
     )
+    if source_note:
+        st.caption(f"📡 **Benchmark Feed:** {source_note}")
 
 
 @_fragment
@@ -556,7 +673,7 @@ def _render_historical_breadth_fragment(df_hist):
     if df_hist is None or df_hist.empty:
         st.info(
             "📭 No historical breadth snapshots saved yet. Click **⚡ Backfill Historical Breadth** above "
-            "(takes ~15–25s once) to populate the last 60 trading days from your NSE universe into Firestore."
+            "(takes ~15–25s once) to populate the last 60–90 trading days from your NSE universe into Firestore."
         )
         return
 
@@ -674,6 +791,7 @@ def _render_historical_breadth_fragment(df_hist):
     ]
     disp_cols = [c for c in disp_cols if c in df_tbl.columns]
 
+    # High-contrast cell styling legible in both Light Mode and Dark Mode
     def _style_mm_cell(val, col_name):
         if pd.isna(val):
             return ""
@@ -683,19 +801,19 @@ def _render_historical_breadth_fragment(df_hist):
             return ""
         if col_name in ("> 10E %", "> 20E %", "> 50S %", "> 200S %", "Vol Breadth %"):
             if v >= 65.0:
-                return "background-color: rgba(16,185,129,0.22); color: #6EE7B7; font-weight: 600;"
+                return "background-color: rgba(16,185,129,0.20); color: #059669; font-weight: 700;"
             if v <= 25.0:
-                return "background-color: rgba(239,68,68,0.22); color: #FCA5A5; font-weight: 600;"
+                return "background-color: rgba(239,68,68,0.18); color: #DC2626; font-weight: 700;"
         elif col_name in ("5D Ratio", "10D Ratio", "A/D Ratio"):
             if v >= 2.0:
-                return "background-color: rgba(16,185,129,0.24); color: #6EE7B7; font-weight: 700;"
+                return "background-color: rgba(16,185,129,0.22); color: #059669; font-weight: 700;"
             if v <= 0.5:
-                return "background-color: rgba(239,68,68,0.24); color: #FCA5A5; font-weight: 700;"
+                return "background-color: rgba(239,68,68,0.20); color: #DC2626; font-weight: 700;"
         elif col_name == "Net 4%":
             if v >= 25:
-                return "color: #34D399; font-weight: 700;"
+                return "color: #059669; font-weight: 700;"
             if v <= -25:
-                return "color: #F87171; font-weight: 700;"
+                return "color: #DC2626; font-weight: 700;"
         return ""
 
     styled = df_tbl[disp_cols].style
@@ -759,6 +877,7 @@ def render_breadth_tab():
             ],
             horizontal=True,
             key="br_univ_mode",
+            help="Scopes all live breadth KPIs and the Active Regime verdict to this basket of NSE stocks.",
         )
     with u2:
         br_min_mcap = st.number_input(
@@ -790,37 +909,54 @@ def render_breadth_tab():
         st.warning("Unable to load NSE universe from TradingView right now. Please refresh in a moment.")
         return
 
-    df_u = df_raw.copy()
-    if "_norm_name" not in df_u.columns:
-        df_u["_norm_name"] = df_u["name"].apply(normalize_ticker_key)
+    df_base = df_raw.copy()
+    if "_norm_name" not in df_base.columns:
+        df_base["_norm_name"] = df_base["name"].apply(normalize_ticker_key)
 
-    if "Market Cap (₹ Cr)" not in df_u.columns and "market_cap_basic" in df_u.columns:
-        df_u["Market Cap (₹ Cr)"] = pd.to_numeric(df_u["market_cap_basic"], errors="coerce") / 10_000_000.0
+    if "Market Cap (₹ Cr)" not in df_base.columns and "market_cap_basic" in df_base.columns:
+        df_base["Market Cap (₹ Cr)"] = pd.to_numeric(df_base["market_cap_basic"], errors="coerce") / 10_000_000.0
+    mcap_ser = pd.to_numeric(df_base.get("Market Cap (₹ Cr)", 0.0), errors="coerce").fillna(0.0)
+    df_base["_mcap_num"] = mcap_ser
 
-    close_s = pd.to_numeric(df_u["close"], errors="coerce")
-    vol30_s = pd.to_numeric(df_u["average_volume_30d_calc"], errors="coerce") if "average_volume_30d_calc" in df_u.columns else pd.Series(np.nan, index=df_u.index)
-    # Fallback to today's close * volume for fresh IPOs < 30 trading days
-    vol_today = pd.to_numeric(df_u["volume"], errors="coerce").fillna(0.0) if "volume" in df_u.columns else pd.Series(0.0, index=df_u.index)
-    turn30_cr = (close_s * vol30_s.fillna(vol_today)) / 10_000_000.0
-    df_u["_turn30_cr"] = turn30_cr.fillna(0.0)
+    close_s = pd.to_numeric(df_base["close"], errors="coerce")
+    vol30_s = pd.to_numeric(df_base["average_volume_30d_calc"], errors="coerce") if "average_volume_30d_calc" in df_base.columns else pd.Series(np.nan, index=df_base.index)
+    vol_today = pd.to_numeric(df_base["volume"], errors="coerce").fillna(0.0) if "volume" in df_base.columns else pd.Series(0.0, index=df_base.index)
+    df_base["_turn30_cr"] = ((close_s * vol30_s.fillna(vol_today)) / 10_000_000.0).fillna(0.0)
 
+    # Canonical Liquid Institutional NSE subset (used for consistent auto-saved Firestore history)
+    df_canonical = df_base[(df_base["_mcap_num"] >= 1000.0) & (df_base["_turn30_cr"] >= 5.0)]
+
+    # Filter active display universe based on selected Breadth Universe radio
+    df_u = df_base
+    univ_note = ""
     if univ_mode.startswith("🏛️"):
         if br_min_mcap > 0:
-            df_u = df_u[pd.to_numeric(df_u["Market Cap (₹ Cr)"], errors="coerce").fillna(0.0) >= float(br_min_mcap)]
+            df_u = df_u[df_u["_mcap_num"] >= float(br_min_mcap)]
         if br_min_turn > 0:
             df_u = df_u[df_u["_turn30_cr"] >= float(br_min_turn)]
     elif univ_mode.startswith("📊"):
-        allowed, _, _ = resolve_index_filter_symbols(["Nifty 500"], "Match ANY (OR)")
+        idx_key = _resolve_registered_index_name("Nifty 500")
+        allowed, _, _ = resolve_index_filter_symbols([idx_key], "Match ANY (OR)")
         if allowed:
             df_u = df_u[df_u["_norm_name"].isin(allowed)]
+        else:
+            df_u = df_u.sort_values(by="_mcap_num", ascending=False).head(500)
+            univ_note = "⚠️ Live Nifty 500 constituent list unavailable — showing Top 500 NSE by Market Cap."
     elif univ_mode.startswith("🚀"):
-        allowed, _, _ = resolve_index_filter_symbols(["Nifty MidSmallcap 400"], "Match ANY (OR)")
+        idx_key = _resolve_registered_index_name("Nifty MidSmallcap 400")
+        allowed, _, _ = resolve_index_filter_symbols([idx_key], "Match ANY (OR)")
         if allowed:
             df_u = df_u[df_u["_norm_name"].isin(allowed)]
+        else:
+            df_u = df_u.sort_values(by="_mcap_num", ascending=False).iloc[100:500]
+            univ_note = "⚠️ Live Nifty MidSmallcap 400 constituent list unavailable — showing MCap Ranks 101–500."
     else:
         df_u = df_u[df_u["_turn30_cr"] >= 0.50]
 
-    # Fetch latest Nifty 500 level & 50 SMA position for regime context
+    if univ_note:
+        st.caption(univ_note)
+
+    # Fetch latest Nifty 500 level, 50 SMA position & exact last NSE trading date
     df_n500 = _fetch_benchmark_ohlcv_cached("^CRSLDX", range_str="6mo", interval="1d")
     n500_last = float(df_n500["Close"].iloc[-1]) if not df_n500.empty else None
     n500_above_50 = None
@@ -832,30 +968,35 @@ def render_breadth_tab():
         st.warning("No stocks qualified under the selected breadth universe.")
         return
 
-    # 3. Auto-save EOD snapshot for the canonical Liquid Institutional NSE universe (Mon–Fri after 15:30 IST)
+    # 3. Auto-save EOD snapshot using actual NSE trading date (immune to Sweden->IST midnight rollover)
     ist_now = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
     today_ist = ist_now.strftime("%Y-%m-%d")
+    latest_nse_date = df_n500.index[-1].strftime("%Y-%m-%d") if not df_n500.empty else today_ist
+
+    session_closed = (
+        (today_ist > latest_nse_date)
+        or (today_ist == latest_nse_date and (ist_now.hour > 15 or (ist_now.hour == 15 and ist_now.minute >= 35)))
+    )
+
     hist_dict = st.session_state.get("breadth_history")
     if not isinstance(hist_dict, dict):
         hist_dict = {}
         st.session_state.breadth_history = hist_dict
 
-    is_default_institutional = (
-        univ_mode.startswith("🏛️") and int(br_min_mcap) == 1000 and abs(float(br_min_turn) - 5.0) < 0.01
-    )
-    is_post_close_weekday = (ist_now.weekday() < 5) and (ist_now.hour > 15 or (ist_now.hour == 15 and ist_now.minute >= 35))
-    if is_default_institutional and is_post_close_weekday and today_ist not in hist_dict:
-        hist_dict[today_ist] = dict(live_snap)
-        save_breadth_history(hist_dict)
-        st.toast(f"💾 Auto-saved EOD Breadth snapshot for {today_ist}!", icon="🌐")
+    if session_closed and latest_nse_date not in hist_dict:
+        canonical_snap = _compute_live_universe_breadth(df_canonical, nifty500_close=n500_last)
+        if canonical_snap:
+            hist_dict[latest_nse_date] = dict(canonical_snap)
+            save_breadth_history(hist_dict)
+            st.toast(f"💾 Auto-saved EOD Breadth snapshot for {latest_nse_date}!", icon="🌐")
 
     df_hist = _build_history_df(hist_dict)
 
-    # Compute live 5D & 10D Ratios blending stored history with live today
+    # Compute live 5D & 10D Ratios blending stored history with live session
     live_r5 = None
     live_r10 = None
     if not df_hist.empty:
-        prior = df_hist[df_hist["Date"] != today_ist]
+        prior = df_hist[df_hist["Date"] != latest_nse_date]
         up_list = pd.to_numeric(prior["Up 4%"], errors="coerce").fillna(0).tolist() + [live_snap["Up 4%"]]
         dn_list = pd.to_numeric(prior["Down 4%"], errors="coerce").fillna(0).tolist() + [live_snap["Down 4%"]]
         live_r5 = round(sum(up_list[-5:]) / max(sum(dn_list[-5:]), 1), 2)
@@ -864,7 +1005,7 @@ def render_breadth_tab():
         live_r5 = round(live_snap["Up 4%"] / max(live_snap["Down 4%"], 1), 2)
         live_r10 = live_r5
 
-    # 4. Automated Market Regime Verdict & Playbook Card
+    # 4. Automated Market Regime Verdict & Playbook Card (Theme-Adaptive for Light & Dark Mode)
     active_regime = _classify_market_regime(
         live_snap["> 50S %"],
         live_snap["> 20E %"],
@@ -886,7 +1027,8 @@ def render_breadth_tab():
         alerts.append(f"🧲 <b>Extreme Oversold Washout</b> ({live_snap['> 20E %']:.1f}% > 20E — stalk Stage 1→2 thrust reversals)")
 
     alert_html = (
-        f"<div style='margin-top:6px; padding-top:6px; border-top:1px solid rgba(148,163,184,0.2); font-size:12.5px; color:#f8fafc;'>"
+        f"<div style='margin-top:8px; padding-top:7px; border-top:1px solid {pb['color']}44; "
+        f"font-size:12.5px; color:var(--text-color, #1E293B); font-weight:500;'>"
         + " &nbsp;|&nbsp; ".join(alerts)
         + "</div>"
         if alerts
@@ -895,14 +1037,19 @@ def render_breadth_tab():
 
     st.markdown(
         f"""
-        <div style="background:{pb['bg']}; border:1px solid {pb['color']}; border-left:5px solid {pb['color']};
-                    border-radius:8px; padding:12px 16px; margin:8px 0 14px 0; color:#e2e8f0; line-height:1.55;">
+        <div style="background:{pb['bg']}; border:1px solid {pb['color']}88; border-left:5px solid {pb['color']};
+                    border-radius:8px; padding:13px 16px; margin:8px 0 14px 0;
+                    color:var(--text-color, #1E293B); line-height:1.6;">
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-                <span style="font-size:16px; font-weight:700; color:#f8fafc;">Active Regime: {_html.escape(active_regime)}</span>
-                <span style="font-size:12.5px; font-weight:700; background:rgba(15,23,42,0.55); border:1px solid {pb['color']};
-                             border-radius:5px; padding:3px 9px; color:#f8fafc;">Target Exposure: {_html.escape(pb['exposure'])}</span>
+                <span style="font-size:16px; font-weight:800; color:var(--text-color, #0F172A);">
+                    Active Regime: {_html.escape(active_regime)}
+                </span>
+                <span style="font-size:12.5px; font-weight:700; background:{pb['color']};
+                             border-radius:5px; padding:4px 10px; color:#FFFFFF;">
+                    Target Exposure: {_html.escape(pb['exposure'])}
+                </span>
             </div>
-            <div style="margin-top:6px; font-size:13px;">
+            <div style="margin-top:7px; font-size:13.5px; color:var(--text-color, #1E293B);">
                 <b>🎯 Focus Setups:</b> {_html.escape(pb['focus'])}<br>
                 <b>🚫 Avoid:</b> {_html.escape(pb['avoid'])}
             </div>
@@ -929,15 +1076,22 @@ def render_breadth_tab():
     r2e.metric("Near 52WH (<15%)", f"{live_snap['Near 52WH %']:.1f}%" if pd.notna(live_snap["Near 52WH %"]) else "N/A")
     r2f.metric("New 52W High / Low", f"{live_snap['New 52WH']} / {live_snap['New 52WL']}", f"Net {live_snap['New 52WH'] - live_snap['New 52WL']:+d}")
 
-    # 6. Snapshot Persistence & 1-Click Historical Backfill Bar
+    # 6. Auto-Save Status, Manual Override & 1-Click Historical Backfill Bar
     st.write("")
-    s1, s2 = st.columns([1.3, 2.7])
+    s1, s2 = st.columns([1.45, 2.55])
     with s1:
-        if st.button(f"💾 Save / Update Today ({today_ist})", type="primary", use_container_width=True, key="br_save_today_btn"):
-            st.session_state.breadth_history[today_ist] = dict(live_snap)
+        already_saved = latest_nse_date in hist_dict
+        btn_lbl = f"💾 Update Session ({latest_nse_date})" if already_saved else f"💾 Save Session ({latest_nse_date})"
+        if st.button(btn_lbl, type="secondary" if already_saved else "primary", use_container_width=True, key="br_save_today_btn"):
+            save_snap = _compute_live_universe_breadth(df_canonical, nifty500_close=n500_last) or live_snap
+            st.session_state.breadth_history[latest_nse_date] = dict(save_snap)
             save_breadth_history(st.session_state.breadth_history)
-            st.toast(f"Saved {today_ist} breadth snapshot to Firestore!", icon="✅")
+            st.toast(f"Saved {latest_nse_date} Liquid Institutional NSE breadth to Firestore!", icon="✅")
             st.rerun()
+        st.caption(
+            f"{'✅ Auto-saved' if already_saved else '⏳ Auto-saves after 15:35 IST'} for **{latest_nse_date}** "
+            f"(Liquid NSE: {len(df_canonical):,} stocks)."
+        )
     with s2:
         with st.expander("⚡ Backfill Historical Breadth from NSE Universe (Populates Charts & Table)", expanded=(len(hist_dict) < 5)):
             st.caption(
