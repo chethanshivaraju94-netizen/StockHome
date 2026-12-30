@@ -14,6 +14,7 @@ TRADEBOOK_FILE = "tradebook.json"
 CATALYSTS_FILE = "catalyst_reports.json"
 SECTOR_OVERRIDES_FILE = "sector_master_overrides.json"
 CHART_SETTINGS_FILE = "chart_settings.json"
+BREADTH_HISTORY_FILE = "breadth_history.json"
 
 DEFAULT_CHART_SETTINGS = {
     "interval": "1 Day",
@@ -334,6 +335,17 @@ def save_chart_settings(settings_dict):
     save_data_to_db("chart_settings", settings_dict, CHART_SETTINGS_FILE)
 
 
+def load_breadth_history(preloaded_docs=None):
+    """Loads persisted daily NSE Market Breadth snapshots keyed by YYYY-MM-DD."""
+    data = load_data_from_db("breadth_history", BREADTH_HISTORY_FILE, {}, preloaded_docs=preloaded_docs)
+    return data if isinstance(data, dict) else {}
+
+
+def save_breadth_history(breadth_dict):
+    """Persists daily NSE Market Breadth snapshots to Firestore + local backup."""
+    save_data_to_db("breadth_history", breadth_dict, BREADTH_HISTORY_FILE)
+
+
 # ==========================================
 # SESSION STATE INITIALIZATION & SYNC
 # ==========================================
@@ -356,6 +368,7 @@ def reload_session_state_from_db():
     st.session_state.catalyst_reports = load_catalyst_reports(preloaded_docs=preloaded_docs)
     st.session_state.sector_overrides = load_sector_overrides(preloaded_docs=preloaded_docs)
     st.session_state.chart_settings = load_chart_settings(preloaded_docs=preloaded_docs)
+    st.session_state.breadth_history = load_breadth_history(preloaded_docs=preloaded_docs)
     st.session_state._sector_overrides_ver = st.session_state.get("_sector_overrides_ver", 0) + 1
     st.session_state.pop("_cls_bundle_cache", None)
 
@@ -370,6 +383,7 @@ def init_session_state():
         "catalyst_reports",
         "sector_overrides",
         "chart_settings",
+        "breadth_history",
     )
 
     # Single cached Firestore batch query on cold start / browser refresh
@@ -397,6 +411,8 @@ def init_session_state():
         st.session_state.sector_overrides = load_sector_overrides(preloaded_docs=preloaded_docs)
     if "chart_settings" not in st.session_state:
         st.session_state.chart_settings = load_chart_settings(preloaded_docs=preloaded_docs)
+    if "breadth_history" not in st.session_state:
+        st.session_state.breadth_history = load_breadth_history(preloaded_docs=preloaded_docs)
 
     if "_sector_overrides_ver" not in st.session_state:
         st.session_state._sector_overrides_ver = 0
