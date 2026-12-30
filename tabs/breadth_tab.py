@@ -23,6 +23,7 @@ from modules.data import (
     fetch_screener_data,
     fetch_stock_chart_data,
     resolve_index_filter_symbols,
+    resolve_official_nse_symbol,
     normalize_ticker_key,
 )
 from modules.state import save_breadth_history
@@ -704,9 +705,12 @@ def _build_history_df(breadth_history_dict):
 
 def _run_historical_breadth_backfill(symbols_list, lookback_days=60, existing_history=None, overwrite_existing=False):
     """
-    Fetches 2Y daily OHLCV concurrently from Yahoo Finance v8 across the chosen NSE universe,
-    computes exact daily Stockbee/Minervini breadth for the past `lookback_days` sessions,
-    and returns (updated_history_dict, added_days_count, fetched_stocks_count).
+    Hybrid Historical Breadth Backfill:
+    1. Fast concurrent Yahoo Finance v8 pass with official NSE symbol resolution (- / & variants)
+       and recent-IPO inclusion (>= 2 bars).
+    2. Gentle 2-worker TradingView WebSocket rescue pass for remaining missed symbols (up to 45)
+       to maximize universe parity without triggering TradingView connection limits.
+    Returns (updated_history_dict, added_days_count, fetched_stocks_count, tv_rescued_count).
     """
     clean_syms = list(dict.fromkeys([
         str(s).split(":")[-1].strip().upper()
@@ -714,44 +718,93 @@ def _run_historical_breadth_backfill(symbols_list, lookback_days=60, existing_hi
         if s and str(s).strip()
     ]))
     if not clean_syms:
-        return dict(existing_history or {}), 0, 0
+        return dict(existing_history or {}), 0, 0, 0
 
     progress_bar = st.progress(0.0, text=f"📡 Fetching 2Y daily OHLCV for {len(clean_syms)} NSE stocks...")
     close_map = {}
     high_map = {}
     low_map = {}
     vol_map = {}
+    missed_syms = []
 
-    def _fetch_one(sym):
-        df_s = _fetch_yahoo_chart_raw(f"{sym}.NS", range_str="2y", interval="1d", timeout=8)
-        return sym, df_s
+    def _fetch_one_yahoo(tv_sym):
+        # Resolve TV underscore symbols (e.g. M_M, BAJAJ_AUTO) into Yahoo NSE tickers
+        off_s = resolve_official_nse_symbol(tv_sym) or tv_sym
+        cands = [off_s]
+        if tv_sym not in cands:
+            cands.append(tv_sym)
+        if "_" in tv_sym:
+            cands.append(tv_sym.replace("_", "-"))
+            cands.append(tv_sym.replace("_", "&"))
+        for c in dict.fromkeys(cands):
+            df_s = _fetch_yahoo_chart_raw(f"{c}.NS", range_str="2y", interval="1d", timeout=7)
+            if df_s is not None and len(df_s) >= 2:
+                return tv_sym, df_s
+        return tv_sym, pd.DataFrame()
 
     total = len(clean_syms)
     done = 0
     with ThreadPoolExecutor(max_workers=16) as pool:
-        futs = [pool.submit(_fetch_one, s) for s in clean_syms]
+        futs = [pool.submit(_fetch_one_yahoo, s) for s in clean_syms]
         for fut in as_completed(futs):
             done += 1
             try:
                 sym, df_s = fut.result()
-                if df_s is not None and len(df_s) >= 25:
+                if df_s is not None and len(df_s) >= 2:
                     close_map[sym] = df_s["Close"]
                     high_map[sym] = df_s["High"]
                     low_map[sym] = df_s["Low"]
                     vol_map[sym] = df_s["Volume"]
+                else:
+                    missed_syms.append(sym)
             except Exception:
                 pass
             if done % 20 == 0 or done == total:
                 progress_bar.progress(
-                    min(0.85, (done / total) * 0.85),
-                    text=f"📡 Downloaded {done}/{total} NSE stocks ({len(close_map)} valid)...",
+                    min(0.75, (done / total) * 0.75),
+                    text=f"📡 Yahoo pass: {done}/{total} NSE stocks ({len(close_map)} matched)...",
                 )
+
+    # Gentle TradingView WebSocket rescue pass for missed symbols (capped at 45, 2 workers to respect TV limits)
+    tv_rescued = 0
+    rescue_batch = missed_syms[:45]
+    if rescue_batch:
+        progress_bar.progress(
+            0.78,
+            text=f"🛟 TradingView rescue pass for {len(rescue_batch)} unmatched NSE symbols...",
+        )
+        n_tv_bars = max(260, int(lookback_days) + 210)
+
+        def _rescue_one_tv(tv_sym):
+            df_tv = _fetch_tradingview_ohlcv(f"NSE:{tv_sym}", yf_interval="1d", n_bars=n_tv_bars, timeout=6.0)
+            return tv_sym, df_tv
+
+        r_done = 0
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futs_r = [pool.submit(_rescue_one_tv, s) for s in rescue_batch]
+            for fut in as_completed(futs_r):
+                r_done += 1
+                try:
+                    sym, df_tv = fut.result()
+                    if df_tv is not None and len(df_tv) >= 2:
+                        close_map[sym] = df_tv["Close"]
+                        high_map[sym] = df_tv["High"]
+                        low_map[sym] = df_tv["Low"]
+                        vol_map[sym] = df_tv["Volume"]
+                        tv_rescued += 1
+                except Exception:
+                    pass
+                if r_done % 5 == 0 or r_done == len(rescue_batch):
+                    progress_bar.progress(
+                        0.78 + (r_done / len(rescue_batch)) * 0.12,
+                        text=f"🛟 TradingView rescue: {r_done}/{len(rescue_batch)} ({tv_rescued} recovered)...",
+                    )
 
     if len(close_map) < 15:
         progress_bar.empty()
-        return dict(existing_history or {}), 0, len(close_map)
+        return dict(existing_history or {}), 0, len(close_map), tv_rescued
 
-    progress_bar.progress(0.90, text="📐 Computing vectorized daily breadth matrix & Nifty 500 series...")
+    progress_bar.progress(0.92, text="📐 Computing vectorized daily breadth matrix & Nifty 500 series...")
 
     df_n500 = _fetch_yahoo_chart_raw("^CRSLDX", range_str="2y", interval="1d", timeout=10)
     n500_close = df_n500["Close"] if not df_n500.empty else pd.Series(dtype=float)
@@ -771,7 +824,7 @@ def _run_historical_breadth_backfill(symbols_list, lookback_days=60, existing_hi
 
     if close_df.empty:
         progress_bar.empty()
-        return dict(existing_history or {}), 0, len(close_map)
+        return dict(existing_history or {}), 0, len(close_map), tv_rescued
 
     # Vectorized indicators across entire matrix
     pct_1d = close_df.pct_change(1) * 100.0
@@ -877,7 +930,7 @@ def _run_historical_breadth_backfill(symbols_list, lookback_days=60, existing_hi
 
     progress_bar.progress(1.0, text=f"✅ Backfill complete ({added_cnt} days across {len(close_map)} stocks)!")
     progress_bar.empty()
-    return out_hist, added_cnt, len(close_map)
+    return out_hist, added_cnt, len(close_map), tv_rescued
 
 
 @_fragment
@@ -1107,7 +1160,6 @@ def _render_historical_breadth_fragment(df_hist):
     ]
     disp_cols = [c for c in disp_cols if c in df_tbl.columns]
 
-    # Ensure clean numeric dtypes before styling & formatting
     int_cols = {
         "Universe", "Up 4%", "Down 4%", "Net 4%",
         "Advances", "Declines", "New 52WH", "New 52WL",
@@ -1137,7 +1189,6 @@ def _render_historical_breadth_fragment(df_hist):
         lo_v, hi_v = float(s.quantile(0.05)), float(s.quantile(0.95))
         return (lo_v, hi_v) if hi_v > lo_v else (def_lo, def_hi)
 
-    # Excel-matching conditional scale anchors per column
     n500_lo, n500_hi = _q_lo_hi("Nifty 500 Close", 20000.0, 26000.0) if "Nifty 500 Close" in df_show.columns else (20000.0, 26000.0)
     adv_lo, adv_hi = _q_lo_hi("Advances", 200.0, 750.0) if "Advances" in df_show.columns else (200.0, 750.0)
     dec_lo, dec_hi = _q_lo_hi("Declines", 200.0, 750.0) if "Declines" in df_show.columns else (200.0, 750.0)
@@ -1165,7 +1216,6 @@ def _render_historical_breadth_fragment(df_hist):
         "Nifty 500 Chg %": ("diverging", -1.50, 0.00, 1.50),
     }
 
-    # Explicit display format map (2 decimals for floats, 0 for integers — eliminates .000000)
     fmt_map = {}
     for c in disp_cols:
         if c == "Net 4%":
@@ -1265,7 +1315,7 @@ def render_breadth_tab():
             key="br_min_turn",
         )
 
-    # 2. Load full NSE snapshot with all required MAs in one cached call (~15ms on hit)
+    # 2. Load full NSE snapshot with all required MAs in one cached TradingView call (~15ms on hit)
     ma_req = ["EMA10", "EMA20", "EMA21", "SMA50", "SMA200"]
     with st.spinner("⚡ Computing live NSE Broad Universe Breadth..."):
         df_raw = fetch_screener_data(["NSE"], 0, 30, ma_req, 4000)
@@ -1424,18 +1474,22 @@ def render_breadth_tab():
         unsafe_allow_html=True,
     )
 
-    with st.expander("ℹ️ Active Regime Classification Criteria (Top-to-Bottom Priority)", expanded=False):
+    with st.expander("ℹ️ Active Regime Classification Criteria & Rationale (Reference)", expanded=False):
         n500_lbl = "Above 50 SMA" if n500_above_50 is True else ("Below 50 SMA" if n500_above_50 is False else "N/A")
         st.markdown(
             f"""
             **Live Inputs ({univ_mode.split(' ', 1)[-1]}):** `> 20 EMA`: **{live_snap['> 20E %']:.1f}%** ·
             `> 50 SMA`: **{live_snap['> 50S %']:.1f}%** · `5D Ratio`: **{live_r5:.2f}** · `Nifty 500`: **{n500_lbl}**
 
-            1. **🔴 Confirmed Downtrend (Bear):** `> 50 SMA % < 25%` **AND** `> 20 EMA % < 25%`
-            2. **🟢 Confirmed Uptrend (Calm Stage 2):** `> 50 SMA % ≥ 58%` **AND** `> 20 EMA % ≥ 50%` **AND** `Nifty 500 > 50 SMA`
-            3. **🚀 Early Turnaround (Stage 1→2 Thrust):** `> 20 EMA % ≥ 55%` **AND** `> 50 SMA % < 58%` **AND** `5D Ratio ≥ 1.4`
-            4. **🟠 High-Volatility Transition:** `> 20 EMA % < 30%` **AND** `> 50 SMA % ≥ 25%`
-            5. **🟡 Choppy / Rotational Grind:** All other intermediate breadth readings
+            Rules are evaluated top-to-bottom in strict priority order:
+
+            | Priority | Market Regime | Exact Trigger Criteria | Rationale |
+            | :---: | :--- | :--- | :--- |
+            | **1** | 🔴 **Confirmed Downtrend (Bear)** | `> 50 SMA % < 25%` **AND** `> 20 EMA % < 25%` | Broad liquidation across both short- and intermediate-term trends; long swings have negative expectancy. |
+            | **2** | 🟢 **Confirmed Uptrend (Calm Stage 2)** | `> 50 SMA % ≥ 58%` **AND** `> 20 EMA % ≥ 50%` **AND** `Nifty 500 > 50 SMA` | `58%` buffer avoids choppy `50–55%` whipsaws; index + short-term breadth confirm broad institutional participation. |
+            | **3** | 🚀 **Early Turnaround (Stage 1→2 Thrust)** | `> 20 EMA % ≥ 55%` **AND** `> 50 SMA % < 58%` **AND** `5D Ratio ≥ 1.4` | Catches bottom inflections before the lagging 50 SMA recovers; `5D Ratio ≥ 1.4` filters out weak dead-cat bounces. |
+            | **4** | 🟠 **High-Volatility Transition** | `> 20 EMA % < 30%` **AND** `> 50 SMA % ≥ 25%` | Early-warning brake when short-term momentum cracks during topping/distribution before bear floor breaks. |
+            | **5** | 🟡 **Choppy / Rotational Grind** | All other states (`> 20E` ~`30–55%`, `> 50S` ~`25–58%`) | Balanced/rotational tape where overhead breakouts squat; favor 21E/50S pullbacks and selling into strength. |
             """
         )
 
@@ -1470,13 +1524,13 @@ def render_breadth_tab():
             st.rerun()
         st.caption(
             f"{'✅ Auto-saved' if already_saved else '⏳ Auto-saves after 15:35 IST'} for **{latest_nse_date}** "
-            f"(Liquid NSE: {len(df_canonical):,} stocks)."
+            f"(100% TradingView · Liquid NSE: {len(df_canonical):,} stocks)."
         )
     with s2:
         with st.expander("⚡ Backfill Historical Breadth from NSE Universe (Populates Charts & Table)", expanded=(len(hist_dict) < 5)):
             st.caption(
-                f"Computes exact historical daily breadth from Yahoo Finance 2Y daily OHLCV for your currently selected "
-                f"universe (**{univ_mode.split(' ', 1)[-1]}**: {len(df_u):,} stocks) and stores every trading day in Firestore."
+                f"Computes historical daily breadth for your selected universe (**{univ_mode.split(' ', 1)[-1]}**: {len(df_u):,} stocks) "
+                "using fast Yahoo Finance OHLCV + automatic TradingView WebSocket rescue for any unmatched NSE tickers."
             )
             bf1, bf2, bf3, bf4 = st.columns([1.0, 1.3, 1.0, 1.2])
             with bf1:
@@ -1501,7 +1555,7 @@ def render_breadth_tab():
                     df_bf_src = df_bf_src.head(500)
                 bf_syms = df_bf_src["name"].astype(str).str.upper().tolist()
 
-                updated_hist, added_days, valid_stocks = _run_historical_breadth_backfill(
+                updated_hist, added_days, valid_stocks, tv_rescued = _run_historical_breadth_backfill(
                     bf_syms,
                     lookback_days=int(bf_days),
                     existing_history=st.session_state.breadth_history,
@@ -1510,7 +1564,8 @@ def render_breadth_tab():
                 if added_days > 0:
                     st.session_state.breadth_history = updated_hist
                     save_breadth_history(updated_hist)
-                    st.success(f"✅ Saved **{added_days}** historical trading days across **{valid_stocks}** NSE stocks to Firestore!")
+                    rescue_txt = f" ({tv_rescued} rescued via TradingView)" if tv_rescued > 0 else ""
+                    st.success(f"✅ Saved **{added_days}** historical trading days across **{valid_stocks}** NSE stocks{rescue_txt} to Firestore!")
                     st.rerun()
                 else:
                     st.info("All requested trading days are already stored (check **Overwrite existing** to recompute).")
