@@ -24,6 +24,27 @@ from modules.chart_grid import render_chart_grid_body, prefetch_table_top_charts
 
 _fragment = getattr(st, "fragment", lambda fn: fn)
 
+SETUP_TYPE_OPTIONS = [
+    "Untagged",
+    "Base Breakout (VCP / Flat / Triangle)",
+    "Bull Flag / HTF Breakout",
+    "Base Anticipation (Inside Day / Coil)",
+    "10/21 EMA Pullback / Shakeout",
+    "50 SMA Pullback / Reclaim",
+    "Episodic Pivot (Earnings / Catalyst)",
+    "Gap Down Reversal / Undercut & Rally",
+    "Other",
+]
+
+MARKET_REGIME_OPTIONS = [
+    "Untagged",
+    "🚀 Early Turnaround (Stage 1→2 Thrust)",
+    "🟢 Confirmed Uptrend (Calm Stage 2)",
+    "🟡 Choppy / Rotational Grind",
+    "🟠 High-Volatility Transition",
+    "🔴 Confirmed Downtrend (Bear)",
+]
+
 
 def _rerun_app():
     """Triggers a full-app rerun even when called from inside a @st.fragment."""
@@ -65,6 +86,39 @@ def _build_mm_date_map(df_mm_tb):
     return date_map
 
 
+def _infer_market_regime_hint(df_mm_tb):
+    """Uses latest Market Monitor breadth row to suggest a likely Market Regime in Log Buy modal."""
+    if df_mm_tb is None or df_mm_tb.empty:
+        return "Untagged", ""
+    try:
+        row = df_mm_tb.iloc[0]
+        p50 = pd.to_numeric(row.get("> 50 SMA (%)"), errors="coerce")
+        p20 = pd.to_numeric(row.get("> 20 EMA (%)"), errors="coerce")
+        r5 = pd.to_numeric(row.get("5 Day Ratio"), errors="coerce")
+        d_lbl = str(row.get("Date", "")).strip()
+
+        if pd.isna(p50):
+            return "Untagged", ""
+
+        if p50 >= 58.0 and (pd.isna(p20) or p20 >= 50.0):
+            sug = "🟢 Confirmed Uptrend (Calm Stage 2)"
+        elif p50 < 25.0 and (pd.isna(p20) or p20 < 25.0):
+            sug = "🔴 Confirmed Downtrend (Bear)"
+        elif (pd.notna(p20) and p20 >= 55.0) and p50 < 55.0 and (pd.isna(r5) or r5 >= 1.4):
+            sug = "🚀 Early Turnaround (Stage 1→2 Thrust)"
+        elif pd.notna(p20) and p20 < 30.0 and p50 >= 25.0:
+            sug = "🟠 High-Volatility Transition"
+        else:
+            sug = "🟡 Choppy / Rotational Grind"
+
+        p20_s = f" | >20E: {p20:.0f}%" if pd.notna(p20) else ""
+        r5_s = f" | 5D Ratio: {r5:.2f}" if pd.notna(r5) else ""
+        hint = f"📡 Market Monitor ({d_lbl}): >50S: {p50:.0f}%{p20_s}{r5_s} → Suggested: **{sug}**"
+        return sug, hint
+    except Exception:
+        return "Untagged", ""
+
+
 def get_nifty500_price_fallback(date_str, df_mm_tb, mm_date_map=None, local_cache=None):
     key = str(date_str or "").strip()
     if local_cache is not None and key in local_cache:
@@ -97,28 +151,112 @@ def get_nifty500_price_fallback(date_str, df_mm_tb, mm_date_map=None, local_cach
     return resolved
 
 
-def _tb_chart_price_lines(row):
-    """Builds Buy Price, Initial SL, and Exit Price horizontal overlays for Tradebook Chart View."""
-    lines = []
+def _fmt_price_short(val):
+    try:
+        v = float(val)
+        return f"{v:.0f}" if abs(v - round(v)) < 0.01 else f"{v:.1f}"
+    except Exception:
+        return ""
+
+
+def _build_trade_bounded_overlay(row, exits_list, is_open_setup):
+    """
+    Builds bounded Entry / SL / Exit horizontal segments (strictly from Entry candle -> Exit candle,
+    or Entry -> LAST bar for open positions) plus BUY and EXIT candle arrows.
+    """
+    date_b = str(row.get("Date Bought", "") or "").strip()
+    if not date_b or date_b == "N/A":
+        return None
+
     buy_p = pd.to_numeric(row.get("Buy Price (₹)"), errors="coerce")
     sl_p = pd.to_numeric(row.get("Initial SL (₹)"), errors="coerce")
 
-    if pd.notna(buy_p) and buy_p > 0:
-        lines.append({"price": float(buy_p), "color": "#22C55E", "title": "Buy", "lineStyle": 2})
-    if pd.notna(sl_p) and sl_p > 0:
-        lines.append({"price": float(sl_p), "color": "#EF4444", "title": "SL", "lineStyle": 2})
+    valid_exits = [
+        (str(ed).strip(), float(ep))
+        for ed, ep in (exits_list or [])
+        if ed and str(ed).strip() != "N/A" and ep is not None and pd.notna(ep) and float(ep) > 0
+    ]
+    valid_exits.sort(key=lambda x: x[0])
 
-    exit_prices = row.get("_exit_prices") or []
-    for idx_ex, ex_p in enumerate(exit_prices[:3], 1):
-        if ex_p is not None and pd.notna(ex_p) and float(ex_p) > 0:
-            lbl = "Exit" if len(exit_prices) == 1 else f"Exit {idx_ex}"
-            lines.append({"price": float(ex_p), "color": "#38BDF8", "title": lbl, "lineStyle": 1})
+    if is_open_setup:
+        line_end = "LAST"
+    elif valid_exits:
+        line_end = valid_exits[-1][0]
+    else:
+        ds_row = str(row.get("Date Sold", "") or "").strip()
+        line_end = ds_row if (ds_row and ds_row != "N/A") else date_b
 
-    return lines
+    lines = []
+    markers = []
+
+    if pd.notna(buy_p) and float(buy_p) > 0:
+        bp = round(float(buy_p), 2)
+        lines.append({
+            "points": [{"time": date_b, "value": bp}, {"time": line_end, "value": bp}],
+            "color": "#16A34A",
+            "lineStyle": 2,
+            "lineWidth": 2,
+            "title": "Buy",
+        })
+        markers.append({
+            "time": date_b,
+            "position": "belowBar",
+            "color": "#16A34A",
+            "shape": "arrowUp",
+            "text": f"BUY ₹{_fmt_price_short(bp)}",
+            "size": 1,
+        })
+
+    if pd.notna(sl_p) and float(sl_p) > 0:
+        sp = round(float(sl_p), 2)
+        lines.append({
+            "points": [{"time": date_b, "value": sp}, {"time": line_end, "value": sp}],
+            "color": "#EF4444",
+            "lineStyle": 2,
+            "lineWidth": 2,
+            "title": "SL",
+        })
+
+    for idx_ex, (ex_d, ex_p) in enumerate(valid_exits[:4], 1):
+        ep = round(float(ex_p), 2)
+        ex_lbl = "EXIT" if len(valid_exits) == 1 else f"EX{idx_ex}"
+        lines.append({
+            "points": [{"time": date_b, "value": ep}, {"time": ex_d, "value": ep}],
+            "color": "#0284C7",
+            "lineStyle": 1,
+            "lineWidth": 2,
+            "title": ex_lbl,
+        })
+        markers.append({
+            "time": ex_d,
+            "position": "aboveBar",
+            "color": "#0284C7",
+            "shape": "arrowDown",
+            "text": f"{ex_lbl} ₹{_fmt_price_short(ep)}",
+            "size": 1,
+        })
+
+    if not lines and not markers:
+        return None
+
+    ticker_lbl = str(row.get("Ticker", "")).split(":")[-1]
+    parts = [f"Buy ₹{_fmt_price_short(buy_p)}" if pd.notna(buy_p) else ""]
+    if pd.notna(sl_p) and float(sl_p) > 0:
+        parts.append(f"SL ₹{_fmt_price_short(sl_p)}")
+    if valid_exits:
+        parts.append(f"Exit ₹{_fmt_price_short(valid_exits[-1][1])}")
+    summary_lbl = f"Trade {ticker_lbl}: " + " · ".join([p for p in parts if p])
+
+    return {
+        "label": summary_lbl,
+        "hide_card_banner": True,
+        "lines": lines,
+        "markers": markers,
+    }
 
 
 def _tb_chart_meta_badge(row):
-    """Builds a compact status + Risk/R-Multiple badge for Tradebook Chart View cards."""
+    """Builds a compact status + Risk/R-Multiple + Setup badge for Tradebook Chart View cards."""
     status = str(row.get("Status", "")).strip()
     parts = [status] if status else []
 
@@ -127,11 +265,27 @@ def _tb_chart_meta_badge(row):
         if pd.notna(pr):
             parts.append("Free Roll" if pr == 0 else f"Risk {pr:.2f}%")
     else:
-        r_txt = str(row.get("Realized R", "")).strip()
+        r_txt = str(row.get("Setup R", "") or row.get("Realized R", "")).strip()
         if r_txt and r_txt != "0.00R":
             parts.append(r_txt)
 
+    setup_t = str(row.get("Setup Type", "") or "").strip()
+    if setup_t and setup_t != "Untagged":
+        parts.append(setup_t.split(" (")[0])
+
     return " · ".join(parts)
+
+
+def _sync_tags_across_signature(ticker, date_bought, buy_price, setup_type, market_regime):
+    """Keeps Setup Type and Market Regime consistent across all split lots of a parent setup."""
+    for tr in st.session_state.tradebook.get("trades", []):
+        if (
+            tr.get("ticker") == ticker
+            and tr.get("date_bought") == date_bought
+            and abs(float(tr.get("buy_price", 0.0)) - float(buy_price)) < 0.01
+        ):
+            tr["setup_type"] = setup_type
+            tr["market_regime"] = market_regime
 
 
 def send_tradebook_backup_email(df_export, tb_dict, starting_cap, nav, realized_pnl, win_rate):
@@ -164,7 +318,7 @@ def send_tradebook_backup_email(df_export, tb_dict, starting_cap, nav, realized_
             </table>
             <p><b>Attachments:</b></p>
             <ul>
-                <li><code>tradebook_backup.json</code> — Complete raw database file (with all notes & chart links).</li>
+                <li><code>tradebook_backup.json</code> — Complete raw database file (with all notes, tags & chart links).</li>
                 <li><code>tradebook_export.csv</code> — Excel-ready tabular export.</li>
             </ul>
         </body>
@@ -198,6 +352,71 @@ def send_tradebook_backup_email(df_export, tb_dict, starting_cap, nav, realized_
         return False, str(e)
 
 
+def _compute_expectancy_table(evaluated_setups, group_cols):
+    """Computes setup-aware Expectancy (R & ₹), Win %, Avg Win/Loss R, and Edge Verdict per bucket."""
+    if not evaluated_setups:
+        return pd.DataFrame()
+
+    df_s = pd.DataFrame(evaluated_setups)
+    rows = []
+    for keys, g in df_s.groupby(group_cols, sort=False):
+        if not isinstance(keys, tuple):
+            keys = (keys,)
+
+        n_tot = len(g)
+        wins = g[g["is_win"]]
+        losses = g[~g["is_win"]]
+        n_w = len(wins)
+        n_l = len(losses)
+
+        wr_dec = n_w / n_tot if n_tot > 0 else 0.0
+        lr_dec = 1.0 - wr_dec
+
+        avg_win_r = float(wins["setup_r"].mean()) if n_w > 0 else 0.0
+        avg_loss_r = float(abs(losses["setup_r"].mean())) if n_l > 0 else 0.0
+        exp_r = (wr_dec * avg_win_r) - (lr_dec * avg_loss_r)
+
+        avg_win_inr = float(wins["total_ret_inr"].mean()) if n_w > 0 else 0.0
+        avg_loss_inr = float(abs(losses["total_ret_inr"].mean())) if n_l > 0 else 0.0
+        exp_inr = (wr_dec * avg_win_inr) - (lr_dec * avg_loss_inr)
+
+        tot_pnl = float(g["total_ret_inr"].sum())
+        avg_ret_pct = float(g["setup_ret_pct"].mean())
+
+        if n_tot < 5:
+            verdict = "⚪ Low N (<5)"
+        elif exp_r >= 0.25:
+            verdict = "🟢 STRONG EDGE"
+        elif exp_r > 0.0:
+            verdict = "🟡 MARGINAL"
+        else:
+            verdict = "🔴 LEAK"
+
+        row_d = {col: val for col, val in zip(group_cols, keys)}
+        row_d.update({
+            "Setups": n_tot,
+            "W / L": f"{n_w}W / {n_l}L",
+            "Win %": f"{wr_dec * 100:.1f}%",
+            "Avg Win R": f"+{avg_win_r:.2f}R",
+            "Avg Loss R": f"-{avg_loss_r:.2f}R",
+            "Expectancy (R)": f"{exp_r:+.2f}R",
+            "Expectancy (₹)": f"{'+' if exp_inr >= 0 else '-'}₹{abs(exp_inr):,.0f}",
+            "Total P&L (₹)": f"{'+' if tot_pnl >= 0 else '-'}₹{abs(tot_pnl):,.0f}",
+            "Avg Ret %": f"{avg_ret_pct:+.2f}%",
+            "Verdict": verdict,
+            "_sort_exp": exp_r,
+            "_sort_n": n_tot,
+        })
+        rows.append(row_d)
+
+    out = pd.DataFrame(rows)
+    if not out.empty:
+        out = out.sort_values(by=["_sort_exp", "_sort_n"], ascending=[False, False]).drop(
+            columns=["_sort_exp", "_sort_n"]
+        ).reset_index(drop=True)
+    return out
+
+
 @_fragment
 def _render_tradebook_workspace_fragment(
     processed_trade_rows,
@@ -211,18 +430,57 @@ def _render_tradebook_workspace_fragment(
     nifty_date_cache,
 ):
     """
-    Isolated @st.fragment for the Tradebook Action Bar, Position Filter, Table View / Chart View switch,
-    row selection, and Chart View pagination without re-running KPIs, Equity Curve, or Calendar.
+    Isolated @st.fragment for the Tradebook Action Bar, Status/Month/Setup/Regime Filters,
+    Table View / Chart View switch, row selection, and bounded Chart View pagination without
+    re-running KPIs, Equity Curve, or Calendar.
     """
     df_all_export = pd.DataFrame(processed_trade_rows)
+
+    # Derive available Entry Months (newest first) across all trades
+    month_label_map = {}
+    if not df_all_export.empty and "Date Bought" in df_all_export.columns:
+        dt_b = pd.to_datetime(df_all_export["Date Bought"], errors="coerce")
+        df_all_export["_entry_ym"] = dt_b.dt.strftime("%Y-%m").fillna("Unknown")
+        valid_dts = dt_b.dropna().sort_values(ascending=False)
+        for ts in valid_dts:
+            ym = ts.strftime("%Y-%m")
+            if ym not in month_label_map:
+                month_label_map[ym] = ts.strftime("%b %Y")
+    else:
+        df_all_export["_entry_ym"] = pd.Series(dtype=str)
+
+    month_options = ["All Months"] + list(month_label_map.values())
+    label_to_ym = {v: k for k, v in month_label_map.items()}
+
+    # Build filtered DataFrame from current widget states
     df_tb_display = df_all_export.copy()
     tb_filter = st.session_state.get("tb_display_filter", "All Positions")
+    tb_month_sel = st.session_state.get("tb_month_filter", "All Months")
+    if tb_month_sel not in month_options:
+        tb_month_sel = "All Months"
+        st.session_state["tb_month_filter"] = "All Months"
+
+    tb_setup_sel = st.session_state.get("tb_setup_filter", "All Setups")
+    tb_regime_sel = st.session_state.get("tb_regime_filter", "All Regimes")
 
     if not df_tb_display.empty:
         if tb_filter == "Open Positions Only":
-            df_tb_display = df_tb_display[df_tb_display["Status"].str.contains("OPEN")].reset_index(drop=True)
+            df_tb_display = df_tb_display[df_tb_display["Status"].str.contains("OPEN")]
         elif tb_filter == "Closed Trades Only":
-            df_tb_display = df_tb_display[df_tb_display["Status"].str.contains("WIN|LOSS|SCRATCH|PARTIAL")].reset_index(drop=True)
+            df_tb_display = df_tb_display[df_tb_display["Status"].str.contains("WIN|LOSS|SCRATCH|PARTIAL")]
+
+        if tb_month_sel != "All Months":
+            target_ym = label_to_ym.get(tb_month_sel)
+            if target_ym:
+                df_tb_display = df_tb_display[df_tb_display["_entry_ym"] == target_ym]
+
+        if tb_setup_sel != "All Setups" and "Setup Type" in df_tb_display.columns:
+            df_tb_display = df_tb_display[df_tb_display["Setup Type"] == tb_setup_sel]
+
+        if tb_regime_sel != "All Regimes" and "Market Regime" in df_tb_display.columns:
+            df_tb_display = df_tb_display[df_tb_display["Market Regime"] == tb_regime_sel]
+
+        df_tb_display = df_tb_display.reset_index(drop=True)
 
     selection_state = st.session_state.get("tb_manage_table", {"selection": {"rows": []}})
     selected_rows = selection_state.get("selection", {}).get("rows", [])
@@ -238,10 +496,10 @@ def _render_tradebook_workspace_fragment(
     # Smart Fallback Engine for splitting lots
     def get_trade_property_with_fallback(trade_dict, prop_key):
         val = trade_dict.get(prop_key, "")
-        if isinstance(val, str) and val.strip():
+        if isinstance(val, str) and val.strip() and val.strip() != "Untagged":
             return val.strip()
 
-        if prop_key in ["entry_chart_url", "trade_notes"]:
+        if prop_key in ["entry_chart_url", "trade_notes", "setup_type", "market_regime"]:
             t_ticker = trade_dict.get("ticker")
             t_date = trade_dict.get("date_bought")
             t_price = float(trade_dict.get("buy_price", 0.0))
@@ -250,9 +508,9 @@ def _render_tradebook_workspace_fragment(
                 if other_tr.get("ticker") == t_ticker and other_tr.get("date_bought") == t_date:
                     if abs(float(other_tr.get("buy_price", 0.0)) - t_price) < 0.01:
                         other_val = other_tr.get(prop_key, "")
-                        if isinstance(other_val, str) and other_val.strip():
+                        if isinstance(other_val, str) and other_val.strip() and other_val.strip() != "Untagged":
                             return other_val.strip()
-        return ""
+        return "Untagged" if prop_key in ("setup_type", "market_regime") else ""
 
     # --- DIALOG MODALS ---
     @st.dialog("➕ Log New Position Entry", width="medium")
@@ -273,12 +531,27 @@ def _render_tradebook_workspace_fragment(
         cached_catalyst = st.session_state.get("catalyst_reports", {}).get(clean_key, {}).get("report_md", "")
         auto_prefill_notes = f"--- 🚀 AI Catalyst Report ---\n{cached_catalyst}\n----------------------------" if cached_catalyst else ""
 
+        sug_regime, regime_hint = _infer_market_regime_hint(df_mm_tb)
+        default_reg_idx = MARKET_REGIME_OPTIONS.index(sug_regime) if sug_regime in MARKET_REGIME_OPTIONS else 0
+        if regime_hint:
+            st.caption(regime_hint)
+
         with st.form("buy_trade_form", clear_on_submit=True):
             b_date = st.date_input("Date Bought:", value=date.today())
 
-            b_shares = st.number_input("Shares Bought:", min_value=1, value=1, step=1)
-            b_price = st.number_input("Buy Price (₹):", min_value=0.0, value=0.0, step=1.0)
-            b_sl = st.number_input("Initial Stop Loss Price (₹):", min_value=0.0, value=0.0, step=1.0)
+            t_col1, t_col2 = st.columns(2)
+            with t_col1:
+                b_setup = st.selectbox("Setup Type:", options=SETUP_TYPE_OPTIONS, index=1)
+            with t_col2:
+                b_regime = st.selectbox("Market Regime:", options=MARKET_REGIME_OPTIONS, index=default_reg_idx)
+
+            p_col1, p_col2, p_col3 = st.columns(3)
+            with p_col1:
+                b_shares = st.number_input("Shares Bought:", min_value=1, value=1, step=1)
+            with p_col2:
+                b_price = st.number_input("Buy Price (₹):", min_value=0.0, value=0.0, step=1.0)
+            with p_col3:
+                b_sl = st.number_input("Initial Stop Loss (₹):", min_value=0.0, value=0.0, step=1.0)
 
             entry_chart_url = st.text_input("Entry Chart Image URL(s) (Optional):", placeholder="Paste TradingView image link(s)...")
             trade_notes = st.text_area("Trade Notes & Thesis:", value=auto_prefill_notes, placeholder="Why are you taking this setup? What is the trigger?")
@@ -303,6 +576,8 @@ def _render_tradebook_workspace_fragment(
                         "shares_sold": 0,
                         "buy_price": float(b_price),
                         "initial_sl": float(b_sl),
+                        "setup_type": b_setup,
+                        "market_regime": b_regime,
                         "nifty500_buy_close": nifty_close_buy,
                         "entry_chart_url": entry_chart_url,
                         "trade_notes": trade_notes,
@@ -372,6 +647,8 @@ def _render_tradebook_workspace_fragment(
                         "buy_price": sel_lot["buy_price"],
                         "sell_price": float(s_price),
                         "initial_sl": sel_lot["initial_sl"],
+                        "setup_type": sel_lot.get("setup_type", "Untagged"),
+                        "market_regime": sel_lot.get("market_regime", "Untagged"),
                         "nifty500_buy_close": sel_lot.get(
                             "nifty500_buy_close",
                             get_nifty500_price_fallback(
@@ -403,13 +680,27 @@ def _render_tradebook_workspace_fragment(
             return
 
         sel_tr = st.session_state.tradebook["trades"][idx]
+        curr_setup = get_trade_property_with_fallback(sel_tr, "setup_type")
+        curr_regime = get_trade_property_with_fallback(sel_tr, "market_regime")
+        setup_opts = SETUP_TYPE_OPTIONS if curr_setup in SETUP_TYPE_OPTIONS else [curr_setup] + SETUP_TYPE_OPTIONS
+        regime_opts = MARKET_REGIME_OPTIONS if curr_regime in MARKET_REGIME_OPTIONS else [curr_regime] + MARKET_REGIME_OPTIONS
 
         st.markdown(f"**Editing Trade:** {sel_tr.get('ticker')} | **Bought:** {sel_tr.get('date_bought')}")
         st.markdown("---")
 
         with st.form("edit_trade_form"):
-            e_status = st.selectbox("Status", ["OPEN", "CLOSED"], index=0 if sel_tr.get("status") == "OPEN" else 1)
-            e_tick = st.text_input("Ticker", sel_tr.get("ticker", ""))
+            r0c1, r0c2 = st.columns(2)
+            with r0c1:
+                e_status = st.selectbox("Status", ["OPEN", "CLOSED"], index=0 if sel_tr.get("status") == "OPEN" else 1)
+            with r0c2:
+                e_tick = st.text_input("Ticker", sel_tr.get("ticker", ""))
+
+            rt1, rt2 = st.columns(2)
+            with rt1:
+                e_setup = st.selectbox("Setup Type", setup_opts, index=setup_opts.index(curr_setup))
+            with rt2:
+                e_regime = st.selectbox("Market Regime", regime_opts, index=regime_opts.index(curr_regime))
+
             c1, c2 = st.columns(2)
             with c1:
                 e_sh_b = st.number_input("Shares Bought", value=int(sel_tr.get("shares_bought", 0)))
@@ -443,9 +734,12 @@ def _render_tradebook_workspace_fragment(
                 sel_tr["shares_sold"] = e_sh_s
                 sel_tr["sell_price"] = e_sp
                 sel_tr["date_sold"] = e_ds.strftime("%Y-%m-%d") if e_status == "CLOSED" else "N/A"
+                sel_tr["setup_type"] = e_setup
+                sel_tr["market_regime"] = e_regime
                 sel_tr["entry_chart_url"] = e_entry_url
                 sel_tr["exit_chart_url"] = e_exit_url
                 sel_tr["trade_notes"] = e_notes
+                _sync_tags_across_signature(e_tick, sel_tr["date_bought"], e_bp, e_setup, e_regime)
                 save_tradebook(st.session_state.tradebook)
                 st.success("Trade updated successfully!")
                 _rerun_app()
@@ -489,7 +783,7 @@ def _render_tradebook_workspace_fragment(
         sel_tr = next((tr for tr in st.session_state.tradebook["trades"] if tr.get("id") == curr_id), None)
         p_row = next((r for r in processed_trade_rows if r["trade_id"] == curr_id), None)
 
-        st.markdown(f"### 🔍 {p_row['Ticker']} | {p_row['raw_status']}")
+        st.markdown(f"### 🔍 {p_row['Ticker']} | {p_row['raw_status']} ({p_row['Date Bought']})")
 
         try:
             d1 = pd.to_datetime(p_row["Date Bought"])
@@ -504,6 +798,29 @@ def _render_tradebook_workspace_fragment(
         m2.metric("P&L (₹)", f"{'+' if pnl_val >= 0 else '-'}₹{abs(pnl_val):,.1f}")
         m3.metric("R-Multiple", p_row["Realized R"] if p_row["raw_status"] == "CLOSED" else "OPEN")
         m4.metric("Days Held", f"{days_held}d")
+
+        # Quick Setup & Market Regime tagging right inside Post-Mortem Review
+        curr_s = get_trade_property_with_fallback(sel_tr, "setup_type")
+        curr_r = get_trade_property_with_fallback(sel_tr, "market_regime")
+        s_opts = SETUP_TYPE_OPTIONS if curr_s in SETUP_TYPE_OPTIONS else [curr_s] + SETUP_TYPE_OPTIONS
+        r_opts = MARKET_REGIME_OPTIONS if curr_r in MARKET_REGIME_OPTIONS else [curr_r] + MARKET_REGIME_OPTIONS
+
+        tg1, tg2, tg3 = st.columns([1.6, 1.6, 0.9])
+        with tg1:
+            rev_setup = st.selectbox("📐 Setup Type", s_opts, index=s_opts.index(curr_s), key=f"rev_setup_{curr_id}")
+        with tg2:
+            rev_regime = st.selectbox("🌦️ Market Regime", r_opts, index=r_opts.index(curr_r), key=f"rev_regime_{curr_id}")
+        with tg3:
+            st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+            if st.button("💾 Save Tags", type="primary", use_container_width=True, key=f"rev_save_tags_{curr_id}"):
+                sel_tr["setup_type"] = rev_setup
+                sel_tr["market_regime"] = rev_regime
+                _sync_tags_across_signature(
+                    sel_tr.get("ticker"), sel_tr.get("date_bought"), sel_tr.get("buy_price", 0.0),
+                    rev_setup, rev_regime,
+                )
+                save_tradebook(st.session_state.tradebook)
+                st.toast("Saved Setup & Regime tags!", icon="✅")
 
         st.markdown("---")
 
@@ -542,11 +859,17 @@ def _render_tradebook_workspace_fragment(
             render_multi_charts(safe_exit_url)
 
         with tab3:
-            notes = st.text_area("📝 Trade Notes & Lessons Learned:", value=safe_trade_notes, height=250, key=f"notes_area_{curr_id}")
-            if st.button("💾 Save Notes", key=f"save_btn_{curr_id}", use_container_width=True):
+            notes = st.text_area("📝 Trade Notes & Lessons Learned:", value=safe_trade_notes, height=230, key=f"notes_area_{curr_id}")
+            if st.button("💾 Save Notes & Tags", key=f"save_btn_{curr_id}", use_container_width=True):
                 sel_tr["trade_notes"] = notes
+                sel_tr["setup_type"] = rev_setup
+                sel_tr["market_regime"] = rev_regime
+                _sync_tags_across_signature(
+                    sel_tr.get("ticker"), sel_tr.get("date_bought"), sel_tr.get("buy_price", 0.0),
+                    rev_setup, rev_regime,
+                )
                 save_tradebook(st.session_state.tradebook)
-                st.success("Notes saved successfully!")
+                st.success("Notes & tags saved successfully!")
 
     @st.dialog("⚙️ Configure Account & Backups", width="small")
     def show_config_modal():
@@ -586,11 +909,31 @@ def _render_tradebook_workspace_fragment(
     with ctrl_col6:
         st.radio("Display Filter:", options=["All Positions", "Open Positions Only", "Closed Trades Only"], horizontal=True, key="tb_display_filter", label_visibility="collapsed")
 
+    # --- MONTH, SETUP TYPE & MARKET REGIME FILTER BAR ---
+    if processed_trade_rows:
+        used_setups = sorted(set(df_all_export["Setup Type"].dropna().tolist())) if "Setup Type" in df_all_export.columns else []
+        used_regimes = sorted(set(df_all_export["Market Regime"].dropna().tolist())) if "Market Regime" in df_all_export.columns else []
+        setup_filter_opts = ["All Setups"] + [s for s in SETUP_TYPE_OPTIONS if s in used_setups] + [s for s in used_setups if s not in SETUP_TYPE_OPTIONS]
+        regime_filter_opts = ["All Regimes"] + [r for r in MARKET_REGIME_OPTIONS if r in used_regimes] + [r for r in used_regimes if r not in MARKET_REGIME_OPTIONS]
+
+        if st.session_state.get("tb_setup_filter") not in setup_filter_opts:
+            st.session_state["tb_setup_filter"] = "All Setups"
+        if st.session_state.get("tb_regime_filter") not in regime_filter_opts:
+            st.session_state["tb_regime_filter"] = "All Regimes"
+
+        fl1, fl2, fl3 = st.columns([1.15, 1.45, 1.45])
+        with fl1:
+            st.selectbox("📅 Entry Month:", options=month_options, key="tb_month_filter")
+        with fl2:
+            st.selectbox("📐 Setup Type:", options=setup_filter_opts, key="tb_setup_filter")
+        with fl3:
+            st.selectbox("🌦️ Market Regime:", options=regime_filter_opts, key="tb_regime_filter")
+
     if df_tb_display.empty:
         if not processed_trade_rows:
             st.info("Your Tradebook is empty! Click **'➕ Log New Buy'** above to record your first position.")
         else:
-            st.info(f"No rows match **{tb_filter}**.")
+            st.info(f"No rows match the active filters (**{tb_filter}** · **{tb_month_sel}** · **{tb_setup_sel}** · **{tb_regime_sel}**).")
         return
 
     if total_portfolio_nav > 0:
@@ -639,9 +982,10 @@ def _render_tradebook_workspace_fragment(
     df_tb_display["Portfolio Risk %"] = port_risk_list
 
     tb_table_columns = [
-        "S.No.", "Ticker", "Status", "Shares Bought", "Date Bought", "Buy Price (₹)",
+        "S.No.", "Ticker", "Status", "Setup Type", "Market Regime",
+        "Shares Bought", "Date Bought", "Buy Price (₹)",
         "Initial SL (₹)", "Current / Sold Price (₹)", "Gain / Loss (₹)", "Realized R",
-        "Shares Sold", "Booked Value (₹)", "Realised Gains (₹)", "Shares Remaining",
+        "Shares Sold", "Date Sold", "Booked Value (₹)", "Realised Gains (₹)", "Shares Remaining",
         "Abs Return %", "Unrealised Value (₹)", "Capital Invested (₹)",
         "Current Value (₹)", "Allocation %", "Portfolio Risk %", "Avg Ret %", "Total Ret (₹)",
     ]
@@ -649,7 +993,8 @@ def _render_tradebook_workspace_fragment(
     # Tradebook Header + Table / Chart View Switch
     tbh1, tbh2 = st.columns([2.8, 1.2])
     with tbh1:
-        st.subheader(f"📋 Tradebook ({len(df_tb_display)} Rows)")
+        month_tag = f" · {tb_month_sel}" if tb_month_sel != "All Months" else ""
+        st.subheader(f"📋 Tradebook ({len(df_tb_display)} Rows{month_tag})")
     with tbh2:
         st.write("")
         tb_view_mode = st.radio(
@@ -661,46 +1006,74 @@ def _render_tradebook_workspace_fragment(
         )
 
     if tb_view_mode == "📈 Chart View":
-        # Collect closed/partial exit prices per setup so split exits also overlay cleanly
-        exit_prices_by_sig = {}
-        for sig_k, r_stat, sp_raw in zip(
+        # Collect closed/partial exit (date, price) pairs and open-status per setup
+        exits_by_sig = {}
+        is_open_by_sig = {}
+        for sig_k, r_stat, ds_raw, sp_raw, sh_rem in zip(
             df_tb_display["Signature"].tolist(),
             df_tb_display["raw_status"].tolist(),
+            df_tb_display["Date Sold"].tolist(),
             df_tb_display["Current / Sold Price (₹)"].tolist(),
+            df_tb_display["Shares Remaining"].tolist(),
         ):
+            if r_stat == "OPEN" or int(sh_rem or 0) > 0:
+                is_open_by_sig[sig_k] = True
             if r_stat == "CLOSED":
                 sp = pd.to_numeric(sp_raw, errors="coerce")
-                if pd.notna(sp) and sp > 0:
-                    exit_prices_by_sig.setdefault(sig_k, [])
-                    sp_r = round(float(sp), 2)
-                    if sp_r not in exit_prices_by_sig[sig_k]:
-                        exit_prices_by_sig[sig_k].append(sp_r)
+                ds_s = str(ds_raw or "").strip()
+                if pd.notna(sp) and sp > 0 and ds_s and ds_s != "N/A":
+                    exits_by_sig.setdefault(sig_k, [])
+                    pair = (ds_s, round(float(sp), 2))
+                    if pair not in exits_by_sig[sig_k]:
+                        exits_by_sig[sig_k].append(pair)
 
         df_tb_charts = df_tb_display.drop_duplicates(subset=["Signature"], keep="first").copy().reset_index(drop=True)
-        df_tb_charts["_exit_prices"] = [exit_prices_by_sig.get(s, []) for s in df_tb_charts["Signature"].tolist()]
+
+        overlays_list = []
+        subtitles_list = []
+        for _, r in df_tb_charts.iterrows():
+            sig_k = r["Signature"]
+            ex_list = exits_by_sig.get(sig_k, [])
+            is_open_s = bool(is_open_by_sig.get(sig_k, False))
+            overlays_list.append(_build_trade_bounded_overlay(r, ex_list, is_open_s))
+
+            db = str(r.get("Date Bought", ""))
+            if is_open_s:
+                date_span = f"Bought {db} (Open)"
+            elif ex_list:
+                date_span = f"{db} → {ex_list[-1][0]}"
+            else:
+                ds_r = str(r.get("Date Sold", "N/A"))
+                date_span = f"Bought {db}" if ds_r == "N/A" else f"{db} → {ds_r}"
+
+            bp_s = _fmt_price_short(r.get("Buy Price (₹)"))
+            sl_s = _fmt_price_short(r.get("Initial SL (₹)"))
+            subtitles_list.append(f"{date_span} · B:{bp_s} SL:{sl_s}")
+
+        df_tb_charts["_pattern_overlay"] = overlays_list
         df_tb_charts["_card_ret_pct"] = pd.to_numeric(df_tb_charts["Avg Ret %"], errors="coerce").fillna(
             pd.to_numeric(df_tb_charts["Abs Return %"], errors="coerce")
         )
-        df_tb_charts["_chart_subtitle"] = [
-            f"Bought {db}" if ds == "N/A" else f"{db} → {ds}"
-            for db, ds in zip(df_tb_charts["Date Bought"].tolist(), df_tb_charts["Date Sold"].tolist())
-        ]
+        df_tb_charts["_chart_subtitle"] = subtitles_list
 
         st.caption(
             f"📈 Showing **{len(df_tb_charts)}** unique setup(s) · "
-            "**Overlay Legend:** 🟢 Green dashed = **Buy Price** · 🔴 Red dashed = **Initial SL** · 🔵 Blue dotted = **Exit Price(s)**."
+            "**Bounded Trade Overlay:** 🟢 Green dashed = **Buy** (`▲ BUY` arrow on entry candle) · "
+            "🔴 Red dashed = **Initial SL** · 🔵 Blue dotted = **Exit** (`▼ EXIT` arrow on exit candle). "
+            "Lines appear strictly between Entry & Exit candles."
         )
 
+        filt_sig = re.sub(r"[^a-z0-9]+", "_", f"{tb_filter}_{tb_month_sel}_{tb_setup_sel}_{tb_regime_sel}".lower())[:36]
         render_chart_grid_body(
             df_tb_charts,
-            key_prefix=f"tb_{tb_filter.lower().replace(' ', '_')}",
+            key_prefix=f"tb_{filt_sig}",
             symbol_col="Ticker",
             fallback_symbol_col="Ticker",
             rs_col="RS Rating",
             chg_col="_card_ret_pct",
             close_col="Current / Sold Price (₹)",
             subtitle_col="_chart_subtitle",
-            price_lines_fn=_tb_chart_price_lines,
+            price_lines_fn=None,
             meta_badge_fn=_tb_chart_meta_badge,
             default_per_page=8,
             default_cols=2,
@@ -716,25 +1089,29 @@ def _render_tradebook_workspace_fragment(
             default_per_page=8,
         )
 
-        st.caption("💡 Select a row to Edit, Delete, Log an Exit, or Review your charts.")
+        st.caption("💡 Select a row to Edit, Delete, Log an Exit, or Review/Tag Setup & Market Regime.")
+
+        col_cfg = get_left_aligned_column_config(tb_table_columns)
+        col_cfg["Setup Type"] = st.column_config.Column("Setup Type", alignment="left", width=215)
+        col_cfg["Market Regime"] = st.column_config.Column("Market Regime", alignment="left", width=215)
 
         st.dataframe(
             df_tb_display[tb_table_columns],
             use_container_width=True,
             hide_index=True,
-            height=400,
+            height=420,
             on_select="rerun",
             selection_mode="single-row",
             key="tb_manage_table",
-            column_config=get_left_aligned_column_config(tb_table_columns),
+            column_config=col_cfg,
         )
 
 
 def render_tradebook_tab():
     st.subheader("📓 Tradebook & Institutional Risk Journal")
     st.caption(
-        "Lot-based execution tracking, 1R risk-reward metrics, portfolio"
-        " heat, Nifty 500 Shadow Benchmark Alpha, and Trading Performance Calendar."
+        "Lot-based execution tracking, 1R risk-reward metrics, Setup × Market Regime Expectancy, "
+        "portfolio heat, Nifty 500 Shadow Benchmark Alpha, and Trading Performance Calendar."
     )
 
     tb_data = st.session_state.tradebook
@@ -780,6 +1157,7 @@ def render_tradebook_tab():
 
     processed_trade_rows = []
     trade_signatures = {}
+    sig_tags = {}
     sig_counter = 1
 
     for tr in all_trades:
@@ -787,6 +1165,15 @@ def render_tradebook_tab():
         if sig not in trade_signatures:
             trade_signatures[sig] = sig_counter
             sig_counter += 1
+        # Inherit non-empty Setup / Regime across split lots of the same parent setup
+        st_val = str(tr.get("setup_type", "") or "").strip()
+        mr_val = str(tr.get("market_regime", "") or "").strip()
+        if sig not in sig_tags:
+            sig_tags[sig] = {"setup_type": "Untagged", "market_regime": "Untagged"}
+        if st_val and st_val != "Untagged":
+            sig_tags[sig]["setup_type"] = st_val
+        if mr_val and mr_val != "Untagged":
+            sig_tags[sig]["market_regime"] = mr_val
 
     for idx, tr in enumerate(all_trades, 1):
         status = tr.get("status", "OPEN")
@@ -803,6 +1190,12 @@ def render_tradebook_tab():
 
         sig = f"{ticker}_{date_b}_{b_price}"
         sl_num_shared = trade_signatures[sig]
+        setup_type = str(tr.get("setup_type", "") or "").strip()
+        if not setup_type or setup_type == "Untagged":
+            setup_type = sig_tags.get(sig, {}).get("setup_type", "Untagged")
+        market_regime = str(tr.get("market_regime", "") or "").strip()
+        if not market_regime or market_regime == "Untagged":
+            market_regime = sig_tags.get(sig, {}).get("market_regime", "Untagged")
 
         unit_risk = max(0.01, b_price - sl_price)
         nifty_buy_close = get_nifty500_price_fallback(
@@ -885,6 +1278,8 @@ def render_tradebook_tab():
             "S.No._num": sl_num_shared,
             "Signature": sig,
             "Ticker": ticker,
+            "Setup Type": setup_type,
+            "Market Regime": market_regime,
             "Shares Bought": sh_bought,
             "Date Bought": date_b,
             "Buy Price (₹)": b_price,
@@ -915,12 +1310,15 @@ def render_tradebook_tab():
             group_metrics[sig] = {
                 "total_capital": 0.0,
                 "total_gain_loss": 0.0,
+                "total_realized_gains": 0.0,
                 "total_shares_rem": 0,
                 "total_shares_sold": 0,
+                "unit_risk": r["Unit Risk (₹)"],
                 "rows_processed": 0,
             }
         group_metrics[sig]["total_capital"] += r["Capital Invested (₹)"]
         group_metrics[sig]["total_gain_loss"] += r["Gain / Loss (₹)"]
+        group_metrics[sig]["total_realized_gains"] += r["Realised Gains (₹)"]
         group_metrics[sig]["total_shares_rem"] += r["Shares Remaining"]
         group_metrics[sig]["total_shares_sold"] += r["Shares Sold"]
 
@@ -928,16 +1326,20 @@ def render_tradebook_tab():
 
     for r in processed_trade_rows:
         sig = r["Signature"]
-        tot_cap = group_metrics[sig]["total_capital"]
-        tot_gl = group_metrics[sig]["total_gain_loss"]
-        tot_rem = group_metrics[sig]["total_shares_rem"]
-        tot_sold = group_metrics[sig]["total_shares_sold"]
+        gm = group_metrics[sig]
+        tot_cap = gm["total_capital"]
+        tot_gl = gm["total_gain_loss"]
+        tot_rem = gm["total_shares_rem"]
+        tot_sold = gm["total_shares_sold"]
+        tot_risk_closed = max(0.0, tot_sold * gm["unit_risk"])
+        setup_r_val = (gm["total_realized_gains"] / tot_risk_closed) if tot_risk_closed > 0 else 0.0
 
         r["Avg Ret %"] = (tot_gl / tot_cap * 100) if tot_cap > 0 else 0.0
         r["Total Ret (₹)"] = tot_gl
+        r["Setup R"] = f"{setup_r_val:+.2f}R" if tot_sold > 0 else "0.00R"
 
-        is_first_row = (group_metrics[sig]["rows_processed"] == 0)
-        group_metrics[sig]["rows_processed"] += 1
+        is_first_row = (gm["rows_processed"] == 0)
+        gm["rows_processed"] += 1
 
         if is_first_row:
             if tot_rem == 0:
@@ -1047,7 +1449,7 @@ def render_tradebook_tab():
                 save_tradebook(st.session_state.tradebook)
                 st.toast("📧 Automatic Friday Tradebook Backup delivered to your email!", icon="🛡️")
 
-    # Isolated @st.fragment for Action Bar, Filter, Table View <-> Chart View switching
+    # Isolated @st.fragment for Action Bar, Month/Setup/Regime Filters, Table View <-> Chart View
     _render_tradebook_workspace_fragment(
         processed_trade_rows,
         tb_data,
@@ -1088,11 +1490,17 @@ def render_tradebook_tab():
                     return (ret * cap).sum() / cap.sum()
                 return ret.mean()
 
+            def weighted_r_multiple(group):
+                risk_denom = (group["Shares Sold"] * group["Unit Risk (₹)"]).sum()
+                if risk_denom > 0:
+                    return group["Realised Gains (₹)"].sum() / risk_denom
+                return group["Realized R Num"].mean()
+
             df_perf = df_perf_raw.groupby(["Signature", "Year", "Month"]).apply(lambda g: pd.Series({
                 "Date_DT": g["Date_DT"].max(),
                 "Realised Gains (₹)": g["Realised Gains (₹)"].sum(),
                 "Abs Return %": weighted_abs_return(g),
-                "Realized R Num": g["Realized R Num"].sum(),
+                "Realized R Num": weighted_r_multiple(g),
                 "Holding_Days": g["Holding_Days"].max(),
             })).reset_index().sort_values(by="Date_DT", ascending=True)
 
@@ -1282,18 +1690,32 @@ def render_tradebook_tab():
         for r in processed_trade_rows:
             sig = r["Signature"]
             if sig not in setup_dict:
+                gm = group_metrics[sig]
+                tot_sold = gm["total_shares_sold"]
+                tot_cap = gm["total_capital"]
+                tot_gl = gm["total_gain_loss"]
+                tot_realized = gm["total_realized_gains"]
+                unit_risk = gm["unit_risk"]
+                tot_risk_closed = tot_sold * unit_risk
+                setup_r = (tot_realized / tot_risk_closed) if tot_risk_closed > 0 else 0.0
+                setup_ret_pct = (tot_gl / tot_cap * 100.0) if tot_cap > 0 else 0.0
+
                 setup_dict[sig] = {
                     "ticker": r["Ticker"],
                     "date_bought": r["Date Bought"],
                     "date_sold": r["Date Sold"],
-                    "total_ret_inr": group_metrics[sig]["total_gain_loss"],
-                    "total_cap": group_metrics[sig]["total_capital"],
-                    "shares_rem": group_metrics[sig]["total_shares_rem"],
-                    "shares_sold": group_metrics[sig]["total_shares_sold"],
-                    "realized_gains": 0.0,
-                    "is_open": group_metrics[sig]["total_shares_rem"] > 0,
+                    "Setup Type": r.get("Setup Type", "Untagged"),
+                    "Market Regime": r.get("Market Regime", "Untagged"),
+                    "total_ret_inr": tot_gl,
+                    "total_cap": tot_cap,
+                    "setup_ret_pct": setup_ret_pct,
+                    "setup_r": setup_r,
+                    "shares_rem": gm["total_shares_rem"],
+                    "shares_sold": tot_sold,
+                    "realized_gains": tot_realized,
+                    "is_open": gm["total_shares_rem"] > 0,
+                    "is_win": (tot_gl > 0) or (tot_realized > 0),
                 }
-            setup_dict[sig]["realized_gains"] += r["Realised Gains (₹)"]
 
         # Sort all setups chronologically by entry date (most recent first)
         all_setups_chronological = sorted(
@@ -1406,6 +1828,54 @@ def render_tradebook_tab():
             exp_sign = "+" if expectancy_inr > 0 else "-" if expectancy_inr < 0 else ""
             st.metric("Expectancy (Per Setup)", f"{exp_sign}₹{abs(expectancy_inr):,.0f}", f"Edge: {'🟢 Positive' if expectancy_inr > 0 else '🔴 Negative' if expectancy_inr < 0 else '⚪ Neutral'}")
         with k9: st.metric("Progressive Exposure Streak", streak_label)
+
+        # =========================================================================
+        # 🎯 EDGE DISCOVERY: EXPECTANCY BY SETUP TYPE & MARKET REGIME
+        # =========================================================================
+        st.markdown("---")
+        st.subheader("🎯 Edge Discovery: Expectancy by Setup Type & Market Regime")
+        st.caption(
+            "Measures true R-Expectancy `((Win% × Avg Win R) − (Loss% × Avg Loss R))` per parent setup "
+            "so you can double down on winning buckets and cut negative-expectancy regime/setup combinations."
+        )
+
+        if total_evaluated == 0:
+            st.info("Close or partially book at least one trade to populate the Setup × Market Regime Expectancy Matrix.")
+        else:
+            untagged_cnt = sum(
+                1 for s in evaluated_setups
+                if s["Setup Type"] == "Untagged" or s["Market Regime"] == "Untagged"
+            )
+            if untagged_cnt > 0:
+                st.caption(
+                    f"💡 **{untagged_cnt} of {total_evaluated}** completed setup(s) are still `Untagged`. "
+                    "Select any row above and click **👁️ Review** to tag Setup Type & Market Regime rapidly with Prev/Next navigation."
+                )
+
+            etab_setup, etab_regime, etab_matrix = st.tabs([
+                "📐 By Setup Type",
+                "🌦️ By Market Regime",
+                "🔀 Setup × Regime Matrix",
+            ])
+
+            with etab_setup:
+                df_exp_setup = _compute_expectancy_table(evaluated_setups, ["Setup Type"])
+                cfg_s = get_left_aligned_column_config(df_exp_setup.columns)
+                cfg_s["Setup Type"] = st.column_config.Column("Setup Type", alignment="left", width=230)
+                st.dataframe(df_exp_setup, use_container_width=True, hide_index=True, column_config=cfg_s)
+
+            with etab_regime:
+                df_exp_regime = _compute_expectancy_table(evaluated_setups, ["Market Regime"])
+                cfg_r = get_left_aligned_column_config(df_exp_regime.columns)
+                cfg_r["Market Regime"] = st.column_config.Column("Market Regime", alignment="left", width=240)
+                st.dataframe(df_exp_regime, use_container_width=True, hide_index=True, column_config=cfg_r)
+
+            with etab_matrix:
+                df_exp_matrix = _compute_expectancy_table(evaluated_setups, ["Market Regime", "Setup Type"])
+                cfg_m = get_left_aligned_column_config(df_exp_matrix.columns)
+                cfg_m["Market Regime"] = st.column_config.Column("Market Regime", alignment="left", width=220)
+                cfg_m["Setup Type"] = st.column_config.Column("Setup Type", alignment="left", width=215)
+                st.dataframe(df_exp_matrix, use_container_width=True, hide_index=True, column_config=cfg_m)
 
         # --- TRADING PERFORMANCE VISUAL CALENDAR ---
         st.markdown("---")
