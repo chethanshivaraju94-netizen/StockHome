@@ -11,9 +11,9 @@ from datetime import datetime, date, timezone, timedelta
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
+import requests
 import streamlit as st
 from modules.data import (
-    load_market_monitor_data,
     fetch_nifty500_close_on_date,
     get_live_prices_for_tickers,
 )
@@ -23,6 +23,14 @@ from modules.chart_grid import render_chart_grid_body, prefetch_table_top_charts
 
 
 _fragment = getattr(st, "fragment", lambda fn: fn)
+
+_YAHOO_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json",
+}
 
 SETUP_TYPE_OPTIONS = [
     "Untagged",
@@ -72,83 +80,187 @@ def format_currency_cal(val):
         return f"{sign}₹{abs_val:.0f}"
 
 
-def _build_mm_date_map(df_mm_tb):
-    """Builds an O(1) {YYYY-MM-DD: Nifty 500 Close} dict once per render."""
-    if df_mm_tb is None or df_mm_tb.empty:
-        return {}
-    if "Date" not in df_mm_tb.columns or "Nifty 500 Close" not in df_mm_tb.columns:
-        return {}
-    closes = pd.to_numeric(df_mm_tb["Nifty 500 Close"], errors="coerce")
-    date_map = {}
-    for d_str, val in zip(df_mm_tb["Date"].astype(str).tolist(), closes.tolist()):
-        if pd.notna(val) and val > 0 and d_str not in date_map:
-            date_map[d_str] = float(val)
-    return date_map
+@st.cache_data(ttl=900, show_spinner=False)
+def _fetch_nifty500_5y_series():
+    """Fetches a 5-year daily Nifty 500 (^CRSLDX) Close series via Yahoo Finance v8 (15-min cache)."""
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        url = f"https://{host}/v8/finance/chart/%5ECRSLDX"
+        try:
+            r = requests.get(
+                url,
+                params={"range": "5y", "interval": "1d", "includeAdjustedClose": "true"},
+                headers=_YAHOO_HEADERS,
+                timeout=10,
+            )
+            if r.status_code != 200:
+                continue
+            res_list = (r.json().get("chart") or {}).get("result") or []
+            if not res_list:
+                continue
+            res = res_list[0]
+            ts = res.get("timestamp") or []
+            q_list = (res.get("indicators") or {}).get("quote") or []
+            if not ts or not q_list:
+                continue
+            s = pd.Series(
+                q_list[0].get("close"),
+                index=pd.to_datetime(ts, unit="s").normalize(),
+                dtype=float,
+            ).dropna()
+            s = s[~s.index.duplicated(keep="last")].sort_index()
+            if not s.empty:
+                return s
+        except Exception:
+            continue
+    return pd.Series(dtype=float)
 
 
-def _infer_market_regime_hint(df_mm_tb):
-    """Uses latest Market Monitor breadth row to suggest a likely Market Regime in Log Buy modal."""
-    if df_mm_tb is None or df_mm_tb.empty:
-        return "Untagged", ""
-    try:
-        row = df_mm_tb.iloc[0]
-        p50 = pd.to_numeric(row.get("> 50 SMA (%)"), errors="coerce")
-        p20 = pd.to_numeric(row.get("> 20 EMA (%)"), errors="coerce")
-        r5 = pd.to_numeric(row.get("5 Day Ratio"), errors="coerce")
-        d_lbl = str(row.get("Date", "")).strip()
-
-        if pd.isna(p50):
-            return "Untagged", ""
-
-        if p50 >= 58.0 and (pd.isna(p20) or p20 >= 50.0):
-            sug = "🟢 Confirmed Uptrend (Calm Stage 2)"
-        elif p50 < 25.0 and (pd.isna(p20) or p20 < 25.0):
-            sug = "🔴 Confirmed Downtrend (Bear)"
-        elif (pd.notna(p20) and p20 >= 55.0) and p50 < 55.0 and (pd.isna(r5) or r5 >= 1.4):
-            sug = "🚀 Early Turnaround (Stage 1→2 Thrust)"
-        elif pd.notna(p20) and p20 < 30.0 and p50 >= 25.0:
-            sug = "🟠 High-Volatility Transition"
-        else:
-            sug = "🟡 Choppy / Rotational Grind"
-
-        p20_s = f" | >20E: {p20:.0f}%" if pd.notna(p20) else ""
-        r5_s = f" | 5D Ratio: {r5:.2f}" if pd.notna(r5) else ""
-        hint = f"📡 Market Monitor ({d_lbl}): >50S: {p50:.0f}%{p20_s}{r5_s} → Suggested: **{sug}**"
-        return sug, hint
-    except Exception:
-        return "Untagged", ""
+def _build_nifty500_series(breadth_history):
+    """Combines cached 5Y Yahoo Nifty 500 closes with any stored Firestore breadth_history closes."""
+    base_s = _fetch_nifty500_5y_series().copy()
+    if isinstance(breadth_history, dict) and breadth_history:
+        extra_pts = {}
+        for d_str, payload in breadth_history.items():
+            if not isinstance(payload, dict):
+                continue
+            val = pd.to_numeric(payload.get("Nifty 500 Close"), errors="coerce")
+            if pd.notna(val) and float(val) > 10000:
+                dt = pd.to_datetime(d_str, errors="coerce")
+                if pd.notna(dt):
+                    extra_pts[dt.normalize()] = float(val)
+        if extra_pts:
+            extra_s = pd.Series(extra_pts, dtype=float)
+            if base_s.empty:
+                base_s = extra_s.sort_index()
+            else:
+                # Overlay Firestore values where missing or newer while keeping full 5Y Yahoo history
+                base_s = extra_s.combine_first(base_s).sort_index()
+    return base_s
 
 
-def get_nifty500_price_fallback(date_str, df_mm_tb, mm_date_map=None, local_cache=None):
+def get_nifty500_price_fallback(date_str, n500_series=None, local_cache=None):
+    """Resolves exact Nifty 500 close on (or nearest prior trading day to) date_str."""
     key = str(date_str or "").strip()
     if local_cache is not None and key in local_cache:
         return local_cache[key]
 
-    val = None
-    if mm_date_map is not None and key in mm_date_map:
-        val = mm_date_map[key]
-    else:
-        val = fetch_nifty500_close_on_date(key, None if mm_date_map is not None else df_mm_tb)
+    resolved = None
+    dt = pd.to_datetime(key, errors="coerce")
+    if pd.notna(dt) and n500_series is not None and not n500_series.empty:
+        dt_norm = dt.normalize()
+        if dt_norm in n500_series.index and pd.notna(n500_series.loc[dt_norm]):
+            resolved = float(n500_series.loc[dt_norm])
+        else:
+            prior = n500_series.loc[:dt_norm]
+            if not prior.empty and pd.notna(prior.iloc[-1]):
+                resolved = float(prior.iloc[-1])
+            else:
+                nxt = n500_series.loc[dt_norm:]
+                if not nxt.empty and pd.notna(nxt.iloc[0]):
+                    resolved = float(nxt.iloc[0])
 
-    resolved = 22438.0
-    if val is not None and float(val) > 18000:
-        resolved = float(val)
-    else:
+    if resolved is None or resolved <= 10000:
         try:
-            dt = pd.to_datetime(key)
-            if dt.year == 2026:
-                if dt.month <= 6:
-                    resolved = 22438.0
-                elif dt.month == 7:
-                    resolved = 23150.0 if dt.day <= 15 else 23350.0
-                elif dt.month >= 8:
-                    resolved = 23681.15
+            val = fetch_nifty500_close_on_date(key, None)
+            if val is not None and float(val) > 10000:
+                resolved = float(val)
         except Exception:
             pass
+
+    if resolved is None or resolved <= 10000:
+        resolved = float(n500_series.iloc[-1]) if (n500_series is not None and not n500_series.empty) else 23681.15
 
     if local_cache is not None:
         local_cache[key] = resolved
     return resolved
+
+
+def _classify_regime_unified(pct_50s, pct_20e, ratio_5d=None, bench_above_50=None):
+    """Exact same 5-regime classifier used in tabs/breadth_tab.py."""
+    p50 = float(pct_50s) if pd.notna(pct_50s) else 50.0
+    p20 = float(pct_20e) if pd.notna(pct_20e) else 50.0
+    r5 = float(ratio_5d) if (ratio_5d is not None and pd.notna(ratio_5d)) else None
+
+    if p50 < 25.0 and p20 < 25.0:
+        return "🔴 Confirmed Downtrend (Bear)"
+    if p50 >= 58.0 and p20 >= 50.0 and (bench_above_50 is not False):
+        return "🟢 Confirmed Uptrend (Calm Stage 2)"
+    if p20 >= 55.0 and p50 < 58.0 and (r5 is None or r5 >= 1.4):
+        return "🚀 Early Turnaround (Stage 1→2 Thrust)"
+    if p20 < 30.0 and p50 >= 25.0:
+        return "🟠 High-Volatility Transition"
+    return "🟡 Choppy / Rotational Grind"
+
+
+def _infer_regime_from_firestore_breadth(breadth_history, n500_series=None, target_date=None):
+    """
+    Derives suggested Market Regime and a compact telemetry hint directly from Firestore
+    `breadth_history` (latest session if target_date is None, or exact/nearest prior session
+    within 5 calendar days when reviewing a historical trade).
+    """
+    if not isinstance(breadth_history, dict) or not breadth_history:
+        if target_date is None:
+            return "Untagged", "💡 Tip: Run **⚡ Backfill** in the **🌐 Market Breadth** tab to enable automatic Regime suggestions here."
+        return "Untagged", ""
+
+    rows = []
+    for d_str, payload in breadth_history.items():
+        if isinstance(payload, dict):
+            r = dict(payload)
+            r["Date"] = str(d_str).strip()
+            rows.append(r)
+    if not rows:
+        return "Untagged", ""
+
+    df = pd.DataFrame(rows)
+    df["_dt"] = pd.to_datetime(df["Date"], errors="coerce")
+    df = df.dropna(subset=["_dt"]).sort_values("_dt", ascending=True).reset_index(drop=True)
+    if df.empty:
+        return "Untagged", ""
+
+    up4 = pd.to_numeric(df.get("Up 4%", 0), errors="coerce").fillna(0.0)
+    dn4 = pd.to_numeric(df.get("Down 4%", 0), errors="coerce").fillna(0.0)
+    df["_r5"] = (up4.rolling(5, min_periods=1).sum() / dn4.rolling(5, min_periods=1).sum().clip(lower=1.0)).round(2)
+
+    if target_date is None:
+        row = df.iloc[-1]
+    else:
+        t_dt = pd.to_datetime(target_date, errors="coerce")
+        if pd.isna(t_dt):
+            return "Untagged", ""
+        prior = df[df["_dt"] <= t_dt.normalize()]
+        if prior.empty:
+            return "Untagged", ""
+        cand = prior.iloc[-1]
+        if (t_dt.normalize() - cand["_dt"]).days > 5:
+            return "Untagged", ""
+        row = cand
+
+    p50 = pd.to_numeric(row.get("> 50S %"), errors="coerce")
+    p20 = pd.to_numeric(row.get("> 20E %"), errors="coerce")
+    r5 = pd.to_numeric(row.get("_r5"), errors="coerce")
+    d_lbl = str(row.get("Date", "")).strip()
+
+    if pd.isna(p50):
+        return "Untagged", ""
+
+    bench_above_50 = None
+    if n500_series is not None and len(n500_series) >= 50:
+        row_dt = row["_dt"]
+        s_upto = n500_series.loc[:row_dt]
+        if len(s_upto) >= 50:
+            sma50_val = float(s_upto.rolling(50).mean().iloc[-1])
+            if pd.notna(sma50_val):
+                bench_above_50 = bool(float(s_upto.iloc[-1]) > sma50_val)
+
+    sug = _classify_regime_unified(p50, p20, ratio_5d=r5, bench_above_50=bench_above_50)
+    p20_s = f" | >20E: {p20:.0f}%" if pd.notna(p20) else ""
+    r5_s = f" | 5D Ratio: {r5:.2f}" if pd.notna(r5) else ""
+    n500_s = ""
+    if bench_above_50 is not None:
+        n500_s = " | N500 > 50S" if bench_above_50 else " | N500 < 50S"
+    hint = f"📡 Breadth ({d_lbl}): >50S: {p50:.0f}%{p20_s}{r5_s}{n500_s} → Suggested: **{sug}**"
+    return sug, hint
 
 
 def _fmt_price_short(val):
@@ -425,8 +537,8 @@ def _render_tradebook_workspace_fragment(
     total_portfolio_nav,
     realized_pnl_total,
     overall_wr,
-    df_mm_tb,
-    mm_date_map,
+    breadth_history,
+    n500_series,
     nifty_date_cache,
 ):
     """
@@ -531,7 +643,7 @@ def _render_tradebook_workspace_fragment(
         cached_catalyst = st.session_state.get("catalyst_reports", {}).get(clean_key, {}).get("report_md", "")
         auto_prefill_notes = f"--- 🚀 AI Catalyst Report ---\n{cached_catalyst}\n----------------------------" if cached_catalyst else ""
 
-        sug_regime, regime_hint = _infer_market_regime_hint(df_mm_tb)
+        sug_regime, regime_hint = _infer_regime_from_firestore_breadth(breadth_history, n500_series=n500_series)
         default_reg_idx = MARKET_REGIME_OPTIONS.index(sug_regime) if sug_regime in MARKET_REGIME_OPTIONS else 0
         if regime_hint:
             st.caption(regime_hint)
@@ -564,7 +676,7 @@ def _render_tradebook_workspace_fragment(
                 if final_ticker and b_price > 0:
                     date_s_str = b_date.strftime("%Y-%m-%d")
                     nifty_close_buy = get_nifty500_price_fallback(
-                        date_s_str, df_mm_tb, mm_date_map=mm_date_map, local_cache=nifty_date_cache
+                        date_s_str, n500_series=n500_series, local_cache=nifty_date_cache
                     )
 
                     new_trade = {
@@ -619,7 +731,7 @@ def _render_tradebook_workspace_fragment(
             if st.form_submit_button("💾 Execute Exit / Partial Sell", use_container_width=True):
                 date_s_str = s_date.strftime("%Y-%m-%d")
                 nifty_close_sell = get_nifty500_price_fallback(
-                    date_s_str, df_mm_tb, mm_date_map=mm_date_map, local_cache=nifty_date_cache
+                    date_s_str, n500_series=n500_series, local_cache=nifty_date_cache
                 )
 
                 final_notes = sel_lot.get("trade_notes", "")
@@ -652,7 +764,7 @@ def _render_tradebook_workspace_fragment(
                         "nifty500_buy_close": sel_lot.get(
                             "nifty500_buy_close",
                             get_nifty500_price_fallback(
-                                sel_lot["date_bought"], df_mm_tb, mm_date_map=mm_date_map, local_cache=nifty_date_cache
+                                sel_lot["date_bought"], n500_series=n500_series, local_cache=nifty_date_cache
                             ),
                         ),
                         "nifty500_sell_close": nifty_close_sell,
@@ -686,6 +798,11 @@ def _render_tradebook_workspace_fragment(
         regime_opts = MARKET_REGIME_OPTIONS if curr_regime in MARKET_REGIME_OPTIONS else [curr_regime] + MARKET_REGIME_OPTIONS
 
         st.markdown(f"**Editing Trade:** {sel_tr.get('ticker')} | **Bought:** {sel_tr.get('date_bought')}")
+        _, entry_hint = _infer_regime_from_firestore_breadth(
+            breadth_history, n500_series=n500_series, target_date=sel_tr.get("date_bought")
+        )
+        if entry_hint:
+            st.caption(entry_hint)
         st.markdown("---")
 
         with st.form("edit_trade_form"):
@@ -799,17 +916,29 @@ def _render_tradebook_workspace_fragment(
         m3.metric("R-Multiple", p_row["Realized R"] if p_row["raw_status"] == "CLOSED" else "OPEN")
         m4.metric("Days Held", f"{days_held}d")
 
+        # Historical entry-date breadth hint from Firestore breadth_history
+        sug_entry_reg, entry_breadth_hint = _infer_regime_from_firestore_breadth(
+            breadth_history, n500_series=n500_series, target_date=p_row["Date Bought"]
+        )
+        if entry_breadth_hint:
+            st.caption(entry_breadth_hint)
+
         # Quick Setup & Market Regime tagging right inside Post-Mortem Review
         curr_s = get_trade_property_with_fallback(sel_tr, "setup_type")
         curr_r = get_trade_property_with_fallback(sel_tr, "market_regime")
+        if curr_r == "Untagged" and sug_entry_reg in MARKET_REGIME_OPTIONS and sug_entry_reg != "Untagged":
+            default_r_val = sug_entry_reg
+        else:
+            default_r_val = curr_r
+
         s_opts = SETUP_TYPE_OPTIONS if curr_s in SETUP_TYPE_OPTIONS else [curr_s] + SETUP_TYPE_OPTIONS
-        r_opts = MARKET_REGIME_OPTIONS if curr_r in MARKET_REGIME_OPTIONS else [curr_r] + MARKET_REGIME_OPTIONS
+        r_opts = MARKET_REGIME_OPTIONS if default_r_val in MARKET_REGIME_OPTIONS else [default_r_val] + MARKET_REGIME_OPTIONS
 
         tg1, tg2, tg3 = st.columns([1.6, 1.6, 0.9])
         with tg1:
             rev_setup = st.selectbox("📐 Setup Type", s_opts, index=s_opts.index(curr_s), key=f"rev_setup_{curr_id}")
         with tg2:
-            rev_regime = st.selectbox("🌦️ Market Regime", r_opts, index=r_opts.index(curr_r), key=f"rev_regime_{curr_id}")
+            rev_regime = st.selectbox("🌦️ Market Regime", r_opts, index=r_opts.index(default_r_val), key=f"rev_regime_{curr_id}")
         with tg3:
             st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
             if st.button("💾 Save Tags", type="primary", use_container_width=True, key=f"rev_save_tags_{curr_id}"):
@@ -1129,8 +1258,8 @@ def render_tradebook_tab():
         reverse=True,
     )
 
-    df_mm_tb = load_market_monitor_data()
-    mm_date_map = _build_mm_date_map(df_mm_tb)
+    breadth_history = st.session_state.get("breadth_history") or {}
+    n500_series = _build_nifty500_series(breadth_history)
     nifty_date_cache = {}
 
     open_trade_tickers = [
@@ -1150,8 +1279,8 @@ def render_tradebook_tab():
     evaluated_bench_trades = 0
 
     latest_nifty_close = (
-        float(df_mm_tb.iloc[0]["Nifty 500 Close"])
-        if not df_mm_tb.empty and "Nifty 500 Close" in df_mm_tb.columns
+        float(n500_series.iloc[-1])
+        if not n500_series.empty
         else 23681.15
     )
 
@@ -1199,7 +1328,7 @@ def render_tradebook_tab():
 
         unit_risk = max(0.01, b_price - sl_price)
         nifty_buy_close = get_nifty500_price_fallback(
-            date_b, df_mm_tb, mm_date_map=mm_date_map, local_cache=nifty_date_cache
+            date_b, n500_series=n500_series, local_cache=nifty_date_cache
         )
 
         if status == "OPEN":
@@ -1253,7 +1382,7 @@ def render_tradebook_tab():
             cash_balance += (booked_val - capital_invested)
 
             nifty_sell_close = get_nifty500_price_fallback(
-                date_s, df_mm_tb, mm_date_map=mm_date_map, local_cache=nifty_date_cache
+                date_s, n500_series=n500_series, local_cache=nifty_date_cache
             )
             bench_lot_pnl = capital_invested * ((nifty_sell_close - nifty_buy_close) / nifty_buy_close) if nifty_buy_close > 0 else 0.0
             bench_realized_pnl_total += bench_lot_pnl
@@ -1457,8 +1586,8 @@ def render_tradebook_tab():
         total_portfolio_nav,
         realized_pnl_total,
         overall_wr,
-        df_mm_tb,
-        mm_date_map,
+        breadth_history,
+        n500_series,
         nifty_date_cache,
     )
 
