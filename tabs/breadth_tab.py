@@ -26,7 +26,6 @@ from modules.data import (
     normalize_ticker_key,
 )
 from modules.state import save_breadth_history
-from modules.styling import get_left_aligned_column_config
 from tabs.search_tab import _render_lightweight_chart
 
 
@@ -84,6 +83,11 @@ _BREADTH_BENCHMARK_OPTIONS = [
     "Nifty 50",
 ]
 
+# Classic Excel / Google Sheets 3-Color Scale RGB endpoints
+_XL_RED = (248, 105, 107)    # #F8696B
+_XL_WHITE = (255, 255, 255)  # #FFFFFF
+_XL_GREEN = (99, 190, 123)   # #63BE7B
+
 # In-RAM TTL cache for non-empty TradingView / Benchmark OHLCV results (15 min; never caches failures)
 _BENCH_MEM_CACHE = {}
 _BENCH_CACHE_TTL = 900.0
@@ -106,6 +110,45 @@ def _resolve_registered_index_name(target_name):
         if t_norm == "nifty500" and n == "nifty500":
             return idx_name
     return target_name
+
+
+def _lerp_rgb(c1, c2, t):
+    t = max(0.0, min(1.0, float(t)))
+    r = int(round(c1[0] + (c2[0] - c1[0]) * t))
+    g = int(round(c1[1] + (c2[1] - c1[1]) * t))
+    b = int(round(c1[2] + (c2[2] - c1[2]) * t))
+    return f"rgb({r}, {g}, {b})"
+
+
+def _excel_scale_css(val, mode, lo, mid, hi):
+    """
+    Pure-Python Excel 3-Color Scale cell CSS generator:
+    - 'diverging':   lo -> Red (#F8696B), mid -> White (#FFFFFF), hi -> Green (#63BE7B)
+    - 'white_green': lo -> White (#FFFFFF), hi -> Green (#63BE7B)
+    - 'white_red':   lo -> White (#FFFFFF), hi -> Red (#F8696B)
+    """
+    if pd.isna(val):
+        return ""
+    try:
+        v = float(val)
+    except Exception:
+        return ""
+
+    if mode == "white_green":
+        span = max(hi - lo, 1e-9)
+        bg = _lerp_rgb(_XL_WHITE, _XL_GREEN, (v - lo) / span)
+    elif mode == "white_red":
+        span = max(hi - lo, 1e-9)
+        bg = _lerp_rgb(_XL_WHITE, _XL_RED, (v - lo) / span)
+    else:
+        if v <= mid:
+            span = max(mid - lo, 1e-9)
+            bg = _lerp_rgb(_XL_RED, _XL_WHITE, (v - lo) / span)
+        else:
+            span = max(hi - mid, 1e-9)
+            bg = _lerp_rgb(_XL_WHITE, _XL_GREEN, (v - mid) / span)
+
+    return f"background-color: {bg}; color: #111827;"
 
 
 # ============================================================
@@ -225,7 +268,6 @@ def _fetch_tradingview_ohlcv(tv_symbol="NSE:NIFTYMIDSML400", yf_interval="1d", n
             )
             sock.sendall(req.encode("ascii"))
 
-            # Read HTTP upgrade response cleanly without consuming any WebSocket frame bytes
             resp_buf = bytearray()
             while not resp_buf.endswith(b"\r\n\r\n"):
                 ch = sock.recv(1)
@@ -259,12 +301,12 @@ def _fetch_tradingview_ohlcv(tv_symbol="NSE:NIFTYMIDSML400", yf_interval="1d", n
                     break
                 fin, opcode, payload = frame
 
-                if opcode == 0x8:  # Close
+                if opcode == 0x8:
                     break
-                if opcode == 0x9:  # Ping -> Pong
+                if opcode == 0x9:
                     _ws_send_frame(sock, payload, opcode=0xA)
                     continue
-                if opcode == 0xA:  # Pong
+                if opcode == 0xA:
                     continue
 
                 if opcode in (0x1, 0x0):
@@ -297,10 +339,7 @@ def _fetch_tradingview_ohlcv(tv_symbol="NSE:NIFTYMIDSML400", yf_interval="1d", n
                                     v = item.get("v") if isinstance(item, dict) else None
                                     if isinstance(v, list) and len(v) >= 5:
                                         bars_rows.append(v)
-                    elif m_name == "series_completed":
-                        completed = True
-                        break
-                    elif m_name == "symbol_error":
+                    elif m_name in ("series_completed", "symbol_error"):
                         completed = True
                         break
 
@@ -535,18 +574,18 @@ def _compute_live_universe_breadth(df_univ, nifty500_close=None):
     rupee_vol = (close * vol).fillna(0.0)
     tot_rvol = float(rupee_vol.sum())
     up_rvol = float(rupee_vol[chg > 0].sum())
-    vol_breadth_pct = round((up_rvol / tot_rvol) * 100.0, 1) if tot_rvol > 0 else 50.0
+    vol_breadth_pct = round((up_rvol / tot_rvol) * 100.0, 2) if tot_rvol > 0 else 50.0
 
     def _pct_above_ma(col_name, bool_fallback=None):
         if col_name in df_v.columns:
             ma_s = pd.to_numeric(df_v[col_name], errors="coerce")
             ok = ma_s.notna() & (ma_s > 0)
             if ok.any():
-                return round(float((close[ok] > ma_s[ok]).mean() * 100.0), 1)
+                return round(float((close[ok] > ma_s[ok]).mean() * 100.0), 2)
         if bool_fallback and bool_fallback in df_v.columns:
             b = df_v[bool_fallback].dropna()
             if not b.empty:
-                return round(float(b.astype(bool).mean() * 100.0), 1)
+                return round(float(b.astype(bool).mean() * 100.0), 2)
         return np.nan
 
     pct_10e = _pct_above_ma("EMA10")
@@ -563,7 +602,7 @@ def _compute_live_universe_breadth(df_univ, nifty500_close=None):
         ok_h = h52.notna() & (h52 > 0)
         if ok_h.any():
             pct_off_h = ((h52[ok_h] - close[ok_h]) / h52[ok_h]) * 100.0
-            near_52wh_pct = round(float((pct_off_h <= 15.0).mean() * 100.0), 1)
+            near_52wh_pct = round(float((pct_off_h <= 15.0).mean() * 100.0), 2)
             new_52wh = int((high[ok_h] >= h52[ok_h] * 0.998).sum())
 
     if "price_52_week_low" in df_v.columns:
@@ -615,7 +654,7 @@ def _compute_live_universe_breadth(df_univ, nifty500_close=None):
 
 
 def _build_history_df(breadth_history_dict):
-    """Converts persisted YYYY-MM-DD snapshot dict into a sorted DataFrame with rolling 5D & 10D Ratios."""
+    """Converts persisted YYYY-MM-DD snapshot dict into a sorted DataFrame with 5D/10D Ratios & Nifty 500 Chg %."""
     if not isinstance(breadth_history_dict, dict) or not breadth_history_dict:
         return pd.DataFrame()
 
@@ -634,7 +673,7 @@ def _build_history_df(breadth_history_dict):
     df["_dt"] = pd.to_datetime(df["Date"], errors="coerce")
     df = df.dropna(subset=["_dt"]).sort_values("_dt", ascending=True).reset_index(drop=True)
 
-    # Always recompute 5D & 10D Ratios cleanly in chronological order
+    # Always recompute 5D & 10D Ratios and Nifty 500 daily % change cleanly in chronological order
     up4 = pd.to_numeric(df.get("Up 4%", 0), errors="coerce").fillna(0.0)
     dn4 = pd.to_numeric(df.get("Down 4%", 0), errors="coerce").fillna(0.0)
     sum_up5 = up4.rolling(5, min_periods=1).sum()
@@ -645,6 +684,9 @@ def _build_history_df(breadth_history_dict):
     df["5D Ratio"] = (sum_up5 / sum_dn5).round(2)
     df["10D Ratio"] = (sum_up10 / sum_dn10).round(2)
     df["Net 4%"] = (up4 - dn4).astype(int)
+
+    n500_s = pd.to_numeric(df.get("Nifty 500 Close"), errors="coerce")
+    df["Nifty 500 Chg %"] = (n500_s.pct_change() * 100.0).round(2)
 
     # Assign Regime label per historical row
     regimes = []
@@ -775,17 +817,17 @@ def _run_historical_breadth_backfill(symbols_list, lookback_days=60, existing_hi
         rvol = (c_v * v_v).fillna(0.0)
         tot_rvol = float(rvol.sum())
         up_rvol = float(rvol[p1 > 0].sum())
-        vol_b = round((up_rvol / tot_rvol) * 100.0, 1) if tot_rvol > 0 else 50.0
+        vol_b = round((up_rvol / tot_rvol) * 100.0, 2) if tot_rvol > 0 else 50.0
 
         def _ma_pct(ma_df):
             m_row = ma_df.loc[dt, valid_m]
             ok = m_row.notna() & (m_row > 0)
-            return round(float((c_v[ok] > m_row[ok]).mean() * 100.0), 1) if ok.any() else None
+            return round(float((c_v[ok] > m_row[ok]).mean() * 100.0), 2) if ok.any() else None
 
         h52_row = hi_252.loc[dt, valid_m]
         ok_h52 = h52_row.notna() & (h52_row > 0)
         near_52wh = (
-            round(float((((h52_row[ok_h52] - c_v[ok_h52]) / h52_row[ok_h52]) <= 0.15).mean() * 100.0), 1)
+            round(float((((h52_row[ok_h52] - c_v[ok_h52]) / h52_row[ok_h52]) <= 0.15).mean() * 100.0), 2)
             if ok_h52.any()
             else None
         )
@@ -888,7 +930,6 @@ def _render_benchmark_chart_fragment():
         st.warning(f"Unable to fetch chart data for **{sel_bench_lbl}** right now.")
         return
 
-    # Benchmark trend telemetry strip (always renders all 4 cards consistently)
     c_s = df_idx["Close"].astype(float)
     last_c = float(c_s.iloc[-1])
     prev_c = float(c_s.iloc[-2]) if len(c_s) >= 2 else last_c
@@ -942,7 +983,7 @@ def _render_benchmark_chart_fragment():
 
 @_fragment
 def _render_historical_breadth_fragment(df_hist):
-    """Isolated @st.fragment for Historical Breadth Trend Charts + Color-Coded Market Monitor Table."""
+    """Isolated @st.fragment for Historical Breadth Trend Charts + Excel-Styled Market Monitor Table."""
     if df_hist is None or df_hist.empty:
         st.info(
             "📭 No historical breadth snapshots saved yet. Click **⚡ Backfill Historical Breadth** above "
@@ -1052,62 +1093,113 @@ def _render_historical_breadth_fragment(df_hist):
     fig_thrust.update_yaxes(showgrid=True, gridcolor="#1E293B")
     st.plotly_chart(fig_thrust, use_container_width=True)
 
-    # Historical Market Monitor Table (newest first)
+    # Historical Market Monitor Table (Excel 3-Color Heatmap + 2-Decimal Precision)
     st.markdown("#### 📋 Daily Market Monitor Log (Firestore)")
     df_tbl = df_w.iloc[::-1].reset_index(drop=True)
     disp_cols = [
-        "Date", "Regime", "Universe", "Nifty 500 Close",
+        "Date", "Regime", "Universe",
         "Up 4%", "Down 4%", "Net 4%", "5D Ratio", "10D Ratio",
-        "A/D Ratio", "Vol Breadth %",
-        "> 10E %", "> 20E %", "> 50S %", "> 200S %",
-        "Near 52WH %", "New 52WH", "New 52WL", "Up 25% (3M)", "Down 25% (3M)",
+        "Advances", "Declines", "A/D Ratio",
+        "New 52WH", "New 52WL", "Vol Breadth %",
+        "> 200S %", "> 50S %", "> 20E %", "> 10E %",
+        "Near 52WH %", "Up 25% (3M)", "Down 25% (3M)",
+        "Nifty 500 Close", "Nifty 500 Chg %",
     ]
     disp_cols = [c for c in disp_cols if c in df_tbl.columns]
 
-    # High-contrast cell styling legible in both Light Mode and Dark Mode
-    def _style_mm_cell(val, col_name):
-        if pd.isna(val):
-            return ""
-        try:
-            v = float(val)
-        except Exception:
-            return ""
-        if col_name in ("> 10E %", "> 20E %", "> 50S %", "> 200S %", "Vol Breadth %"):
-            if v >= 65.0:
-                return "background-color: rgba(16,185,129,0.20); color: #059669; font-weight: 700;"
-            if v <= 25.0:
-                return "background-color: rgba(239,68,68,0.18); color: #DC2626; font-weight: 700;"
-        elif col_name in ("5D Ratio", "10D Ratio", "A/D Ratio"):
-            if v >= 2.0:
-                return "background-color: rgba(16,185,129,0.22); color: #059669; font-weight: 700;"
-            if v <= 0.5:
-                return "background-color: rgba(239,68,68,0.20); color: #DC2626; font-weight: 700;"
-        elif col_name == "Net 4%":
-            if v >= 25:
-                return "color: #059669; font-weight: 700;"
-            if v <= -25:
-                return "color: #DC2626; font-weight: 700;"
-        return ""
+    # Ensure clean numeric dtypes before styling & formatting
+    int_cols = {
+        "Universe", "Up 4%", "Down 4%", "Net 4%",
+        "Advances", "Declines", "New 52WH", "New 52WL",
+        "Up 25% (3M)", "Down 25% (3M)",
+    }
+    float_cols = {
+        "5D Ratio", "10D Ratio", "A/D Ratio", "Vol Breadth %",
+        "> 200S %", "> 50S %", "> 20E %", "> 10E %",
+        "Near 52WH %", "Nifty 500 Close", "Nifty 500 Chg %",
+    }
 
-    styled = df_tbl[disp_cols].style
-    for col_n in disp_cols:
-        if col_n not in ("Date", "Regime", "Universe", "Nifty 500 Close"):
-            styled = styled.map(lambda x, c=col_n: _style_mm_cell(x, c), subset=[col_n])
+    df_show = df_tbl[disp_cols].copy()
+    for c in disp_cols:
+        if c in int_cols or c in float_cols:
+            df_show[c] = pd.to_numeric(df_show[c], errors="coerce")
 
-    col_cfg = get_left_aligned_column_config(disp_cols)
-    col_cfg["Regime"] = st.column_config.Column("Regime", alignment="left", width=230)
+    def _q_hi(col_name, fallback):
+        s = df_show[col_name].dropna()
+        if s.empty:
+            return fallback
+        return max(float(s.quantile(0.95)), float(fallback))
+
+    def _q_lo_hi(col_name, def_lo, def_hi):
+        s = df_show[col_name].dropna()
+        if len(s) < 2:
+            return def_lo, def_hi
+        lo_v, hi_v = float(s.quantile(0.05)), float(s.quantile(0.95))
+        return (lo_v, hi_v) if hi_v > lo_v else (def_lo, def_hi)
+
+    # Excel-matching conditional scale anchors per column
+    n500_lo, n500_hi = _q_lo_hi("Nifty 500 Close", 20000.0, 26000.0) if "Nifty 500 Close" in df_show.columns else (20000.0, 26000.0)
+    adv_lo, adv_hi = _q_lo_hi("Advances", 200.0, 750.0) if "Advances" in df_show.columns else (200.0, 750.0)
+    dec_lo, dec_hi = _q_lo_hi("Declines", 200.0, 750.0) if "Declines" in df_show.columns else (200.0, 750.0)
+
+    scale_specs = {
+        "Up 4%": ("white_green", 10.0, 10.0, _q_hi("Up 4%", 75.0)),
+        "Down 4%": ("white_red", 10.0, 10.0, _q_hi("Down 4%", 75.0)),
+        "Net 4%": ("diverging", -60.0, 0.0, 60.0),
+        "5D Ratio": ("diverging", 0.40, 1.00, 2.50),
+        "10D Ratio": ("diverging", 0.50, 1.00, 2.50),
+        "Advances": ("white_green", adv_lo, adv_lo, adv_hi),
+        "Declines": ("white_red", dec_lo, dec_lo, dec_hi),
+        "A/D Ratio": ("diverging", 0.35, 1.00, 2.00),
+        "New 52WH": ("white_green", 5.0, 5.0, _q_hi("New 52WH", 50.0)),
+        "New 52WL": ("white_red", 5.0, 5.0, _q_hi("New 52WL", 60.0)),
+        "Vol Breadth %": ("diverging", 25.0, 50.0, 75.0),
+        "> 200S %": ("diverging", 20.0, 50.0, 75.0),
+        "> 50S %": ("diverging", 20.0, 50.0, 75.0),
+        "> 20E %": ("diverging", 20.0, 50.0, 75.0),
+        "> 10E %": ("diverging", 20.0, 50.0, 75.0),
+        "Near 52WH %": ("diverging", 15.0, 35.0, 65.0),
+        "Up 25% (3M)": ("white_green", 20.0, 20.0, _q_hi("Up 25% (3M)", 180.0)),
+        "Down 25% (3M)": ("white_red", 20.0, 20.0, _q_hi("Down 25% (3M)", 180.0)),
+        "Nifty 500 Close": ("white_green", n500_lo, n500_lo, n500_hi),
+        "Nifty 500 Chg %": ("diverging", -1.50, 0.00, 1.50),
+    }
+
+    # Explicit display format map (2 decimals for floats, 0 for integers — eliminates .000000)
+    fmt_map = {}
+    for c in disp_cols:
+        if c == "Net 4%":
+            fmt_map[c] = "{:+.0f}"
+        elif c in int_cols:
+            fmt_map[c] = "{:.0f}"
+        elif c == "Nifty 500 Chg %":
+            fmt_map[c] = "{:+.2f}"
+        elif c in float_cols:
+            fmt_map[c] = "{:.2f}"
+
+    styled = df_show.style.format(fmt_map, na_rep="-")
+    for col_n, (mode, lo, mid, hi) in scale_specs.items():
+        if col_n in disp_cols:
+            styled = styled.map(
+                lambda x, m=mode, a=lo, b=mid, c_hi=hi: _excel_scale_css(x, m, a, b, c_hi),
+                subset=[col_n],
+            )
+
+    col_cfg = {c: st.column_config.Column(c, alignment="left") for c in disp_cols}
+    if "Regime" in col_cfg:
+        col_cfg["Regime"] = st.column_config.Column("Regime", alignment="left", width=230)
 
     st.dataframe(
         styled,
         use_container_width=True,
         hide_index=True,
-        height=420,
+        height=440,
         column_config=col_cfg,
     )
 
     dl1, dl2 = st.columns([1.4, 3.6])
     with dl1:
-        csv_bytes = df_tbl[disp_cols].to_csv(index=False).encode("utf-8")
+        csv_bytes = df_show.to_csv(index=False).encode("utf-8")
         st.download_button(
             "📥 Download Market Monitor (.CSV)",
             data=csv_bytes,
@@ -1311,7 +1403,7 @@ def render_breadth_tab():
     st.markdown(
         f"""
         <div style="background:{pb['bg']}; border:1px solid {pb['color']}88; border-left:5px solid {pb['color']};
-                    border-radius:8px; padding:13px 16px; margin:8px 0 14px 0;
+                    border-radius:8px; padding:13px 16px; margin:8px 0 6px 0;
                     color:var(--text-color, #1E293B); line-height:1.6;">
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
                 <span style="font-size:16px; font-weight:800; color:var(--text-color, #0F172A);">
@@ -1331,6 +1423,21 @@ def render_breadth_tab():
         """,
         unsafe_allow_html=True,
     )
+
+    with st.expander("ℹ️ Active Regime Classification Criteria (Top-to-Bottom Priority)", expanded=False):
+        n500_lbl = "Above 50 SMA" if n500_above_50 is True else ("Below 50 SMA" if n500_above_50 is False else "N/A")
+        st.markdown(
+            f"""
+            **Live Inputs ({univ_mode.split(' ', 1)[-1]}):** `> 20 EMA`: **{live_snap['> 20E %']:.1f}%** ·
+            `> 50 SMA`: **{live_snap['> 50S %']:.1f}%** · `5D Ratio`: **{live_r5:.2f}** · `Nifty 500`: **{n500_lbl}**
+
+            1. **🔴 Confirmed Downtrend (Bear):** `> 50 SMA % < 25%` **AND** `> 20 EMA % < 25%`
+            2. **🟢 Confirmed Uptrend (Calm Stage 2):** `> 50 SMA % ≥ 58%` **AND** `> 20 EMA % ≥ 50%` **AND** `Nifty 500 > 50 SMA`
+            3. **🚀 Early Turnaround (Stage 1→2 Thrust):** `> 20 EMA % ≥ 55%` **AND** `> 50 SMA % < 58%` **AND** `5D Ratio ≥ 1.4`
+            4. **🟠 High-Volatility Transition:** `> 20 EMA % < 30%` **AND** `> 50 SMA % ≥ 25%`
+            5. **🟡 Choppy / Rotational Grind:** All other intermediate breadth readings
+            """
+        )
 
     # 5. Live Broad-Universe Breadth KPI Grid
     r1a, r1b, r1c, r1d, r1e, r1f = st.columns(6)
@@ -1368,8 +1475,8 @@ def render_breadth_tab():
     with s2:
         with st.expander("⚡ Backfill Historical Breadth from NSE Universe (Populates Charts & Table)", expanded=(len(hist_dict) < 5)):
             st.caption(
-                "Computes exact historical daily breadth directly from Yahoo Finance 2Y daily OHLCV for your active NSE universe "
-                "and stores every trading day in Firestore. Run once to build 60–90 days of history, or anytime to fill missed days."
+                f"Computes exact historical daily breadth from Yahoo Finance 2Y daily OHLCV for your currently selected "
+                f"universe (**{univ_mode.split(' ', 1)[-1]}**: {len(df_u):,} stocks) and stores every trading day in Firestore."
             )
             bf1, bf2, bf3, bf4 = st.columns([1.0, 1.3, 1.0, 1.2])
             with bf1:
