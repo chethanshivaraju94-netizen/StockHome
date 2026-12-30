@@ -73,11 +73,11 @@ def _extract_page_symbols(df_slice, symbol_col="TV_Symbol", fallback_symbol_col=
 
 def snap_pattern_overlay_to_bars(pattern_overlay, df_index, times, valid_mask_list, is_weekly=False):
     """
-    Snaps daily-computed pattern trendlines/channels and action trigger markers to the
-    exact trading timestamps present in `times` using unit-independent calendar ordinals
-    (immune to pandas datetime64[s] vs datetime64[ns] differences).
-    Interpolates points across every bar of each line for crisp rendering on log scales and zooms.
-    Returns (snapped_lines, snapped_markers).
+    Snaps daily-computed pattern trendlines/channels, bounded Tradebook Entry/SL/Exit segments,
+    and action/trade candle markers to the exact trading timestamps present in `times` using
+    unit-independent calendar ordinals (immune to pandas datetime64[s] vs datetime64[ns]).
+    Supports `time="LAST"` for open-trade lines and preserves distinct belowBar/aboveBar markers
+    on the same candle. Returns (snapped_lines, snapped_markers).
     """
     if not isinstance(pattern_overlay, dict) or not times or df_index is None or len(df_index) == 0:
         return [], []
@@ -95,8 +95,14 @@ def snap_pattern_overlay_to_bars(pattern_overlay, df_index, times, valid_mask_li
     if n_bars == 0:
         return [], []
 
-    first_ord = int(bar_ords[0])
-    last_ord = int(bar_ords[-1])
+    valid_indices = [i for i, ok in enumerate(valid_mask_list) if ok]
+    if not valid_indices:
+        return [], []
+
+    first_valid_idx = valid_indices[0]
+    last_valid_idx = valid_indices[-1]
+    first_ord = int(bar_ords[first_valid_idx])
+    last_ord = int(bar_ords[last_valid_idx])
 
     def _closest_valid_idx(target_ord):
         pos = int(np.searchsorted(bar_ords, target_ord))
@@ -116,9 +122,11 @@ def snap_pattern_overlay_to_bars(pattern_overlay, df_index, times, valid_mask_li
         if len(pts) < 2:
             continue
         try:
-            t0_ord = pd.Timestamp(pts[0]["time"]).date().toordinal()
+            raw_t0 = str(pts[0]["time"]).strip()
+            raw_t1 = str(pts[-1]["time"]).strip()
+            t0_ord = last_ord if raw_t0.upper() == "LAST" else pd.Timestamp(raw_t0).date().toordinal()
+            t1_ord = last_ord if raw_t1.upper() == "LAST" else pd.Timestamp(raw_t1).date().toordinal()
             v0 = float(pts[0]["value"])
-            t1_ord = pd.Timestamp(pts[-1]["time"]).date().toordinal()
             v1 = float(pts[-1]["value"])
         except Exception:
             continue
@@ -133,20 +141,22 @@ def snap_pattern_overlay_to_bars(pattern_overlay, df_index, times, valid_mask_li
         if t1_ord < first_ord or t0_ord > last_ord:
             continue
 
-        # Linearly interpolate left edge if pattern started before visible buffer
+        # Linearly interpolate left edge if line started before visible buffer
         if t0_ord < first_ord and t1_ord > t0_ord:
             frac = (first_ord - t0_ord) / float(t1_ord - t0_ord)
             v0 = v0 + frac * (v1 - v0)
             t0_ord = first_ord
 
         idx0, _ = _closest_valid_idx(t0_ord)
-        idx1, _ = _closest_valid_idx(t1_ord)
+        idx1 = last_valid_idx if raw_t1.upper() == "LAST" else _closest_valid_idx(t1_ord)[0]
         if idx0 is None or idx1 is None:
             continue
 
-        # On weekly charts, a tight flag can collapse onto 1 bar: widen by 1 bar left so line draws
+        # Same-day trade or tight flag on weekly chart collapsing to 1 bar: widen by 1 bar so line renders
         if idx0 == idx1:
-            if idx0 > 0 and valid_mask_list[idx0 - 1]:
+            if idx1 + 1 < n_bars and valid_mask_list[idx1 + 1]:
+                idx1 += 1
+            elif idx0 > 0 and valid_mask_list[idx0 - 1]:
                 idx0 -= 1
             else:
                 continue
@@ -175,34 +185,40 @@ def snap_pattern_overlay_to_bars(pattern_overlay, df_index, times, valid_mask_li
             "title": str(ln.get("title", "")),
         })
 
-    # Snap & merge trigger markers on the same bar
-    max_days = 7 if is_weekly else 3
-    markers_by_time = {}
+    # Snap & merge markers per (bar, position) so same-day Entry (belowBar) and Exit (aboveBar) both render
+    max_days = 7 if is_weekly else 4
+    markers_by_key = {}
     for mk in (pattern_overlay.get("markers") or []):
         try:
-            mk_ord = pd.Timestamp(mk["time"]).date().toordinal()
+            raw_mt = str(mk["time"]).strip()
+            mk_ord = last_ord if raw_mt.upper() == "LAST" else pd.Timestamp(raw_mt).date().toordinal()
         except Exception:
             continue
         best_i, best_diff = _closest_valid_idx(mk_ord)
         if best_i is None or best_diff is None or best_diff > max_days:
             continue
         t_hit = times[best_i]
+        pos_key = str(mk.get("position", "belowBar"))
         txt = str(mk.get("text", "")).strip()
-        if t_hit in markers_by_time:
-            prev_txt = markers_by_time[t_hit]["text"]
-            if txt and txt not in prev_txt.split("·"):
-                markers_by_time[t_hit]["text"] = f"{prev_txt}·{txt}" if prev_txt else txt
+        m_key = (t_hit, pos_key)
+        if m_key in markers_by_key:
+            prev_txt = markers_by_key[m_key]["text"]
+            if txt and txt not in prev_txt.split(" · "):
+                markers_by_key[m_key]["text"] = f"{prev_txt} · {txt}" if prev_txt else txt
         else:
-            markers_by_time[t_hit] = {
+            markers_by_key[m_key] = {
                 "time": t_hit,
-                "position": mk.get("position", "belowBar"),
+                "position": pos_key,
                 "color": mk.get("color", "#F59E0B"),
                 "shape": mk.get("shape", "arrowUp"),
                 "text": txt,
                 "size": int(mk.get("size", 1)),
             }
 
-    snapped_markers = sorted(markers_by_time.values(), key=lambda x: x["time"])
+    snapped_markers = sorted(
+        markers_by_key.values(),
+        key=lambda x: (x["time"], 0 if x["position"] == "belowBar" else 1),
+    )
     return snapped_lines, snapped_markers
 
 
@@ -302,7 +318,7 @@ def render_mini_lightweight_chart(
     """
     Renders a lightweight interactive TradingView Lightweight Charts v5.2.0 card optimized
     for multi-chart grids using vectorized serialization, trimmed JSON payloads, and
-    native Pattern Engine trendline/marker overlays.
+    native Pattern Engine / Tradebook bounded line & candle marker overlays.
     """
     if df_full is None or df_full.empty:
         st.caption(f"⚠️ Chart data unavailable for {symbol}.")
@@ -715,7 +731,7 @@ def render_mini_lightweight_chart(
               mainSeries.setData(P.candles);
             }}
 
-            // Pattern Engine Action Trigger Markers on Pane 0
+            // Pattern Engine & Tradebook Candle Markers on Pane 0
             if (P.patternMarkers && P.patternMarkers.length > 0) {{
               try {{
                 if (typeof LightweightCharts.createSeriesMarkers === "function") {{
@@ -726,7 +742,7 @@ def render_mini_lightweight_chart(
               }} catch (e) {{}}
             }}
 
-            // Optional Tradebook Price Lines (Buy / SL / Sold)
+            // Optional Full-Width Price Lines
             if (P.priceLines && P.priceLines.length > 0) {{
               for (const pl of P.priceLines) {{
                 try {{
@@ -755,7 +771,7 @@ def render_mini_lightweight_chart(
               s.setData(m.data);
             }}
 
-            // Pattern Engine Trendlines & Base Channels on Pane 0
+            // Bounded Pattern Trendlines & Tradebook Entry/SL/Exit Segments on Pane 0
             if (P.patternLines && P.patternLines.length > 0) {{
               for (const pl of P.patternLines) {{
                 if (!pl.data || pl.data.length < 2) continue;
@@ -935,7 +951,7 @@ def render_chart_grid_body(
     Core Chart View grid renderer (undecorated so parent tabs can embed it inside a unified
     Table/Chart View @st.fragment without nested-fragment errors).
     Uses shared per-symbol RAM caching + concurrent page/benchmark fetch + Page N+1 prefetch,
-    and automatically draws Pattern Engine overlays whenever present on rows.
+    and automatically draws Pattern Engine or Tradebook bounded overlays whenever present on rows.
     """
     if df_source is None or df_source.empty:
         st.info("No stocks available to display in Chart View.")
@@ -1183,6 +1199,7 @@ def render_chart_grid_body(
             pat_ov = row.get("_pattern_overlay")
             if not isinstance(pat_ov, dict):
                 pat_ov = None
+            hide_banner = bool(pat_ov.get("hide_card_banner", False)) if pat_ov else False
             pat_label = str(row.get("Detected_Pattern", "") or "").strip()
             if pat_ov is None and pat_label:
                 store_ov = st.session_state.get("pattern_overlays")
@@ -1190,7 +1207,7 @@ def render_chart_grid_body(
                     cand_ov = store_ov.get(off_sym) or store_ov.get(norm_s)
                     if isinstance(cand_ov, dict):
                         pat_ov = cand_ov
-            if not pat_label and pat_ov:
+            if not pat_label and pat_ov and not hide_banner:
                 pat_label = str(pat_ov.get("label", "") or "").strip()
 
             with cols[col_i]:
@@ -1215,7 +1232,7 @@ def render_chart_grid_body(
                         unsafe_allow_html=True,
                     )
 
-                    if pat_label:
+                    if pat_label and not hide_banner:
                         st.markdown(
                             f"<div style='font-size:11px; font-weight:600; color:#fbbf24; "
                             f"background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.35); "
