@@ -436,6 +436,26 @@ def _fetch_benchmark_ohlcv_cached(ticker, range_str="2y", interval="1d"):
     return _fetch_yahoo_chart_raw(ticker, range_str=range_str, interval=interval, timeout=10)
 
 
+def _fetch_nifty500_fresh_ohlcv(n_bars=120):
+    """Fetches fresh Nifty 500 daily OHLCV from TradingView Direct first (zero 1-day Yahoo lag), falling back to Yahoo ^CRSLDX."""
+    cache_key = ("nifty500_fresh", int(n_bars))
+    cached = _BENCH_MEM_CACHE.get(cache_key)
+    if cached and (time.monotonic() - cached[0] < _BENCH_CACHE_TTL):
+        return cached[1]
+
+    df_tv = _fetch_tradingview_ohlcv("NSE:CNX500", yf_interval="1d", n_bars=n_bars, timeout=8.0)
+    if not df_tv.empty:
+        _BENCH_MEM_CACHE[cache_key] = (time.monotonic(), df_tv)
+        return df_tv
+
+    df_yh = _fetch_benchmark_ohlcv_cached("^CRSLDX", range_str="6mo", interval="1d")
+    if not df_yh.empty:
+        _BENCH_MEM_CACHE[cache_key] = (time.monotonic(), df_yh)
+        return df_yh
+
+    return pd.DataFrame()
+
+
 def _fetch_midsmall400_ohlcv(yf_interval="1d"):
     """
     Loads full multi-year OHLCV for Nifty MidSmallcap 400 (never caches empty results):
@@ -1371,8 +1391,8 @@ def render_breadth_tab():
     if univ_note:
         st.caption(univ_note)
 
-    # Fetch latest Nifty 500 level, 50 SMA position & exact last NSE trading date
-    df_n500 = _fetch_benchmark_ohlcv_cached("^CRSLDX", range_str="6mo", interval="1d")
+    # Fetch latest Nifty 500 level, 50 SMA position & exact last NSE trading date directly from TradingView first
+    df_n500 = _fetch_nifty500_fresh_ohlcv(n_bars=120)
     n500_last = float(df_n500["Close"].iloc[-1]) if not df_n500.empty else None
     n500_above_50 = None
     if len(df_n500) >= 50:
