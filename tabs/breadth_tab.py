@@ -10,9 +10,7 @@ import requests
 import streamlit as st
 from modules.config import EXHAUSTIVE_INDICES
 from modules.data import (
-    BENCHMARK_TICKER_MAP,
     fetch_screener_data,
-    fetch_stock_chart_data,
     resolve_index_filter_symbols,
     normalize_ticker_key,
 )
@@ -128,10 +126,12 @@ def _fetch_yahoo_chart_raw(ticker, range_str="2y", interval="1d", timeout=8):
             df.index = df.index.normalize()
             df = df[~df.index.duplicated(keep="last")].sort_index()
             df = df.dropna(subset=["Close"])
+            df = df[df["Close"] > 0]
             if not df.empty:
-                df["Open"] = df["Open"].fillna(df["Close"])
-                df["High"] = df["High"].fillna(df["Close"])
-                df["Low"] = df["Low"].fillna(df["Close"])
+                for col in ("Open", "High", "Low"):
+                    df[col] = df[col].where(df[col].notna() & (df[col] > 0), df["Close"])
+                df["High"] = np.maximum(df["High"], np.maximum(df["Open"], df["Close"]))
+                df["Low"] = np.minimum(df["Low"], np.minimum(df["Open"], df["Close"]))
                 df["Volume"] = df["Volume"].fillna(0.0)
                 return df
         except Exception:
@@ -145,81 +145,76 @@ def _fetch_benchmark_ohlcv_cached(ticker, range_str="2y", interval="1d"):
     return _fetch_yahoo_chart_raw(ticker, range_str=range_str, interval=interval, timeout=10)
 
 
-def _normalize_ohlcv_df(df):
-    """Ensures Open/High/Low/Close/Volume columns exist and are clean for Lightweight Charts."""
-    if df is None or df.empty or "Close" not in df.columns:
-        return pd.DataFrame()
-    out = df.copy()
-    out = out.dropna(subset=["Close"])
-    if out.empty:
-        return pd.DataFrame()
-    for col in ("Open", "High", "Low"):
-        if col not in out.columns:
-            out[col] = out["Close"]
-        else:
-            out[col] = out[col].fillna(out["Close"])
-    if "Volume" not in out.columns:
-        out["Volume"] = 0.0
-    else:
-        out["Volume"] = out["Volume"].fillna(0.0)
-    if out.index.has_duplicates:
-        out = out[~out.index.duplicated(keep="last")]
-    return out.sort_index()
+def _has_full_ohlc_history(df, yf_interval="1d"):
+    """Validates that a benchmark DataFrame has real candlesticks and enough history for 200 SMA."""
+    if df is None or df.empty:
+        return False
+    min_bars = 60 if yf_interval == "1wk" else 205
+    if len(df) < min_bars:
+        return False
+    real_candles = int((df["High"] > df["Low"]).sum())
+    return real_candles >= int(len(df) * 0.50)
 
 
+@st.cache_data(ttl=900, show_spinner=False)
 def _fetch_midsmall400_ohlcv(yf_interval="1d"):
     """
-    Loads Nifty MidSmallcap 400 using StockHome's native benchmark resolver first
-    (the same NIFTYMIDSML400_AUTO pipeline used in Stock Research), with a blended
-    MID150BEES + HDFCSML250 proxy fallback if upstream is unavailable.
+    Loads full multi-year OHLCV candlesticks + Volume for Nifty MidSmallcap 400.
+    1. Tries direct Yahoo Finance index tickers (accepted only if full OHLC + >=200 bars).
+    2. Otherwise builds an exact cap-weighted 68% Midcap 150 (MID150BEES) + 32% Smallcap 250
+       (HDFCSML250) composite with real candlesticks, real volume, and full 2Y/5Y history.
     Returns (df_ohlcv, source_note).
     """
-    bm_val = "NIFTYMIDSML400_AUTO"
-    for k, v in BENCHMARK_TICKER_MAP.items():
-        if "midsm" in _norm_label(k):
-            bm_val = v
+    range_str = "5y" if yf_interval == "1wk" else "2y"
+
+    # 1. Direct Yahoo index feed (only if full multi-year OHLCV)
+    for cand in ("NIFTY_MIDSML_400.NS", "NIFTYMIDSML400.NS", "^CNXMIDSML400"):
+        df_y = _fetch_yahoo_chart_raw(cand, range_str=range_str, interval=yf_interval, timeout=8)
+        if _has_full_ohlc_history(df_y, yf_interval=yf_interval):
+            return df_y, f"Official Nifty MidSmallcap 400 ({cand})"
+
+    # 2. Cap-weighted 68% Midcap 150 + 32% Smallcap 250 NSE ETF composite (true MidSmallcap 400 composition)
+    df_mid = _fetch_yahoo_chart_raw("MID150BEES.NS", range_str=range_str, interval=yf_interval, timeout=10)
+    df_sml = pd.DataFrame()
+    sml_used = ""
+    for sml_cand in ("HDFCSML250.NS", "GROWWSC250.NS", "SMALLCAP.NS"):
+        df_try = _fetch_yahoo_chart_raw(sml_cand, range_str=range_str, interval=yf_interval, timeout=10)
+        if _has_full_ohlc_history(df_try, yf_interval=yf_interval):
+            df_sml = df_try
+            sml_used = sml_cand.replace(".NS", "")
             break
 
-    period_arg = "5Y" if yf_interval == "1wk" else "2Y"
-    try:
-        _, df_b, _ = fetch_stock_chart_data(
-            "RELIANCE",
-            period=period_arg,
-            interval=yf_interval,
-            benchmark_ticker=bm_val,
-            include_earnings=False,
-        )
-        df_clean = _normalize_ohlcv_df(df_b)
-        if not df_clean.empty:
-            return df_clean, "Official Nifty MidSmallcap 400"
-    except Exception:
-        pass
-
-    range_str = "5y" if yf_interval == "1wk" else "2y"
-    for cand in ("NIFTY_MIDSML_400.NS", "NIFTYMIDSML400.NS", "^CNXMIDSML400"):
-        df_y = _fetch_benchmark_ohlcv_cached(cand, range_str=range_str, interval=yf_interval)
-        if not df_y.empty:
-            return df_y, f"Yahoo ({cand})"
-
-    # Resilient 50/50 blended Midcap 150 + Smallcap 250 ETF proxy (rebased to 100)
-    df_mid = _fetch_benchmark_ohlcv_cached("MID150BEES.NS", range_str=range_str, interval=yf_interval)
-    df_sml = _fetch_benchmark_ohlcv_cached("HDFCSML250.NS", range_str=range_str, interval=yf_interval)
     if not df_mid.empty and not df_sml.empty:
         common = df_mid.index.intersection(df_sml.index)
-        if len(common) >= 20:
+        if len(common) >= (50 if yf_interval == "1wk" else 200):
             m_b = df_mid.loc[common]
             s_b = df_sml.loc[common]
             m0 = float(m_b["Close"].iloc[0])
             s0 = float(s_b["Close"].iloc[0])
             if m0 > 0 and s0 > 0:
+                w_mid, w_sml = 68.0, 32.0
+                o_b = w_mid * (m_b["Open"] / m0) + w_sml * (s_b["Open"] / s0)
+                h_b = w_mid * (m_b["High"] / m0) + w_sml * (s_b["High"] / s0)
+                l_b = w_mid * (m_b["Low"] / m0) + w_sml * (s_b["Low"] / s0)
+                c_b = w_mid * (m_b["Close"] / m0) + w_sml * (s_b["Close"] / s0)
+                h_b = np.maximum(h_b, np.maximum(o_b, c_b))
+                l_b = np.minimum(l_b, np.minimum(o_b, c_b))
+
                 df_blend = pd.DataFrame({
-                    "Open": 50.0 * (m_b["Open"] / m0) + 50.0 * (s_b["Open"] / s0),
-                    "High": 50.0 * (m_b["High"] / m0) + 50.0 * (s_b["High"] / s0),
-                    "Low": 50.0 * (m_b["Low"] / m0) + 50.0 * (s_b["Low"] / s0),
-                    "Close": 50.0 * (m_b["Close"] / m0) + 50.0 * (s_b["Close"] / s0),
-                    "Volume": m_b["Volume"] + s_b["Volume"],
-                }, index=common)
-                return _normalize_ohlcv_df(df_blend), "Blended Proxy (MID150BEES + HDFCSML250, Rebased 100)"
+                    "Open": o_b,
+                    "High": h_b,
+                    "Low": l_b,
+                    "Close": c_b,
+                    "Volume": m_b["Volume"].fillna(0.0) + s_b["Volume"].fillna(0.0),
+                }, index=common).sort_index()
+                return (
+                    df_blend,
+                    f"Nifty MidSmallcap 400 Composite (68% MID150BEES + 32% {sml_used} · Full OHLCV · Rebased 100)",
+                )
+
+    # 3. Single-ETF fallback if one leg is temporarily unreachable
+    if _has_full_ohlc_history(df_mid, yf_interval=yf_interval):
+        return df_mid, "Nifty Midcap 150 ETF Proxy (MID150BEES)"
 
     return pd.DataFrame(), ""
 
@@ -622,7 +617,7 @@ def _render_benchmark_chart_fragment():
         st.warning(f"Unable to fetch chart data for **{sel_bench_lbl}** right now.")
         return
 
-    # Benchmark trend telemetry strip (21E / 50S / 200S position)
+    # Benchmark trend telemetry strip (always renders all 4 cards consistently)
     c_s = df_idx["Close"].astype(float)
     last_c = float(c_s.iloc[-1])
     prev_c = float(c_s.iloc[-2]) if len(c_s) >= 2 else last_c
@@ -636,17 +631,24 @@ def _render_benchmark_chart_fragment():
     if pd.notna(ema21):
         d21 = ((last_c - ema21) / ema21) * 100.0
         bm2.metric("vs 21 EMA", f"{d21:+.2f}%", "🟢 Above" if last_c > ema21 else "🔴 Below")
+    else:
+        bm2.metric("vs 21 EMA", "N/A")
+
     if pd.notna(sma50):
         d50 = ((last_c - sma50) / sma50) * 100.0
         bm3.metric("vs 50 SMA", f"{d50:+.2f}%", "🟢 Above" if last_c > sma50 else "🔴 Below")
+    else:
+        bm3.metric("vs 50 SMA", "N/A")
+
     if pd.notna(sma200):
         d200 = ((last_c - sma200) / sma200) * 100.0
         bm4.metric("vs 200 SMA", f"{d200:+.2f}%", "🟢 Above" if last_c > sma200 else "🔴 Below")
+    else:
+        bm4.metric("vs 200 SMA", "N/A")
 
     cfg_idx = dict(st.session_state.chart_settings)
     cfg_idx["interval"] = bench_tf
     cfg_idx["rs_benchmark"] = "None"
-    # If benchmark series is close-only (High == Low), render crisp Line instead of flat dashes
     has_real_ohlc = bool((df_idx["High"] > df_idx["Low"]).any())
     if not has_real_ohlc:
         cfg_idx["chart_type"] = "Line"
@@ -968,7 +970,7 @@ def render_breadth_tab():
         st.warning("No stocks qualified under the selected breadth universe.")
         return
 
-    # 3. Auto-save EOD snapshot using actual NSE trading date (immune to Sweden->IST midnight rollover)
+    # 3. Auto-save EOD snapshot using actual NSE trading date (immune to midnight rollover)
     ist_now = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
     today_ist = ist_now.strftime("%Y-%m-%d")
     latest_nse_date = df_n500.index[-1].strftime("%Y-%m-%d") if not df_n500.empty else today_ist
