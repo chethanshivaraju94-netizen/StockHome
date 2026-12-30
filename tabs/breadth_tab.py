@@ -1443,7 +1443,7 @@ def render_breadth_tab():
 
     alert_html = (
         f"<div style='margin-top:8px; padding-top:7px; border-top:1px solid {pb['color']}44; "
-        f"font-size:12.5px; color:var(--text-color, #1E293B); font-weight:500;'>"
+        f"font-size:12.5px; color:inherit; font-weight:500;'>"
         + " &nbsp;|&nbsp; ".join(alerts)
         + "</div>"
         if alerts
@@ -1454,9 +1454,9 @@ def render_breadth_tab():
         f"""
         <div style="background:{pb['bg']}; border:1px solid {pb['color']}88; border-left:5px solid {pb['color']};
                     border-radius:8px; padding:13px 16px; margin:8px 0 6px 0;
-                    color:var(--text-color, #1E293B); line-height:1.6;">
+                    color:inherit; line-height:1.6;">
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-                <span style="font-size:16px; font-weight:800; color:var(--text-color, #0F172A);">
+                <span style="font-size:16px; font-weight:800; color:inherit;">
                     Active Regime: {_html.escape(active_regime)}
                 </span>
                 <span style="font-size:12.5px; font-weight:700; background:{pb['color']};
@@ -1464,7 +1464,7 @@ def render_breadth_tab():
                     Target Exposure: {_html.escape(pb['exposure'])}
                 </span>
             </div>
-            <div style="margin-top:7px; font-size:13.5px; color:var(--text-color, #1E293B);">
+            <div style="margin-top:7px; font-size:13.5px; color:inherit;">
                 <b>🎯 Focus Setups:</b> {_html.escape(pb['focus'])}<br>
                 <b>🚫 Avoid:</b> {_html.escape(pb['avoid'])}
             </div>
