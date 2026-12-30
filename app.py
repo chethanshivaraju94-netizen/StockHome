@@ -30,7 +30,7 @@ nse_hierarchy = get_classification_hierarchy()
 
 st.title("🏡 StockHome")
 st.markdown(
-    "Professional **Screener**, **Sector & Industry Analysis**, "
+    "Professional **Screener**, **Sector & Industry Analysis**, **Market Breadth**, "
     "**Stock Research & Peers**, **Watchlists**, and **Tradebook**."
 )
 
@@ -468,11 +468,12 @@ st.sidebar.slider("Max Results to Fetch:", min_value=1000, max_value=5000, value
 _TAB_LABELS = [
     "🔎 Screener",
     "🔥 Sector & Industry Analysis",
+    "🌐 Market Breadth",
     "🔍 Stock Research & Peers",
     "⭐ Watchlists",
     "📓 Tradebook",
 ]
-_RESEARCH_TAB_LABEL = _TAB_LABELS[2]
+_RESEARCH_TAB_LABEL = _TAB_LABELS[3]
 
 _tabs_params = inspect.signature(st.tabs).parameters
 _supports_lazy_tabs = "on_change" in _tabs_params and "key" in _tabs_params
@@ -482,13 +483,13 @@ if _supports_lazy_tabs:
     if _pending_tab_switch:
         st.session_state["main_nav_tab"] = _RESEARCH_TAB_LABEL
         st.session_state["_research_scroll_top"] = True
-    tab_screener, tab_industry, tab_search, tab_watchlists, tab_tradebook = st.tabs(
+    tab_screener, tab_industry, tab_breadth, tab_search, tab_watchlists, tab_tradebook = st.tabs(
         _TAB_LABELS,
         on_change="rerun",
         key="main_nav_tab",
     )
 else:
-    tab_screener, tab_industry, tab_search, tab_watchlists, tab_tradebook = st.tabs(_TAB_LABELS)
+    tab_screener, tab_industry, tab_breadth, tab_search, tab_watchlists, tab_tradebook = st.tabs(_TAB_LABELS)
 
 
 def _is_tab_active(tab_container):
@@ -505,6 +506,11 @@ if _is_tab_active(tab_industry):
     with tab_industry:
         from tabs.industry_analytics_tab import render_industry_analytics_tab
         render_industry_analytics_tab()
+
+if _is_tab_active(tab_breadth):
+    with tab_breadth:
+        from tabs.breadth_tab import render_breadth_tab
+        render_breadth_tab()
 
 if _is_tab_active(tab_search):
     with tab_search:
