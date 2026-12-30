@@ -1,7 +1,16 @@
+import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 import html as _html
+import json
+import os
+import random
 import re
+import socket
+import ssl
+import string
+import struct
+import time
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -10,7 +19,9 @@ import requests
 import streamlit as st
 from modules.config import EXHAUSTIVE_INDICES
 from modules.data import (
+    BENCHMARK_TICKER_MAP,
     fetch_screener_data,
+    fetch_stock_chart_data,
     resolve_index_filter_symbols,
     normalize_ticker_key,
 )
@@ -73,6 +84,10 @@ _BREADTH_BENCHMARK_OPTIONS = [
     "Nifty 50",
 ]
 
+# In-RAM TTL cache for non-empty TradingView / Benchmark OHLCV results (15 min; never caches failures)
+_BENCH_MEM_CACHE = {}
+_BENCH_CACHE_TTL = 900.0
+
 
 def _norm_label(s):
     return re.sub(r"[^a-z0-9]+", "", str(s or "").lower())
@@ -91,6 +106,242 @@ def _resolve_registered_index_name(target_name):
         if t_norm == "nifty500" and n == "nifty500":
             return idx_name
     return target_name
+
+
+# ============================================================
+# ZERO-DEPENDENCY TRADINGVIEW DIRECT WEBSOCKET OHLCV CLIENT
+# ============================================================
+def _ws_recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _ws_send_frame(sock, payload_bytes, opcode=0x1):
+    n = len(payload_bytes)
+    first_byte = 0x80 | (opcode & 0x0F)
+    if n < 126:
+        header = bytes([first_byte, 0x80 | n])
+    elif n < 65536:
+        header = struct.pack("!BBH", first_byte, 0x80 | 126, n)
+    else:
+        header = struct.pack("!BBQ", first_byte, 0x80 | 127, n)
+    mask = os.urandom(4)
+    masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload_bytes))
+    sock.sendall(header + mask + masked)
+
+
+def _ws_recv_frame(sock):
+    hdr = _ws_recv_exact(sock, 2)
+    if not hdr:
+        return None
+    fin = (hdr[0] & 0x80) != 0
+    opcode = hdr[0] & 0x0F
+    masked = (hdr[1] & 0x80) != 0
+    length = hdr[1] & 0x7F
+    if length == 126:
+        ext = _ws_recv_exact(sock, 2)
+        if not ext:
+            return None
+        length = struct.unpack("!H", ext)[0]
+    elif length == 127:
+        ext = _ws_recv_exact(sock, 8)
+        if not ext:
+            return None
+        length = struct.unpack("!Q", ext)[0]
+    mask = _ws_recv_exact(sock, 4) if masked else None
+    payload = _ws_recv_exact(sock, length) if length > 0 else b""
+    if payload is None:
+        return None
+    if masked and mask:
+        payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    return fin, opcode, payload
+
+
+def _tv_pack(msg_str):
+    return f"~m~{len(msg_str)}~m~{msg_str}"
+
+
+def _tv_send_json(sock, method, params):
+    body = json.dumps({"m": method, "p": params}, separators=(",", ":"))
+    _ws_send_frame(sock, _tv_pack(body).encode("utf-8"), opcode=0x1)
+
+
+def _tv_unpack_packets(raw_text):
+    packets = []
+    i = 0
+    n = len(raw_text)
+    while i < n:
+        if raw_text.startswith("~m~", i):
+            j = raw_text.find("~m~", i + 3)
+            if j == -1:
+                break
+            try:
+                plen = int(raw_text[i + 3 : j])
+            except ValueError:
+                break
+            start = j + 3
+            end = start + plen
+            packets.append(raw_text[start:end])
+            i = end
+        else:
+            nxt = raw_text.find("~m~", i)
+            if nxt == -1:
+                break
+            i = nxt
+    return packets
+
+
+def _fetch_tradingview_ohlcv(tv_symbol="NSE:NIFTYMIDSML400", yf_interval="1d", n_bars=600, timeout=10.0):
+    """
+    Fetches historical OHLCV bars directly from TradingView's public chart WebSocket
+    (zero extra dependencies; handles TLS framing, continuations, pings, and heartbeats).
+    """
+    tv_tf = "1W" if yf_interval == "1wk" else "1D"
+    ssl_ctx = ssl.create_default_context()
+
+    for host in ("data.tradingview.com", "prodata.tradingview.com"):
+        sock = None
+        try:
+            raw_sock = socket.create_connection((host, 443), timeout=timeout)
+            sock = ssl_ctx.wrap_socket(raw_sock, server_hostname=host)
+            sock.settimeout(timeout)
+
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req = (
+                "GET /socket.io/websocket HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n"
+                "Origin: https://www.tradingview.com\r\n"
+                "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36\r\n"
+                "\r\n"
+            )
+            sock.sendall(req.encode("ascii"))
+
+            # Read HTTP upgrade response cleanly without consuming any WebSocket frame bytes
+            resp_buf = bytearray()
+            while not resp_buf.endswith(b"\r\n\r\n"):
+                ch = sock.recv(1)
+                if not ch or len(resp_buf) > 8192:
+                    break
+                resp_buf.extend(ch)
+            if b" 101 " not in resp_buf.split(b"\r\n", 1)[0]:
+                continue
+
+            cs = "cs_" + "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
+            sym_spec = json.dumps(
+                {"symbol": tv_symbol, "adjustment": "splits", "session": "regular"},
+                separators=(",", ":"),
+            )
+
+            _tv_send_json(sock, "set_auth_token", ["unauthorized_user_token"])
+            _tv_send_json(sock, "chart_create_session", [cs, ""])
+            _tv_send_json(sock, "switch_timezone", [cs, "Asia/Kolkata"])
+            _tv_send_json(sock, "resolve_symbol", [cs, "sds_sym_1", "=" + sym_spec])
+            _tv_send_json(sock, "create_series", [cs, "sds_1", "s1", "sds_sym_1", tv_tf, int(n_bars), ""])
+
+            bars_rows = []
+            msg_fragments = bytearray()
+            deadline = time.monotonic() + timeout
+            completed = False
+
+            while time.monotonic() < deadline and not completed:
+                sock.settimeout(max(0.5, deadline - time.monotonic()))
+                frame = _ws_recv_frame(sock)
+                if frame is None:
+                    break
+                fin, opcode, payload = frame
+
+                if opcode == 0x8:  # Close
+                    break
+                if opcode == 0x9:  # Ping -> Pong
+                    _ws_send_frame(sock, payload, opcode=0xA)
+                    continue
+                if opcode == 0xA:  # Pong
+                    continue
+
+                if opcode in (0x1, 0x0):
+                    msg_fragments.extend(payload)
+                    if not fin:
+                        continue
+                    text_msg = msg_fragments.decode("utf-8", errors="ignore")
+                    msg_fragments.clear()
+                else:
+                    continue
+
+                for pkt in _tv_unpack_packets(text_msg):
+                    if pkt.startswith("~h~"):
+                        _ws_send_frame(sock, _tv_pack(pkt).encode("utf-8"), opcode=0x1)
+                        continue
+                    if not pkt.startswith("{"):
+                        continue
+                    try:
+                        obj = json.loads(pkt)
+                    except Exception:
+                        continue
+
+                    m_name = obj.get("m")
+                    if m_name in ("timescale_update", "du"):
+                        params = obj.get("p") or []
+                        if len(params) >= 2 and isinstance(params[1], dict):
+                            sds = params[1].get("sds_1")
+                            if isinstance(sds, dict) and isinstance(sds.get("s"), list):
+                                for item in sds["s"]:
+                                    v = item.get("v") if isinstance(item, dict) else None
+                                    if isinstance(v, list) and len(v) >= 5:
+                                        bars_rows.append(v)
+                    elif m_name == "series_completed":
+                        completed = True
+                        break
+                    elif m_name == "symbol_error":
+                        completed = True
+                        break
+
+            if bars_rows:
+                parsed = []
+                for v in bars_rows:
+                    ts_v = v[0]
+                    o_v, h_v, l_v, c_v = v[1], v[2], v[3], v[4]
+                    vol_v = v[5] if len(v) >= 6 and v[5] is not None else 0.0
+                    if ts_v is None or c_v is None:
+                        continue
+                    parsed.append((float(ts_v), float(o_v), float(h_v), float(l_v), float(c_v), float(vol_v)))
+
+                if parsed:
+                    df = pd.DataFrame(parsed, columns=["ts", "Open", "High", "Low", "Close", "Volume"])
+                    dt_idx = (
+                        pd.to_datetime(df["ts"], unit="s", utc=True)
+                        .dt.tz_convert("Asia/Kolkata")
+                        .dt.tz_localize(None)
+                        .dt.normalize()
+                    )
+                    df = df.drop(columns=["ts"])
+                    df.index = dt_idx
+                    df = df[~df.index.duplicated(keep="last")].sort_index()
+                    df = df.dropna(subset=["Close"])
+                    df = df[df["Close"] > 0]
+                    if not df.empty:
+                        df["High"] = np.maximum(df["High"], np.maximum(df["Open"], df["Close"]))
+                        df["Low"] = np.minimum(df["Low"], np.minimum(df["Open"], df["Close"]))
+                        df["Volume"] = df["Volume"].fillna(0.0)
+                        return df
+        except Exception:
+            continue
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+    return pd.DataFrame()
 
 
 def _fetch_yahoo_chart_raw(ticker, range_str="2y", interval="1d", timeout=8):
@@ -145,76 +396,88 @@ def _fetch_benchmark_ohlcv_cached(ticker, range_str="2y", interval="1d"):
     return _fetch_yahoo_chart_raw(ticker, range_str=range_str, interval=interval, timeout=10)
 
 
-def _has_full_ohlc_history(df, yf_interval="1d"):
-    """Validates that a benchmark DataFrame has real candlesticks and enough history for 200 SMA."""
-    if df is None or df.empty:
-        return False
-    min_bars = 60 if yf_interval == "1wk" else 205
-    if len(df) < min_bars:
-        return False
-    real_candles = int((df["High"] > df["Low"]).sum())
-    return real_candles >= int(len(df) * 0.50)
-
-
-@st.cache_data(ttl=900, show_spinner=False)
 def _fetch_midsmall400_ohlcv(yf_interval="1d"):
     """
-    Loads full multi-year OHLCV candlesticks + Volume for Nifty MidSmallcap 400.
-    1. Tries direct Yahoo Finance index tickers (accepted only if full OHLC + >=200 bars).
-    2. Otherwise builds an exact cap-weighted 68% Midcap 150 (MID150BEES) + 32% Smallcap 250
-       (HDFCSML250) composite with real candlesticks, real volume, and full 2Y/5Y history.
+    Loads full multi-year OHLCV for Nifty MidSmallcap 400 (never caches empty results):
+    1. Primary: Direct TradingView WebSocket (`NSE:NIFTYMIDSML400`) — exact official OHLC candles.
+    2. Fallback 1: Cap-weighted 68% MID150BEES + 32% HDFCSML250 Yahoo composite.
+    3. Fallback 2: StockHome native `NIFTYMIDSML400_AUTO` benchmark loader.
     Returns (df_ohlcv, source_note).
     """
+    cache_key = ("midsmall400", yf_interval)
+    cached = _BENCH_MEM_CACHE.get(cache_key)
+    if cached and (time.monotonic() - cached[0] < _BENCH_CACHE_TTL):
+        return cached[1], cached[2]
+
+    n_bars = 260 if yf_interval == "1wk" else 620
+
+    # Tier 1: Direct TradingView WebSocket (exact NSE:NIFTYMIDSML400 candlesticks)
+    for tv_sym in ("NSE:NIFTYMIDSML400", "NSE:CNXMIDSMALL400"):
+        df_tv = _fetch_tradingview_ohlcv(tv_symbol=tv_sym, yf_interval=yf_interval, n_bars=n_bars, timeout=10.0)
+        if not df_tv.empty and len(df_tv) >= 30:
+            note = f"TradingView Direct ({tv_sym} · {len(df_tv)} bars)"
+            _BENCH_MEM_CACHE[cache_key] = (time.monotonic(), df_tv, note)
+            return df_tv, note
+
+    # Tier 2: Yahoo Finance 68% Midcap 150 + 32% Smallcap 250 ETF composite
     range_str = "5y" if yf_interval == "1wk" else "2y"
-
-    # 1. Direct Yahoo index feed (only if full multi-year OHLCV)
-    for cand in ("NIFTY_MIDSML_400.NS", "NIFTYMIDSML400.NS", "^CNXMIDSML400"):
-        df_y = _fetch_yahoo_chart_raw(cand, range_str=range_str, interval=yf_interval, timeout=8)
-        if _has_full_ohlc_history(df_y, yf_interval=yf_interval):
-            return df_y, f"Official Nifty MidSmallcap 400 ({cand})"
-
-    # 2. Cap-weighted 68% Midcap 150 + 32% Smallcap 250 NSE ETF composite (true MidSmallcap 400 composition)
     df_mid = _fetch_yahoo_chart_raw("MID150BEES.NS", range_str=range_str, interval=yf_interval, timeout=10)
     df_sml = pd.DataFrame()
     sml_used = ""
-    for sml_cand in ("HDFCSML250.NS", "GROWWSC250.NS", "SMALLCAP.NS"):
+    for sml_cand in ("HDFCSML250.NS", "SMALLCAP.NS", "GROWWSC250.NS"):
         df_try = _fetch_yahoo_chart_raw(sml_cand, range_str=range_str, interval=yf_interval, timeout=10)
-        if _has_full_ohlc_history(df_try, yf_interval=yf_interval):
+        if not df_try.empty and len(df_try) >= 40:
             df_sml = df_try
             sml_used = sml_cand.replace(".NS", "")
             break
 
     if not df_mid.empty and not df_sml.empty:
         common = df_mid.index.intersection(df_sml.index)
-        if len(common) >= (50 if yf_interval == "1wk" else 200):
+        if len(common) >= 40:
             m_b = df_mid.loc[common]
             s_b = df_sml.loc[common]
             m0 = float(m_b["Close"].iloc[0])
             s0 = float(s_b["Close"].iloc[0])
             if m0 > 0 and s0 > 0:
-                w_mid, w_sml = 68.0, 32.0
-                o_b = w_mid * (m_b["Open"] / m0) + w_sml * (s_b["Open"] / s0)
-                h_b = w_mid * (m_b["High"] / m0) + w_sml * (s_b["High"] / s0)
-                l_b = w_mid * (m_b["Low"] / m0) + w_sml * (s_b["Low"] / s0)
-                c_b = w_mid * (m_b["Close"] / m0) + w_sml * (s_b["Close"] / s0)
-                h_b = np.maximum(h_b, np.maximum(o_b, c_b))
-                l_b = np.minimum(l_b, np.minimum(o_b, c_b))
-
+                o_b = 68.0 * (m_b["Open"] / m0) + 32.0 * (s_b["Open"] / s0)
+                h_b = 68.0 * (m_b["High"] / m0) + 32.0 * (s_b["High"] / s0)
+                l_b = 68.0 * (m_b["Low"] / m0) + 32.0 * (s_b["Low"] / s0)
+                c_b = 68.0 * (m_b["Close"] / m0) + 32.0 * (s_b["Close"] / s0)
                 df_blend = pd.DataFrame({
                     "Open": o_b,
-                    "High": h_b,
-                    "Low": l_b,
+                    "High": np.maximum(h_b, np.maximum(o_b, c_b)),
+                    "Low": np.minimum(l_b, np.minimum(o_b, c_b)),
                     "Close": c_b,
                     "Volume": m_b["Volume"].fillna(0.0) + s_b["Volume"].fillna(0.0),
                 }, index=common).sort_index()
-                return (
-                    df_blend,
-                    f"Nifty MidSmallcap 400 Composite (68% MID150BEES + 32% {sml_used} · Full OHLCV · Rebased 100)",
-                )
+                note = f"ETF Composite (68% MID150BEES + 32% {sml_used} · Rebased 100)"
+                _BENCH_MEM_CACHE[cache_key] = (time.monotonic(), df_blend, note)
+                return df_blend, note
 
-    # 3. Single-ETF fallback if one leg is temporarily unreachable
-    if _has_full_ohlc_history(df_mid, yf_interval=yf_interval):
-        return df_mid, "Nifty Midcap 150 ETF Proxy (MID150BEES)"
+    # Tier 3: StockHome native fallback
+    try:
+        bm_val = "NIFTYMIDSML400_AUTO"
+        for k, v in BENCHMARK_TICKER_MAP.items():
+            if "midsm" in _norm_label(k):
+                bm_val = v
+                break
+        _, df_b, _ = fetch_stock_chart_data(
+            "RELIANCE",
+            period="5Y" if yf_interval == "1wk" else "2Y",
+            interval=yf_interval,
+            benchmark_ticker=bm_val,
+            include_earnings=False,
+        )
+        if df_b is not None and not df_b.empty and "Close" in df_b.columns:
+            out = df_b.dropna(subset=["Close"]).copy()
+            for col in ("Open", "High", "Low"):
+                out[col] = out[col].fillna(out["Close"]) if col in out.columns else out["Close"]
+            out["Volume"] = out["Volume"].fillna(0.0) if "Volume" in out.columns else 0.0
+            note = "StockHome Benchmark Fallback (NIFTYMIDSML400_AUTO)"
+            _BENCH_MEM_CACHE[cache_key] = (time.monotonic(), out.sort_index(), note)
+            return out.sort_index(), note
+    except Exception:
+        pass
 
     return pd.DataFrame(), ""
 
@@ -602,16 +865,24 @@ def _render_benchmark_chart_fragment():
 
     yf_interval = "1wk" if bench_tf == "1 Week" else "1d"
     range_str = "5y" if yf_interval == "1wk" else "2y"
+    n_tv_bars = 260 if yf_interval == "1wk" else 620
     source_note = ""
 
     if sel_bench_lbl == "Nifty MidSmallcap 400":
-        df_idx, source_note = _fetch_midsmall400_ohlcv(yf_interval=yf_interval)
+        with st.spinner("📡 Loading Nifty MidSmallcap 400 from TradingView..."):
+            df_idx, source_note = _fetch_midsmall400_ohlcv(yf_interval=yf_interval)
     elif sel_bench_lbl == "Nifty 500":
         df_idx = _fetch_benchmark_ohlcv_cached("^CRSLDX", range_str=range_str, interval=yf_interval)
         source_note = "Nifty 500 (^CRSLDX)"
+        if df_idx.empty:
+            df_idx = _fetch_tradingview_ohlcv("NSE:CNX500", yf_interval=yf_interval, n_bars=n_tv_bars)
+            source_note = "TradingView Direct (NSE:CNX500)"
     else:
         df_idx = _fetch_benchmark_ohlcv_cached("^NSEI", range_str=range_str, interval=yf_interval)
         source_note = "Nifty 50 (^NSEI)"
+        if df_idx.empty:
+            df_idx = _fetch_tradingview_ohlcv("NSE:NIFTY", yf_interval=yf_interval, n_bars=n_tv_bars)
+            source_note = "TradingView Direct (NSE:NIFTY)"
 
     if df_idx.empty:
         st.warning(f"Unable to fetch chart data for **{sel_bench_lbl}** right now.")
